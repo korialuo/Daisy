@@ -421,6 +421,30 @@ impl SessionLink for PtySession {
 
 // ==================== 内部实现 ====================
 
+/// 把一段 pty 字节转成可读的转义串（诊断用，见 `DAISY_PTY_HEX`）。
+///
+/// 控制字符写成 `<1b>`，空格写成 `·`——不然日志里根本分不清
+/// 「真的多打了几个空格」和「某个序列被当成了字符」。
+fn hex_preview(bytes: &[u8]) -> String {
+	const LIMIT: usize = 320;
+	let mut out = String::with_capacity(LIMIT * 2);
+	for &byte in bytes.iter().take(LIMIT) {
+		match byte {
+			b' ' => out.push('·'),
+			b'\r' => out.push_str("<CR>"),
+			b'\n' => out.push_str("<LF>"),
+			b'\t' => out.push_str("<TAB>"),
+			0x1b => out.push_str("<ESC>"),
+			0x21..=0x7e => out.push(byte as char),
+			_ => out.push_str(&format!("<{byte:02x}>")),
+		}
+	}
+	if bytes.len() > LIMIT {
+		out.push_str(&format!("…（共 {} 字节）", bytes.len()));
+	}
+	out
+}
+
 fn read_loop(
 	mut reader: Box<dyn Read + Send>,
 	tx: mpsc::Sender<Vec<u8>>,
@@ -433,6 +457,12 @@ fn read_loop(
 		match reader.read(&mut buffer) {
 			Ok(0) => break,
 			Ok(n) => {
+				// 诊断开关：`DAISY_PTY_HEX=1` 时把 pty 原始字节打出来，
+				// 用来核对「终端里多出来的空白/错位」到底是 pty 真给了空格，
+				// 还是屏幕上某处渲染错了。默认关闭，不污染正常日志。
+				if std::env::var_os("DAISY_PTY_HEX").is_some() {
+					tracing::info!("[PTY] {n} 字节：{}", hex_preview(&buffer[..n]));
+				}
 				// 接收端已丢弃时说明界面已经不需要了，直接收工
 				if tx.send(buffer[..n].to_vec()).is_err() {
 					break;
