@@ -2240,7 +2240,18 @@ impl RdpView {
 	fn clipboard_banner(&mut self, ui: &mut egui::Ui) {
 		// **必须浮在画面上，不能占布局高度**：分辨率「跟随窗口」是按可用
 		// 区域算的，横幅出现/消失会让远端分辨率来回抖两次。
-		let anchor = ui.max_rect().left_top() + egui::vec2(10.0, 10.0);
+		//
+		// 锚点取**画面区域左下角**，不能用 `max_rect()`：那是整个标签页的
+		// 矩形（含工具栏），横幅会正好盖住「适应窗口 / 原始大小」那一行。
+		// 这里已经画完两条工具栏，`available_rect_before_wrap()` 就是画面区域。
+		// 放左下而不是左上：上面是远端窗口的标题栏/菜单，左下压在任务栏上，
+		// 遮住的都是静态界面；也避开右下角的 toast。
+		// 独立窗口（画面不在这儿）时退回到标签页矩形，别让 constrain 把浮层挤没。
+		let mut area = ui.available_rect_before_wrap();
+		if area.width() < 80.0 || area.height() < 40.0 {
+			area = ui.max_rect();
+		}
+		let anchor = area.left_bottom() + egui::vec2(12.0, -12.0);
 		let tokens = design::tokens(ui.ctx());
 
 		if let Some((files, total)) = self.session.pending_clipboard_download() {
@@ -2251,7 +2262,9 @@ impl RdpView {
 			};
 			egui::Area::new(egui::Id::new("rdp-clipboard-banner"))
 				.fixed_pos(anchor)
+				.pivot(egui::Align2::LEFT_BOTTOM)
 				.order(egui::Order::Foreground)
+				.constrain_to(area)
 				.show(ui.ctx(), |ui| {
 					banner_frame(&tokens).show(ui, |ui| {
 						ui.horizontal(|ui| {
@@ -2270,14 +2283,22 @@ impl RdpView {
 		}
 
 		if let Some((done, total)) = self.session.clipboard_download_progress() {
+			// 下载进度不会带来画面帧：会话线程只在收到远端画面时才叫醒界面。
+			// 不主动续帧的话，百分比会停在打开那一刻，用户以为卡死。
+			ui.ctx().request_repaint_after(Duration::from_millis(200));
 			let fraction = if total > 0 {
 				(done as f32 / total as f32).clamp(0.0, 1.0)
 			} else {
 				0.0
 			};
+			// 进度浮层没有可点的控件：关掉交互，让点击穿透到远端桌面
+			// （它压在任务栏上时，不能让人点不动开始按钮）。
 			egui::Area::new(egui::Id::new("rdp-clipboard-banner"))
 				.fixed_pos(anchor)
+				.pivot(egui::Align2::LEFT_BOTTOM)
 				.order(egui::Order::Foreground)
+				.constrain_to(area)
+				.interactable(false)
 				.show(ui.ctx(), |ui| {
 					banner_frame(&tokens).show(ui, |ui| {
 						ui.horizontal(|ui| {
