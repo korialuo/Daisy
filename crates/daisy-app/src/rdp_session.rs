@@ -275,6 +275,20 @@ impl RdpSession {
 		// 光标是覆盖式槽而不是通道：形状是状态，丢一次切换就永远停在错的光标上
 		let cursors = Arc::new(CursorSlot::default());
 		let clipboard = Arc::new(daisy_rdp::Clipboard::new());
+
+		// 仅调试构建：往剪贴板状态里塞一条假的大文件清单，用来验证
+		// 「大文件待确认」横幅能不能正常画出来（真实场景由远端广播触发，
+		// 而远端剪贴板要人为制造一次复制，自动化成本很高）。
+		#[cfg(debug_assertions)]
+		if let Ok(ms) = std::env::var("DAISY_SMOKE_PENDING_MS")
+			&& let Ok(ms) = ms.parse::<u64>()
+		{
+			let seeded = Arc::clone(&clipboard);
+			std::thread::spawn(move || {
+				std::thread::sleep(std::time::Duration::from_millis(ms));
+				seeded.debug_seed_pending("超大镜像.iso", 2 * 1024 * 1024 * 1024);
+			});
+		}
 		// u64::MAX 表示「还没收到过坐标」
 
 		let join = std::thread::Builder::new()
@@ -362,6 +376,21 @@ impl RdpSession {
 	/// 全量下载进度 `(已收字节, 总字节)`；不在下载时为 `None`。
 	pub fn clipboard_download_progress(&self) -> Option<(u64, u64)> {
 		self.clipboard.download_progress()
+	}
+
+	/// 等用户确认接收的大文件 `((文件名, 大小)…, 总字节)`。
+	pub fn pending_clipboard_download(&self) -> Option<(Vec<(String, u64)>, u64)> {
+		self.clipboard.pending_download()
+	}
+
+	/// 用户同意接收远端文件。
+	pub fn accept_pending_clipboard_download(&self) {
+		self.clipboard.accept_pending_download();
+	}
+
+	/// 用户放弃接收远端文件。
+	pub fn discard_pending_clipboard_download(&self) {
+		self.clipboard.discard_pending_download();
 	}
 
 	/// 取走远端文件清单（延迟渲染模式）。上层据此挂本地延迟渲染剪贴板。

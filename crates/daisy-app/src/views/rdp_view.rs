@@ -642,10 +642,6 @@ pub struct RdpView {
 	/// 应用级、稳定得多，所以只有 Windows 暴露这个差异。
 	/// 路径集合相同就认定是自己写的，与序号判重取「或」。
 	pushed_file_paths: Option<Vec<std::path::PathBuf>>,
-	/// 是否已经为这一轮下载提示过「正在接收」。
-	///
-	/// 非延迟路径（macOS）要等下完才挂剪贴板，40 MB 静默几十秒会被当成没反应。
-	downloading_hinted: bool,
 	/// 上次轮询本地剪贴板的时刻（系统没有变更事件，只能定时看）。
 	last_clip_poll: std::time::Instant,
 	/// 是否已提示过「远端 → 本地不可用」（每条会话只提示一次）。
@@ -1062,7 +1058,6 @@ impl RdpView {
 			last_files_announced_at: None,
 			pushed_file_change_count: None,
 			pushed_file_paths: None,
-			downloading_hinted: false,
 			last_clip_poll: std::time::Instant::now(),
 			warned_no_remote_clip: false,
 			pixels_per_point: 1.0,
@@ -1167,6 +1162,7 @@ impl RdpView {
 		} else {
 			self.scale_toolbar(ui);
 			self.resolution_toolbar(ui);
+			self.clipboard_banner(ui);
 			self.smoke_detach();
 			// 「跟随窗口」每帧按最新可用区域重算；防抖把拖动期间的
 			// 连续变化吸收成一次请求。独立窗口下 `avail` 由那个窗口刷新，
@@ -1453,7 +1449,6 @@ impl RdpView {
 		self.copy_attempt_at = None;
 		self.pushed_file_change_count = None;
 		self.pushed_file_paths = None;
-		self.downloading_hinted = false;
 	}
 
 	/// 缩放工具栏。改动先落到本视图（立刻有视觉反馈），再上报给应用层落库。
@@ -1854,25 +1849,9 @@ impl RdpView {
 			self.notify("文件接收失败，详见日志".to_string(), true);
 		}
 
-		// 非延迟路径（macOS）是「下完才挂剪贴板」，几十秒静默会被当成没反应。
-		// 第一帧看到进度就提示一次，收完（或取消）后复位。
-		if let Some((done, total)) = self.session.clipboard_download_progress() {
-			if !self.downloading_hinted {
-				self.downloading_hinted = true;
-				let text = if total > 0 {
-					format!(
-						"正在接收远端文件 {:.1} / {:.1} MB，完成后即可粘贴",
-						done as f64 / 1_048_576.0,
-						total as f64 / 1_048_576.0
-					)
-				} else {
-					"正在接收远端文件，完成后即可粘贴".to_string()
-				};
-				self.notify(text, false);
-			}
-		} else {
-			self.downloading_hinted = false;
-		}
+		// 非延迟路径（macOS）是「下完才挂剪贴板」，进度直接画在横幅上
+		// （见 `clipboard_banner`），不另弹 toast——大文件要下很久，
+		// 一闪而过的提示等于没提示。
 
 		// 延迟渲染（Windows）：远端复制时只拿到清单，0 字节传输。把清单
 		// 挂成 OLE 延迟渲染剪贴板；真正的文件字节等用户粘贴、IStream::Read
@@ -2246,6 +2225,76 @@ impl RdpView {
 		self.pending = Some(RdpAction::Notice { text, is_error });
 	}
 
+	/// 远端文件的横幅：待确认（大文件）或下载中（进度）。
+	///
+	/// **为什么要有这个**：macOS 的 Finder 粘贴要求文件已经落在磁盘上
+	/// （File Promise 只对拖放生效，见 `deferred_clipboard_mac` 顶部），
+	/// 所以「复制即下载」是 mac 唯一能粘贴的路子。可两级 RDP 链里
+	/// （mac → win-dev → 管理机）用户在管理机复制的文件常常只想
+	/// 粘在中间那台，最外层自动下载就是白传几个 GB——实测 0.6 MB/s，
+	/// 2 GB 要一小时。所以超过阈值先问一句，小文件仍然无感直下。
+	///
+	/// 下载中也要显示：几 GB 的传输没有进度，用户只能猜是不是卡死了。
+	fn clipboard_banner(&mut self, ui: &mut egui::Ui) {
+		// **必须浮在画面上，不能占布局高度**：分辨率「跟随窗口」是按可用
+		// 区域算的，横幅出现/消失会让远端分辨率来回抖两次。
+		let anchor = ui.max_rect().left_top() + egui::vec2(10.0, 10.0);
+		let tokens = design::tokens(ui.ctx());
+
+		if let Some((files, total)) = self.session.pending_clipboard_download() {
+			let megabyte = total as f64 / 1_048_576.0;
+			let headline = match files.as_slice() {
+				[(name, _)] => format!("远端复制了「{name}」（{megabyte:.1} MB）"),
+				_ => format!("远端复制了 {} 个文件（{megabyte:.1} MB）", files.len()),
+			};
+			egui::Area::new(egui::Id::new("rdp-clipboard-banner"))
+				.fixed_pos(anchor)
+				.order(egui::Order::Foreground)
+				.show(ui.ctx(), |ui| {
+					banner_frame(&tokens).show(ui, |ui| {
+						ui.horizontal(|ui| {
+							ui.label(headline);
+							ui.weak("要传到这台 Mac 吗？");
+							if design::filled_button(ui, "接收").clicked() {
+								self.session.accept_pending_clipboard_download();
+							}
+							if design::ghost_button(ui, "忽略").clicked() {
+								self.session.discard_pending_clipboard_download();
+							}
+						});
+					});
+				});
+			return;
+		}
+
+		if let Some((done, total)) = self.session.clipboard_download_progress() {
+			let fraction = if total > 0 {
+				(done as f32 / total as f32).clamp(0.0, 1.0)
+			} else {
+				0.0
+			};
+			egui::Area::new(egui::Id::new("rdp-clipboard-banner"))
+				.fixed_pos(anchor)
+				.order(egui::Order::Foreground)
+				.show(ui.ctx(), |ui| {
+					banner_frame(&tokens).show(ui, |ui| {
+						ui.horizontal(|ui| {
+							ui.label("正在接收远端文件");
+							ui.add(
+								egui::ProgressBar::new(fraction)
+									.desired_width(120.0)
+									.show_percentage(),
+							);
+							ui.weak(format!(
+								"{:.1} / {:.1} MB",
+								done as f64 / 1_048_576.0,
+								total as f64 / 1_048_576.0
+							));
+						});
+					});
+				});
+		}
+	}
 	/// 上传光标位图。
 	fn upload_cursor(&mut self, ctx: &egui::Context, seq: u64, cursor: &daisy_rdp::CursorSprite) {
 		if seq == self.cursor_seq && self.cursor_texture.is_some() {
@@ -3278,6 +3327,15 @@ fn batch_dir_name() -> String {
 /// 每批一个独立子目录，所以**跨批永远不会重名**，不需要 ` (1)` 这类后缀；
 /// 同一批里真撞名（远端两个不同目录下的同名文件）才加序号，
 /// 那属于没法两全的情况。
+/// 剪贴板横幅的统一外观：抬起层底色 + 细描边 + 小圆角。
+fn banner_frame(tokens: &design::Tokens) -> egui::Frame {
+	egui::Frame::NONE
+		.fill(tokens.bg_raised)
+		.stroke(egui::Stroke::new(1.0, tokens.border))
+		.corner_radius(6.0)
+		.inner_margin(egui::Margin::symmetric(10, 6))
+}
+
 fn save_for_clipboard(
 	dir: &std::path::Path,
 	name: &str,
