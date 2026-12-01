@@ -359,6 +359,11 @@ impl RdpSession {
 		self.clipboard.take_remote_files()
 	}
 
+	/// 全量下载进度 `(已收字节, 总字节)`；不在下载时为 `None`。
+	pub fn clipboard_download_progress(&self) -> Option<(u64, u64)> {
+		self.clipboard.download_progress()
+	}
+
 	/// 取走远端文件清单（延迟渲染模式）。上层据此挂本地延迟渲染剪贴板。
 	#[allow(dead_code)] // 阶段 2/3 的本地延迟渲染剪贴板使用
 	pub fn take_remote_manifest(&self) -> Option<Vec<daisy_rdp::RemoteFileMeta>> {

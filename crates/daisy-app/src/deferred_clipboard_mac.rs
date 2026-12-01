@@ -3,6 +3,22 @@
 //! Finder 的 File Promise：剪贴板只声明「有这些文件」，`NSFilePromiseProvider`
 //! 的 delegate 在用户粘贴时才收到 `writePromiseToURL:completionHandler:`，
 //! 那一刻才拉字节写文件——与 mstsc 延迟渲染等价。
+//!
+//! # 当前状态：**未启用**（0.3.10 起）
+//!
+//! 真机实测（macOS 26.6）推翻了这里的假设：**Finder 的粘贴不支持 File Promise**。
+//!
+//! - File Promise 是**拖放**机制。挂上之后剪贴板类型里只有
+//!   `Apple files promise pasteboard type`，`readObjectsForClasses:@[NSURL]`
+//!   返回 **0 个**——Finder 因此认为「没有可粘贴的东西」，右键菜单里连
+//!   「粘贴项目」都不出现，Cmd+V 也毫无反应。
+//! - 换成真实文件（`writeObjects:@[NSURL]`）后类型里是 `public.file-url`
+//!   和 `NSFilenamesPboardType`，同一调用返回 1 个 `file://` URL，粘贴正常。
+//! - 这与该问题的公开结论一致：Finder 要求文件**真实存在于磁盘**才启用粘贴，
+//!   承诺机制只能用于拖放；要做「按需」必须上虚拟文件系统（FUSE/FileProvider）。
+//!
+//! 所以 mac 现在走「先落盘再挂 file-url」（`pasteboard_files::put_files`），
+//! 代价是复制后要等下载完。本模块保留，将来接虚拟文件系统可复用。
 
 use std::sync::{Arc, Mutex};
 

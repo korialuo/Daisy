@@ -642,6 +642,10 @@ pub struct RdpView {
 	/// 应用级、稳定得多，所以只有 Windows 暴露这个差异。
 	/// 路径集合相同就认定是自己写的，与序号判重取「或」。
 	pushed_file_paths: Option<Vec<std::path::PathBuf>>,
+	/// 是否已经为这一轮下载提示过「正在接收」。
+	///
+	/// 非延迟路径（macOS）要等下完才挂剪贴板，40 MB 静默几十秒会被当成没反应。
+	downloading_hinted: bool,
 	/// 上次轮询本地剪贴板的时刻（系统没有变更事件，只能定时看）。
 	last_clip_poll: std::time::Instant,
 	/// 是否已提示过「远端 → 本地不可用」（每条会话只提示一次）。
@@ -1020,9 +1024,15 @@ impl RdpView {
 		params.height = start.1;
 		let frame_size = [params.width, params.height];
 		let session = RdpSession::spawn(params.clone(), expected_cert.clone());
-		// Windows/macOS：mstsc 同款延迟渲染——收到描述表只存清单，粘贴时才拉字节。
+		// Windows：mstsc 同款延迟渲染——收到描述表只存清单，粘贴时才拉字节。
 		// 必须在任何描述表到达前打开。
-		#[cfg(any(target_os = "windows", target_os = "macos"))]
+		//
+		// **macOS 不启用**：Finder 的粘贴（右键「粘贴项目」/ Cmd+V）只认磁盘上
+		// 真实存在的 `public.file-url`；File Promise 是拖放机制，塞进剪贴板后
+		// Finder 认为没有可粘贴的东西（实测 `readObjectsForClasses:@[NSURL]`
+		// 返回 0 个，右键菜单里根本没有「粘贴项目」）。所以 mac 走
+		// 「先落盘再挂 file-url」，代价是复制后要等下载完才能粘贴。
+		#[cfg(target_os = "windows")]
 		session.set_deferred_mode(true);
 		Self {
 			title,
@@ -1052,6 +1062,7 @@ impl RdpView {
 			last_files_announced_at: None,
 			pushed_file_change_count: None,
 			pushed_file_paths: None,
+			downloading_hinted: false,
 			last_clip_poll: std::time::Instant::now(),
 			warned_no_remote_clip: false,
 			pixels_per_point: 1.0,
@@ -1422,7 +1433,8 @@ impl RdpView {
 		}
 		// 旧会话已经结束，`Drop` 里的 join 会立刻返回
 		self.session = RdpSession::spawn(self.params.clone(), self.expected_cert.clone());
-		#[cfg(any(target_os = "windows", target_os = "macos"))]
+		// 重连同理：macOS 不启用延迟渲染（原因见上面连接处注释）。
+		#[cfg(target_os = "windows")]
 		self.session.set_deferred_mode(true);
 		self.state = ViewState::Connecting;
 
@@ -1441,6 +1453,7 @@ impl RdpView {
 		self.copy_attempt_at = None;
 		self.pushed_file_change_count = None;
 		self.pushed_file_paths = None;
+		self.downloading_hinted = false;
 	}
 
 	/// 缩放工具栏。改动先落到本视图（立刻有视觉反馈），再上报给应用层落库。
@@ -1841,6 +1854,26 @@ impl RdpView {
 			self.notify("文件接收失败，详见日志".to_string(), true);
 		}
 
+		// 非延迟路径（macOS）是「下完才挂剪贴板」，几十秒静默会被当成没反应。
+		// 第一帧看到进度就提示一次，收完（或取消）后复位。
+		if let Some((done, total)) = self.session.clipboard_download_progress() {
+			if !self.downloading_hinted {
+				self.downloading_hinted = true;
+				let text = if total > 0 {
+					format!(
+						"正在接收远端文件 {:.1} / {:.1} MB，完成后即可粘贴",
+						done as f64 / 1_048_576.0,
+						total as f64 / 1_048_576.0
+					)
+				} else {
+					"正在接收远端文件，完成后即可粘贴".to_string()
+				};
+				self.notify(text, false);
+			}
+		} else {
+			self.downloading_hinted = false;
+		}
+
 		// 延迟渲染（Windows）：远端复制时只拿到清单，0 字节传输。把清单
 		// 挂成 OLE 延迟渲染剪贴板；真正的文件字节等用户粘贴、IStream::Read
 		// 时才通过 ChunkSource 拉取——与 mstsc 行为一致。
@@ -1867,7 +1900,9 @@ impl RdpView {
 				},
 			}
 		}
-		// macOS：同样用 File Promise 延迟渲染——Finder 粘贴时才拉字节。
+		// macOS：File Promise 只对「拖放」生效，Finder 粘贴不认（见连接处注释），
+		// 因此 mac 上不再启用延迟模式，`take_remote_manifest` 永远拿不到清单，
+		// 这个分支当前不会执行。代码保留以便将来接虚拟文件系统（FUSE）再启用。
 		#[cfg(target_os = "macos")]
 		if let Some(manifest) = self.session.take_remote_manifest() {
 			struct MacChunkSource {

@@ -943,6 +943,23 @@ impl Clipboard {
 		self.lock().deferred_mode
 	}
 
+	/// 全量下载进度 `(已收字节, 总字节)`；不在下载时为 `None`。
+	///
+	/// 非延迟路径（macOS/Linux）是先下完才挂剪贴板：40 MB 在慢链路上要几十秒，
+	/// 上层靠这个值给用户一个「正在接收」的反馈，否则静默期会被当成没反应。
+	pub fn download_progress(&self) -> Option<(u64, u64)> {
+		let state = self.lock();
+		let download = state.download.as_ref()?;
+		let total = download.entries.iter().map(|e| e.size).sum::<u64>();
+		let done = download
+			.completed
+			.iter()
+			.map(|f| f.data.len() as u64)
+			.sum::<u64>()
+			+ download.buffer.len() as u64;
+		Some((done, total))
+	}
+
 	/// 取走远端文件清单（延迟渲染）。收到描述表后由 [`Self::take_remote_manifest`]
 	/// 暴露给上层去构造本地延迟渲染剪贴板。取走即清空——一份清单只挂一次。
 	pub fn take_remote_manifest(&self) -> Option<Vec<RemoteFileMeta>> {
