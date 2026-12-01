@@ -1596,10 +1596,7 @@ impl RdpView {
 										self.resolution.preset.unwrap_or(self.resolution.custom);
 									self.resolution.want(target);
 								}
-								self.notify(
-									format!("内容放大已切到 {value}%（远端按此比例缩小渲染，本机放大显示）"),
-									false,
-								);
+								self.notify(format!("已放大到 {value}%"), false);
 							}
 						}
 					});
@@ -1824,7 +1821,7 @@ impl RdpView {
 					.and_then(|mut clipboard| clipboard.set_text(text.clone()))
 				{
 					Ok(()) => self.notify(
-						format!("远端剪贴板已同步（{} 字）", text.chars().count()),
+						format!("已复制 {} 字", text.chars().count()),
 						false,
 					),
 					Err(error) => tracing::info!("[剪贴板] 写系统剪贴板失败：{error}"),
@@ -1840,7 +1837,8 @@ impl RdpView {
 		// 堆文件，是用户明确反馈过的问题（2026-11-17）。
 		// Finder 里 Cmd+V 仍然是把这份文件复制到他选定的目录。
 		if let Some(error) = self.session.take_download_error() {
-			self.notify(format!("远端文件剪贴板失败：{error}"), true);
+			tracing::warn!("[剪贴板] 远端文件剪贴板失败：{error}");
+			self.notify("文件接收失败，详见日志".to_string(), true);
 		}
 
 		// 延迟渲染（Windows）：远端复制时只拿到清单，0 字节传输。把清单
@@ -1856,24 +1854,16 @@ impl RdpView {
 				manifest,
 				std::sync::Arc::new(source),
 			) {
-				Ok(()) => self.notify(
-					format!(
-						"已就绪 {} 个文件（{}），粘贴时才从远端传输",
-						names.len(),
-						names.join("、")
-					),
-					false,
-				),
+				Ok(()) => {
+					let hint = copied_hint(&names);
+					self.notify(hint, false);
+				},
 				Err(error) => {
 					// 降级：清单已被取走，这批文件拿不回来了。关掉延迟模式，
 					// 让下次远端复制走「复制即全量下载」兜底，用户重试即可。
+					tracing::warn!("[剪贴板] 挂延迟渲染剪贴板失败：{error}");
 					self.session.set_deferred_mode(false);
-					self.notify(
-						format!(
-							"挂延迟渲染剪贴板失败：{error}；请在远端重新复制一次（已切换兼容模式）"
-						),
-						true,
-					);
+					self.notify("剪贴板失败，请在远端重新复制一次".to_string(), true);
 				},
 			}
 		}
@@ -1896,22 +1886,14 @@ impl RdpView {
 				manifest,
 				std::sync::Arc::new(source),
 			) {
-				Ok(_) => self.notify(
-					format!(
-						"已就绪 {} 个文件（{}），粘贴时才从远端传输",
-						names.len(),
-						names.join("、")
-					),
-					false,
-				),
+				Ok(_) => {
+					let hint = copied_hint(&names);
+					self.notify(hint, false);
+				},
 				Err(error) => {
+					tracing::warn!("[剪贴板] 挂 File Promise 失败：{error}");
 					self.session.set_deferred_mode(false);
-					self.notify(
-						format!(
-							"挂 File Promise 失败：{error}；请在远端重新复制一次（已切换兼容模式）"
-						),
-						true,
-					);
+					self.notify("剪贴板失败，请在远端重新复制一次".to_string(), true);
 				},
 			}
 		}
@@ -1938,7 +1920,7 @@ impl RdpView {
 				}
 			}
 			if saved.is_empty() {
-				self.notify("远端文件全部落盘失败，详见日志".to_string(), true);
+				self.notify("文件接收失败，详见日志".to_string(), true);
 			} else {
 				// 挂上剪贴板：Finder 粘贴的就是这几个文件。
 				// 记下 changeCount——轮询会看到这批文件，用它认出是自己写的。
@@ -1953,26 +1935,19 @@ impl RdpView {
 						self.pushed_file_paths = Some(saved.clone());
 						true
 					});
-				let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+				let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
 				// 落盘成功但挂不上剪贴板时必须说清楚：用户会去 Finder 里
 				// 按 Cmd+V，只听到一声 beep，完全不知道文件其实在缓存里。
 				let message = if clipped {
-					format!(
-						"已就绪 {} 个文件（{}），在 Finder 里按 Cmd+V 粘到目标目录",
-						saved.len(),
-						names.join("、")
-					)
+					copied_hint(&names)
 				} else {
-					format!(
-						"{} 个文件已存到 {}，但没能挂上系统剪贴板，请手动取用",
-						saved.len(),
-						dir.display()
-					)
+					// 这一条必须保留路径——否则用户不知道该去哪儿拿文件。
+					format!("未挂上剪贴板，文件在 {}", dir.display())
 				};
 				self.notify(message, !clipped);
 			}
 			if failed > 0 {
-				self.notify(format!("{failed} 个远端文件落盘失败，详见日志"), true);
+				self.notify(format!("{failed} 个文件接收失败，详见日志"), true);
 			}
 		}
 
@@ -2006,14 +1981,15 @@ impl RdpView {
 			// 清掉这次尝试的计时：等用户真的再复制一次才重新判定，
 			// 否则下一帧就会掉进下面的分支，立刻再弹一条自相矛盾的提示。
 			self.copy_attempt_at = None;
-			let message = "[剪贴板] 远端复制没传过来：本会话还没有上报过剪贴板（远端因此不会开始监听）。已自动补报一次，请回远端再复制一次".to_string();
-			tracing::warn!("{}", message);
-			self.notify(message, true);
+			tracing::warn!(
+				"[剪贴板] 远端复制没传过来：本会话还没有上报过剪贴板（远端因此不会开始监听），已自动补报一次"
+			);
+			self.notify("剪贴板未就绪，请回远端再复制一次".to_string(), true);
 		} else if copy_timed_out && !self.session.clipboard_remote_data_received() {
 			self.warned_no_remote_clip = true;
-			// 带诊断信息：用户报「又失效了」时，日志里必须能直接看出
-			// 是「服务端一条报文都没发」还是「发了但没数据」，
-			// 否则下一轮又只能靠猜（这次就是这么耗掉一整轮）。
+			// 诊断细节只进日志：用户看 toast 只需要知道「没收到」以及怎么办。
+			// 带诊断信息是给「又失效了」这类报障用的，日志里必须能直接看出
+			// 是「服务端一条报文都没发」还是「发了但没数据」。
 			let detail = match self.session.clipboard_last_server_message() {
 				Some((kind, ago)) => {
 					format!(
@@ -2023,15 +1999,20 @@ impl RdpView {
 				},
 				None => "本会话没收到过任何远端报文".to_string(),
 			};
-			let message = if self.session.clipboard_server_broadcast() {
-				format!("[剪贴板] 远端已广播内容但数据未到（协议层卡住，{detail}），详见日志")
+			let broadcast = self.session.clipboard_server_broadcast();
+			if broadcast {
+				tracing::warn!(
+					"[剪贴板] 远端已广播内容但数据未到（协议层卡住，{detail}）"
+				);
 			} else {
-				format!(
-					"[剪贴板] 远端没有把剪贴板变化发过来（{detail}）：确认在远端真的选中并复制了内容；远端 rdpclip 卡住时需要重启它或重新连接"
-				)
+				tracing::warn!("[剪贴板] 远端没有把剪贴板变化发过来（{detail}）");
+			}
+			let hint = if broadcast {
+				"剪贴板数据未到达，详见日志"
+			} else {
+				"没有收到远端复制的内容，请重新复制"
 			};
-			tracing::warn!("{}", message);
-			self.notify(message, true);
+			self.notify(hint.to_string(), true);
 		}
 
 		// 本地 → 远端：按间隔轮询（系统没有「剪贴板变更」的推送事件）
@@ -3157,6 +3138,17 @@ fn text_branch_allowed(files: &Option<crate::pasteboard_files::ClipboardFiles>) 
 	}
 }
 
+/// 剪贴板「已复制」的提示文案：单文件报文件名，多文件只报个数。
+///
+/// 只说结果。「粘贴时才从远端传输」这类实现细节对用户没有价值，却能把
+/// 一行提示撑成两行（用户明确要求删掉）。
+fn copied_hint(names: &[String]) -> String {
+	match names {
+		[one] => format!("已复制 {one}"),
+		many => format!("已复制 {} 个文件", many.len()),
+	}
+}
+
 /// 远端回来的文本值不值得写进系统剪贴板。
 ///
 /// 全是控制字符/空白的「内容」是 rdpclip 的残渣：为了让远端开始监听，
@@ -3751,6 +3743,23 @@ mod tests {
 		assert_eq!(state.preset, None);
 		assert_eq!(state.custom, (1500, 800));
 		assert_eq!(state.settings(), custom);
+	}
+
+	/// 剪贴板提示只说结果：单文件报名字，多文件报个数。
+	#[test]
+	fn copied_hint_stays_short() {
+		assert_eq!(
+			copied_hint(&["docker-compose.yml".to_string()]),
+			"已复制 docker-compose.yml"
+		);
+		assert_eq!(
+			copied_hint(&["a.txt".to_string(), "b.txt".to_string()]),
+			"已复制 2 个文件"
+		);
+		assert!(
+			!copied_hint(&["a.txt".to_string()]).contains("粘贴"),
+			"提示里不该再出现实现细节（用户明确要求删掉）"
+		);
 	}
 
 	/// **回归**：显示通道没就绪前不许发分辨率请求。

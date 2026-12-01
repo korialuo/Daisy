@@ -987,14 +987,11 @@ impl Clipboard {
 		// 会话线程每个 pump 周期都会来收，不需要额外叫醒。
 		match rx.recv_timeout(request_wait(len)) {
 			Ok(Ok(mut bytes)) => {
-				// **必须裁剪到请求长度**：服务端回报的 `dataLen` 有时把
-				// `cbRequested` 字段自己也算了进去，比请求多 4 字节
-				// （真机日志：请求 4194304 → 拿到 4194308；请求 2836216 →
-				// 拿到 2836220，稳定 +4）。
-				//
-				// 不裁剪的后果不是「多存几字节」：按返回长度前进的读取方
-				// （macOS 的 `write_file_from_source` 就是 `offset +=
-				// bytes.len()`）会每块错开 4 字节，整份文件内容错位。
+				// 兜底裁剪到请求长度：正常路径上服务端给的就是这么多
+				// （`dataLen` 的 4 字节偏差已在解析处扣掉），但按返回长度
+				// 前进的读取方（macOS 的 `write_file_from_source` 就是
+				// `offset += bytes.len()`）一旦多算就会整份文件错位，
+				// 这里挡一道比事后排查便宜。
 				bytes.truncate(len as usize);
 				Ok(bytes)
 			},
@@ -2575,7 +2572,12 @@ unsafe extern "C" fn server_file_contents_response_trampoline(
 	};
 	note_server_message(unsafe { state_of(context) }, "文件内容应答");
 	let ok = response.common.msgFlags & CB_RESPONSE_OK != 0;
-	let len = response.common.dataLen as usize;
+	// `dataLen` **含 `streamId` 那 4 字节**：FreeRDP 的解析就是
+	// `cbRequested = dataLen - 4`、数据紧跟在 streamId 之后，线上并没有
+	// 独立的 cbRequested 字段（`vendor/freerdp/channels/cliprdr/
+	// cliprdr_common.c:381`）。按 `dataLen` 取会把 4 字节越界当数据
+	// ——真机日志里「请求 4194304 却拿到 4194308」就是这么来的。
+	let len = (response.common.dataLen as usize).saturating_sub(4);
 	// SAFETY: context 有效；requestedData/dataLen 由 FreeRDP 保证有效。
 	let data = if len > 0 && !response.requestedData.is_null() {
 		unsafe { std::slice::from_raw_parts(response.requestedData, len) }
@@ -4225,8 +4227,11 @@ mod file_clipboard_tests {
 
 		// SIZE 确认 4 字节 → 帧循环发 RANGE
 		let size = 4u64.to_le_bytes();
+		// `dataLen` 含 `streamId` 那 4 字节（真实协议如此，见
+		// `cliprdr_common.c:381` 的 `cbRequested = dataLen - 4`）。
+		// 假服务端以前按「纯数据长度」填，正好掩盖了越界读 4 字节的 bug。
 		let size_response = ffi::CLIPRDR_FILE_CONTENTS_RESPONSE {
-			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 8),
+			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 12),
 			streamId: stream,
 			cbRequested: 8,
 			requestedData: size.as_ptr(),
@@ -4242,7 +4247,7 @@ mod file_clipboard_tests {
 		// 5. 服务端回数据 → 帧循环发文件 1 的 SIZE → 回大小 → 发 RANGE → 回数据 → 完成
 		let data = b"abcd";
 		let range_response = ffi::CLIPRDR_FILE_CONTENTS_RESPONSE {
-			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 4),
+			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 8),
 			streamId: stream,
 			cbRequested: 4,
 			requestedData: data.as_ptr(),
@@ -4257,7 +4262,7 @@ mod file_clipboard_tests {
 
 		let size2 = 3u64.to_le_bytes();
 		let size2_response = ffi::CLIPRDR_FILE_CONTENTS_RESPONSE {
-			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 8),
+			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 12),
 			streamId: size_stream,
 			cbRequested: 8,
 			requestedData: size2.as_ptr(),
@@ -4272,7 +4277,7 @@ mod file_clipboard_tests {
 
 		let data2 = b"xyz";
 		let range2 = ffi::CLIPRDR_FILE_CONTENTS_RESPONSE {
-			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 3),
+			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 7),
 			streamId: stream2,
 			cbRequested: 3,
 			requestedData: data2.as_ptr(),
@@ -4373,7 +4378,7 @@ mod file_clipboard_tests {
 		// 模拟服务端回 4 字节
 		let data = b"abcd";
 		let range_resp = ffi::CLIPRDR_FILE_CONTENTS_RESPONSE {
-			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 4),
+			common: cliprdr_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, 8),
 			streamId: stream_id,
 			cbRequested: 4,
 			requestedData: data.as_ptr(),
