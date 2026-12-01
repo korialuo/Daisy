@@ -603,6 +603,36 @@ fn human_size(bytes: u64) -> String {
 /// 回调里只借不取。
 type PluginData = Mutex<ClipboardState>;
 
+/// 超过这个大小就不自动下载，改成等用户点「接收」。
+///
+/// 为什么需要：macOS 的 Finder 粘贴要求文件**真实存在于磁盘**（见
+/// `deferred_clipboard_mac` 顶部说明），没法像 Windows 那样延迟到粘贴时才拉。
+/// 两级 RDP 链（mac → korialuo-dev → 管理机）里，用户在管理机复制的文件
+/// 通常只想粘在中间那台，最外层会白拉几个 GB——实测吞吐 0.6 MB/s，
+/// 8 MB 已经要十几秒，再大就该让用户自己决定要不要花这个时间。
+const AUTO_DOWNLOAD_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// 待确认的下载多久后作废。
+///
+/// 客户端锁（`CB_LOCK_CLIPDATA`）在服务端有租期，挂太久再去取会失败；
+/// 也让用户忘了点的时候横幅自己消失，不至于一直杵在那里。
+const PENDING_DOWNLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 超过 [`AUTO_DOWNLOAD_LIMIT`]、等用户确认的远端文件。
+struct PendingDownload {
+	entries: Vec<FileEntry>,
+	clip_data_id: Option<u32>,
+	since: std::time::Instant,
+}
+
+/// [`Clipboard::drive_pending_download`] 这一轮要对「待确认」做的事。
+enum Action {
+	/// 用户同意 → 转成真正的下载。
+	Accept(PendingDownload),
+	/// 挂太久 → 丢弃。
+	Expire,
+}
+
 /// 剪贴板跨线程共享的状态。
 #[derive(Default)]
 struct ClipboardState {
@@ -612,6 +642,10 @@ struct ClipboardState {
 	remote_files: Option<Vec<RemoteFile>>,
 	/// 远端 → 本地的下载会话；`None` 表示没有进行中的下载。
 	download: Option<Download>,
+	/// 超过自动接收上限、等用户点「接收」的远端文件。
+	pending_download: Option<PendingDownload>,
+	/// 用户已同意接收，等会话线程下一轮 flush 真正发起下载。
+	accept_pending_download: bool,
 	/// 下载失败的文案（界面取走显示 toast）。成功不写这里。
 	download_error: Option<String>,
 	/// 延迟渲染模式：收到描述表后**只存元数据不下载**，等本地粘贴时
@@ -943,7 +977,102 @@ impl Clipboard {
 		self.lock().deferred_mode
 	}
 
-	/// 全量下载进度 `(已收字节, 总字节)`；不在下载时为 `None`。
+	/// 待用户确认接收的远端文件（文件名/大小 + 总字节）。
+	///
+	/// 只有超过 [`AUTO_DOWNLOAD_LIMIT`] 才会出现在这里——小文件仍然直接下载，
+	/// 用户无感。两级 RDP 链里靠它避免白白把几个 GB 拉到最外层。
+	pub fn pending_download(&self) -> Option<(Vec<(String, u64)>, u64)> {
+		let state = self.lock();
+		let pending = state.pending_download.as_ref()?;
+		let files = pending
+			.entries
+			.iter()
+			.map(|e| (e.name.clone(), e.size))
+			.collect();
+		let total = pending.entries.iter().map(|e| e.size).sum();
+		Some((files, total))
+	}
+
+	/// 用户点了「接收」：标记同意，真正的 LOCK/SIZE 由会话线程下一轮发出。
+	pub fn accept_pending_download(&self) {
+		let mut state = self.lock();
+		if state.pending_download.is_some() {
+			state.accept_pending_download = true;
+			tracing::info!("[剪贴板] 用户选择接收远端文件，开始下载");
+		}
+	}
+
+	/// 用户点了「忽略」：丢掉清单，不再下载。
+	pub fn discard_pending_download(&self) {
+		let mut state = self.lock();
+		if state.pending_download.take().is_some() {
+			tracing::info!("[剪贴板] 用户忽略远端文件，不下载");
+		}
+		state.accept_pending_download = false;
+	}
+
+	/// 调试构建专用：塞一条假的「待确认」清单，验证横幅渲染。
+	///
+	/// 真实路径需要远端真的复制一次大文件，自动化验证成本太高；
+	/// 这个入口只在 `debug_assertions` 下编译，release 包里不存在。
+	#[cfg(debug_assertions)]
+	pub fn debug_seed_pending(&self, name: &str, size: u64) {
+		self.lock().pending_download = Some(PendingDownload {
+			entries: vec![FileEntry {
+				name: name.to_string(),
+				size,
+			}],
+			clip_data_id: Some(1),
+			since: std::time::Instant::now(),
+		});
+	}
+
+	/// 推进「待确认」状态：同意就转成真下载，挂太久就作废。
+	///
+	/// 由会话线程每轮 `flush_outgoing` 调用——**必须在发 LOCK/SIZE 之前**，
+	/// 因为转成 `download` 之后下面的请求分发才会排上第一个 SIZE。
+	fn drive_pending_download(&self) {
+		// 注意：整个判定 + 取走必须在**一个** lock 块里完成。
+		// 拆成「先查后取」会在两步之间被 UI 线程插进来，同一表达式里
+		// 两次 `self.lock()` 还会直接重入死锁（这个坑踩过）。
+		let action = {
+			let mut state = self.lock();
+			if state.accept_pending_download {
+				state.accept_pending_download = false;
+				state.pending_download.take().map(Action::Accept)
+			} else if state
+				.pending_download
+				.as_ref()
+				.is_some_and(|p| p.since.elapsed() >= PENDING_DOWNLOAD_TTL)
+			{
+				state.pending_download.take().map(|_| Action::Expire)
+			} else {
+				None
+			}
+		};
+		match action {
+			Some(Action::Accept(pending)) => match Download::start(
+				pending.entries,
+				pending.clip_data_id,
+			) {
+				Ok(download) => {
+					let count = download.entries.len();
+					self.lock().download = Some(download);
+					tracing::info!("[剪贴板] 开始下载远端文件（共 {count} 个）");
+				},
+				Err(error) => {
+					tracing::warn!("[剪贴板] 远端文件下载取消：{error}");
+					self.lock().download_error = Some(error);
+				},
+			},
+			Some(Action::Expire) => {
+				tracing::info!("[剪贴板] 待接收的远端文件超时作废");
+			},
+			None => {},
+		}
+	}
+
+
 	///
 	/// 非延迟路径（macOS/Linux）是先下完才挂剪贴板：40 MB 在慢链路上要几十秒，
 	/// 上层靠这个值给用户一个「正在接收」的反馈，否则静默期会被当成没反应。
@@ -1030,6 +1159,11 @@ impl Clipboard {
 	///
 	/// 服务端没就绪时不发也不丢——`MonitorReady` 到了自然会补上。
 	pub fn flush_outgoing(&self, mut context: Option<&mut ffi::CliprdrClientContext>) {
+		// 大文件的「待确认」每轮推进一格：用户点了接收就转成真下载，
+		// 挂太久就作废。必须在下面的请求分发之前——转成 `download` 之后
+		// 才会排上第一个 SIZE 请求。
+		self.drive_pending_download();
+
 		// **待解锁：应答锁之后延迟再发。**
 		// 服务端要先处理完数据（写进系统剪贴板），才轮到解锁——
 		// 同一瞬间发两条，服务端还没写入完就收到解锁，剪贴板就落空。
@@ -1831,18 +1965,37 @@ unsafe extern "C" fn server_format_data_response_trampoline(
 				guard.manifest_lock_sent = false;
 				guard.download = None;
 			} else {
-				match Download::start(entries, clip_data_id) {
-					Ok(download) => {
-						tracing::info!(
-							"[剪贴板] 开始下载远端文件（共 {} 个）",
-							download.entries.len()
-						);
-						guard.download = Some(download);
-					},
-					Err(error) => {
-						tracing::warn!("[剪贴板] 远端文件下载取消：{error}");
-						guard.download_error = Some(error);
-					},
+				let total = entries.iter().map(|e| e.size).sum::<u64>();
+				if total > AUTO_DOWNLOAD_LIMIT {
+					// 大文件不自动拉，先问一句。两级 RDP 链（mac → 中间机 →
+					// 生产机）里用户常常只想粘在中间那台，最外层白传几十 GB
+					// 完全没必要；小文件仍然直接下载，保持「复制完就能粘」。
+					tracing::info!(
+						"[剪贴板] 远端文件共 {}（超过自动接收上限 {}），等用户确认",
+						human_size(total),
+						human_size(AUTO_DOWNLOAD_LIMIT)
+					);
+					guard.pending_download = Some(PendingDownload {
+						entries,
+						clip_data_id,
+						since: std::time::Instant::now(),
+					});
+					guard.accept_pending_download = false;
+					guard.download = None;
+				} else {
+					match Download::start(entries, clip_data_id) {
+						Ok(download) => {
+							tracing::info!(
+								"[剪贴板] 开始下载远端文件（共 {} 个）",
+								download.entries.len()
+							);
+							guard.download = Some(download);
+						},
+						Err(error) => {
+							tracing::warn!("[剪贴板] 远端文件下载取消：{error}");
+							guard.download_error = Some(error);
+						},
+					}
 				}
 			}
 		},
@@ -3672,6 +3825,167 @@ mod tests {
 #[cfg(test)]
 mod file_clipboard_tests {
 	use super::*;
+
+	/// 超过自动接收上限的远端文件**不自动下载**，先等用户确认。
+	///
+	/// 这是两级 RDP 链（mac → 中间机 → 生产机）的关键保护：用户在生产机
+	/// 复制的文件通常只想粘在中间那台，最外层不该顺手把几个 GB 拉过来。
+	#[test]
+	fn large_remote_file_waits_for_confirmation() {
+		use std::sync::{Mutex as StdMutex, OnceLock};
+		static SENT: OnceLock<StdMutex<Vec<(u32, u32, u32)>>> = OnceLock::new();
+		let sent = SENT.get_or_init(|| StdMutex::new(Vec::new()));
+		sent.lock().unwrap().clear();
+
+		let clipboard = Clipboard::new();
+		let mut ctx: ffi::CliprdrClientContext = unsafe { std::mem::zeroed() };
+		unsafe extern "C" fn on_file_contents_request(
+			_context: *mut ffi::CliprdrClientContext,
+			request: *const ffi::CLIPRDR_FILE_CONTENTS_REQUEST,
+		) -> ffi::UINT {
+			let request = unsafe { &*request };
+			SENT.get_or_init(|| StdMutex::new(Vec::new()))
+				.lock()
+				.unwrap()
+				.push((request.streamId, request.dwFlags, request.listIndex));
+			0
+		}
+		ctx.ClientFileContentsRequest = Some(on_file_contents_request);
+		ctx.custom =
+			std::sync::Arc::as_ptr(&clipboard.state) as *mut PluginData as *mut std::ffi::c_void;
+
+		let size = AUTO_DOWNLOAD_LIMIT + 1;
+		// trampoline 只处理「我们刚请求过描述表」的应答（否则分不清
+		// 文本还是文件），所以先把请求状态摆好。
+		clipboard.lock().requested = Some(RequestKind::FileDescriptors(0xC0DE));
+		let mut payload = Vec::new();
+		payload.extend_from_slice(&1u32.to_le_bytes());
+		append_file_descriptor(
+			&mut payload,
+			&FileEntry {
+				name: "大包.iso".into(),
+				size,
+			},
+		);
+		let response = ffi::CLIPRDR_FORMAT_DATA_RESPONSE {
+			common: cliprdr_header(
+				CB_FORMAT_DATA_RESPONSE,
+				CB_RESPONSE_OK,
+				payload.len() as u32,
+			),
+			requestedFormatData: payload.as_ptr(),
+		};
+		unsafe { server_format_data_response_trampoline(&mut ctx as *mut _, &response) };
+
+		assert!(
+			clipboard.state.lock().unwrap().download.is_none(),
+			"超过上限不该自动下载"
+		);
+		let (files, total) = clipboard.pending_download().expect("应进入待确认");
+		assert_eq!(files[0].0, "大包.iso");
+		assert_eq!(total, size);
+
+		// 等确认期间一个取数请求都不该发出去
+		clipboard.flush_outgoing(Some(&mut ctx));
+		assert!(
+			sent.lock().unwrap().is_empty(),
+			"等确认期间不该发 SIZE/RANGE"
+		);
+
+		// 用户点「接收」→ 下一帧转成真下载并排上 SIZE
+		clipboard.accept_pending_download();
+		clipboard.flush_outgoing(Some(&mut ctx));
+		assert!(
+			clipboard.state.lock().unwrap().download.is_some(),
+			"接收后应开始下载"
+		);
+		assert!(clipboard.pending_download().is_none(), "确认后待确认态应清空");
+		assert_eq!(sent.lock().unwrap().len(), 1, "应只发出第一个 SIZE");
+	}
+
+	/// 小文件仍然无感直下——不然每次复制都要点一下太烦。
+	#[test]
+	fn small_remote_file_downloads_immediately() {
+		let clipboard = Clipboard::new();
+		let mut ctx: ffi::CliprdrClientContext = unsafe { std::mem::zeroed() };
+		ctx.custom =
+			std::sync::Arc::as_ptr(&clipboard.state) as *mut PluginData as *mut std::ffi::c_void;
+
+		clipboard.lock().requested = Some(RequestKind::FileDescriptors(0xC0DE));
+		let mut payload = Vec::new();
+		payload.extend_from_slice(&1u32.to_le_bytes());
+		append_file_descriptor(
+			&mut payload,
+			&FileEntry {
+				name: "小.txt".into(),
+				size: 1024,
+			},
+		);
+		let response = ffi::CLIPRDR_FORMAT_DATA_RESPONSE {
+			common: cliprdr_header(
+				CB_FORMAT_DATA_RESPONSE,
+				CB_RESPONSE_OK,
+				payload.len() as u32,
+			),
+			requestedFormatData: payload.as_ptr(),
+		};
+		unsafe { server_format_data_response_trampoline(&mut ctx as *mut _, &response) };
+
+		assert!(
+			clipboard.state.lock().unwrap().download.is_some(),
+			"小文件应直接开始下载"
+		);
+		assert!(clipboard.pending_download().is_none());
+	}
+
+	/// 用户点「忽略」：清单丢掉，不下载也不留横幅。
+	#[test]
+	fn discarding_pending_download_clears_it() {
+		let clipboard = Clipboard::new();
+		{
+			let mut state = clipboard.lock();
+			state.pending_download = Some(PendingDownload {
+				entries: vec![FileEntry {
+					name: "大包.iso".into(),
+					size: AUTO_DOWNLOAD_LIMIT + 1,
+				}],
+				clip_data_id: Some(1),
+				since: std::time::Instant::now(),
+			});
+		}
+		assert!(clipboard.pending_download().is_some());
+		clipboard.discard_pending_download();
+		assert!(clipboard.pending_download().is_none());
+		clipboard.drive_pending_download();
+		assert!(
+			clipboard.lock().download.is_none(),
+			"忽略后不该开始下载"
+		);
+	}
+
+	/// 挂太久（客户端锁有租期）作废，横幅自动消失。
+	#[test]
+	fn stale_pending_download_expires() {
+		let clipboard = Clipboard::new();
+		{
+			let mut state = clipboard.lock();
+			state.pending_download = Some(PendingDownload {
+				entries: vec![FileEntry {
+					name: "大包.iso".into(),
+					size: AUTO_DOWNLOAD_LIMIT + 1,
+				}],
+				clip_data_id: Some(1),
+				// Instant 不能倒退，改用「已超时」判断的反面：
+				// 这里直接把它设成 TTL 之前足够久。
+				since: std::time::Instant::now()
+					.checked_sub(PENDING_DOWNLOAD_TTL)
+					.expect("时钟应能回退到 TTL 之前"),
+			});
+		}
+		clipboard.drive_pending_download();
+		assert!(clipboard.pending_download().is_none(), "超时应作废");
+		assert!(clipboard.lock().download.is_none());
+	}
 
 	/// 描述表编码 → 解析往返：名字、大小、条目数都要对得上。
 	#[test]
