@@ -1009,6 +1009,8 @@ impl RdpView {
 		expected_cert: Option<String>,
 	) -> Self {
 		// 先把尺寸取出来——`params` 马上要交给会话线程（留一份给重连）
+		// 顺手把过期的剪贴板缓存清掉（每次进程只跑一次）。
+		sweep_stale_staging();
 		let scale = smoke_scale().unwrap_or(display.scale);
 		let dpi = smoke_dpi().unwrap_or(display.dpi);
 		let resolution = display.resolution;
@@ -3268,6 +3270,76 @@ fn should_arm(has_transferable_files: bool, announced_now: bool) -> bool {
 ///
 /// 用户在 Finder 里 Cmd+V 仍然是把这份文件**复制**到他选定的目录，
 /// 文件名保持远端原名。
+/// 缓存目录保留多久。
+///
+/// 不能更短：Finder 粘贴是**复制**，我们收不到「拷完了」的信号——删早了
+/// 用户再粘一次就失败（`public.file-url` 指向的文件没了）。
+const STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// 批次目录名就是毫秒时间戳（见 [`batch_dir_name`]），能直接算年龄。
+fn batch_age(name: &str) -> Option<std::time::Duration> {
+	let created_ms = name.parse::<u64>().ok()?;
+	let now_ms = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.ok()?
+		.as_millis() as u64;
+	Some(std::time::Duration::from_millis(now_ms.saturating_sub(created_ms)))
+}
+
+/// 删掉超过 `max_age` 的缓存批次，返回删掉的条目数。
+///
+/// 目录按名字里的时间戳判断；根目录下那些散文件是旧版本直接落盘的
+/// 遗留（`clear_staging` 只清子目录，永远够不着它们），按 mtime 判断。
+fn sweep_expired(root: &std::path::Path, max_age: std::time::Duration) -> usize {
+	let Ok(entries) = std::fs::read_dir(root) else {
+		return 0;
+	};
+	let mut removed = 0;
+	for entry in entries.flatten() {
+		let path = entry.path();
+		let is_dir = path.is_dir();
+		let name = entry.file_name().to_string_lossy().into_owned();
+		let stale = if is_dir {
+			batch_age(&name).is_some_and(|age| age > max_age)
+		} else {
+			entry
+				.metadata()
+				.and_then(|meta| meta.modified())
+				.ok()
+				.and_then(|at| at.elapsed().ok())
+				.is_some_and(|age| age > max_age)
+		};
+		if !stale {
+			continue;
+		}
+		let ok = if is_dir {
+			std::fs::remove_dir_all(&path).is_ok()
+		} else {
+			std::fs::remove_file(&path).is_ok()
+		};
+		if ok {
+			removed += 1;
+		}
+	}
+	removed
+}
+
+/// 启动后清一次过期缓存（每个进程只跑一次）。
+///
+/// 为什么需要：远端复制 → 落盘 → 挂 `file-url`，文件就得一直留着，
+/// 因为 Finder 什么时候粘贴我们不知道。正常的回收是「下次复制时整批
+/// 替换」，可用户要是复制了一个大文件又再也没复制过，这份数据就会
+/// 一直躺在缓存里。这里按 24 小时兜底，避免长期不用时白白占着几个 GB。
+fn sweep_stale_staging() {
+	static ONCE: std::sync::Once = std::sync::Once::new();
+	ONCE.call_once(|| {
+		let removed = sweep_expired(&staging_root(), STAGING_MAX_AGE);
+		if removed > 0 {
+			tracing::info!("[剪贴板] 已清理 {removed} 个过期缓存条目（超过 24 小时）");
+		}
+	});
+}
+
 fn staging_root() -> std::path::PathBuf {
 	// 平台各自的「应用缓存」目录——不能硬编码 macOS 的 ~/Library/Caches：
 	// Windows 上那会拼出 `C:\Users\x\Library\Caches\...` 这种非标准路径，
@@ -4888,6 +4960,43 @@ mod file_clipboard_tests {
 
 		assert!(!old.exists() && !stale.exists(), "旧批次都要清掉");
 		assert!(root.path().exists(), "根目录本身不能删");
+	}
+
+	/// 过期兜底：昨天的批次删掉，今天的留着。
+	///
+	/// 用户复制完一个大文件、之后再没复制过时，只能靠这条把磁盘腾出来；
+	/// 但当天那批**必须**留着——Finder 随时可能粘贴，文件没了就失败。
+	#[test]
+	fn sweep_expired_keeps_fresh_and_drops_old() {
+		let root = tempfile::tempdir().expect("临时目录");
+		let now_ms = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap()
+			.as_millis() as u64;
+		let fresh = root.path().join(now_ms.to_string());
+		let old = root.path().join((now_ms - 3 * 86_400_000).to_string());
+		std::fs::create_dir_all(&fresh).unwrap();
+		std::fs::create_dir_all(&old).unwrap();
+		std::fs::write(old.join("大镜像.iso"), b"x").unwrap();
+
+		let removed = super::sweep_expired(root.path(), super::STAGING_MAX_AGE);
+
+		assert_eq!(removed, 1, "只应删掉三天前那一批");
+		assert!(fresh.exists(), "当天的批次不能被删");
+		assert!(!old.exists());
+	}
+
+	/// 目录名不是时间戳（旧版本遗留的散文件）时不该被误删。
+	#[test]
+	fn sweep_expired_leaves_non_timestamp_names_alone() {
+		let root = tempfile::tempdir().expect("临时目录");
+		let dir = root.path().join("not-a-timestamp");
+		std::fs::create_dir_all(&dir).unwrap();
+
+		let removed = super::sweep_expired(root.path(), super::STAGING_MAX_AGE);
+
+		assert_eq!(removed, 0);
+		assert!(dir.exists());
 	}
 
 	/// 远端文件名的路径成分必须被剥掉——只落文件名，不越出目标目录。
