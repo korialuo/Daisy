@@ -12,6 +12,10 @@ env:
   # 缓存键里带上它：改版本时自动失效，不用手工清缓存
   FREERDP_VERSION: 3.32.1
 
+# 失败时要把日志推到 ci-logs 分支（公开仓库的 job 日志要授权才能下载）
+permissions:
+  contents: write
+
 jobs:
   # 格式检查单独跑在 ubuntu 上：秒级、无依赖，任何一次推送都能给出结论。
   fmt:
@@ -89,21 +93,37 @@ jobs:
         if: failure()
         run: |
           # 三处都写：job summary（人看）、annotation（公开 API 可读，
-          # 公开仓库的 job 日志要授权才能下载）、以及步骤日志本身。
+          # 公开仓库的 job 日志要授权才能下载）、步骤日志本身。
+          # 注意也要抓编译/链接错误：链接只有 cargo test 会做，clippy 不做，
+          # 所以「clippy 过了但 test 挂了」多半是链接问题。
+          PATTERN='^(error|error\[|ld:|ld64|clang|note: |failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked)'
+
           {
             echo '### 单元测试失败'
             echo '```'
-            grep -E '^(failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked)' /tmp/test.log | head -40
+            grep -E "$PATTERN" /tmp/test.log | head -60
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          grep -E '^(failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked)' /tmp/test.log \
-            | head -20 \
-            | while IFS= read -r line; do
-                echo "::error title=单元测试失败::${line//$'\r'/}"
-              done
+          grep -E "$PATTERN" /tmp/test.log | head -20 | while IFS= read -r line; do
+            echo "::error title=单元测试失败::${line//$'\r'/}"
+          done
 
-          tail -40 /tmp/test.log
+          # 摘要和 annotation 都可能被平台吞掉/截断，再推一份完整日志到
+          # ci-logs 分支，任何人都能直接看。
+          mkdir -p /tmp/logrepo
+          cp /tmp/test.log /tmp/logrepo/test.log 2>/dev/null || true
+          cd /tmp/logrepo
+          git init -q .
+          git config user.name daisy-ci
+          git config user.email ci@daisy.invalid
+          git symbolic-ref HEAD refs/heads/ci-logs
+          git add -A
+          git commit -q -m "CI 失败日志 ${GITHUB_SHA::8}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-logs && \
+            echo "日志已推到 ci-logs 分支"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Windows 交叉 check（全工作区，桩编译器 + 假 OpenSSL）
         run: scripts/check-windows.sh --clippy
