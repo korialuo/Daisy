@@ -1,6 +1,6 @@
 # SFTP 文件管理（Linux / SSH 主机）
 
-> 2026-11-12 实现，此后行为未变。对话框样式与主界面一致，整体观感见 README 的主界面截图。
+> 2026-11-12 实现，此后行为未变。界面截图见 [`sftp-dialog.png`](sftp-dialog.png)。
 
 ## 入口
 
@@ -107,7 +107,7 @@ DAISY_SFTP_URL="testuser:testpass@127.0.0.1:2222" \
 
 | 手段 | 验证点 |
 | --- | --- |
-| `DAISY_SMOKE_OPEN=files:<主机名>` | 对话框能打开、树与列表正确渲染（该截图未随仓库保存） |
+| `DAISY_SMOKE_OPEN=files:<主机名>` | 对话框能打开、树与列表正确渲染（`docs/sftp-dialog.png`） |
 | `DAISY_SMOKE_SFTP_DOWNLOAD=/upload/readme.txt` | 真实下载一次，状态栏出现「已下载 readme.txt（17 B）到 ~/Downloads」 |
 
 窗口内点击类交互（右键菜单、双击进入）无法脚本化——合成鼠标事件被辅助功能权限拦
