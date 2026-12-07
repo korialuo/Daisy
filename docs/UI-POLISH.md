@@ -92,19 +92,30 @@ CentralPanel                  ← 必须最后
 ```bash
 # 深色主界面（含选中态）
 DAISY_DATA_DIR=/tmp/daisy-res DAISY_SMOKE_SELECT="Windows测试机" \
-  DAISY_SMOKE_MS=35000 ./target/debug/daisy-app
+  cargo run -p daisy-app
 
-# 设置 / 表单 / RDP 工具栏
-DAISY_SMOKE_OPEN=settings|new-host|new-proxy
-DAISY_SMOKE_AUTOCONNECT="Windows测试机" DAISY_RDP_PASSWORD='...'
+# 设置 / 表单 / 代理表单：不用点鼠标就能摆出构图
+DAISY_SMOKE_OPEN=settings|new-host|new-proxy cargo run -p daisy-app
 
-# 浅色：写 DAISY_DATA_DIR/config.toml，内容 `theme = "light"`
+# 自动连接某台主机（密码从库里取，不需要额外环境变量）
+DAISY_SMOKE_AUTOCONNECT="Windows测试机" cargo run -p daisy-app
+
+# 浅色主题：在 $DAISY_DATA_DIR/config.toml 里写 theme = "light"
 ```
 
-`DAISY_SMOKE_SELECT` 是这次新加的钩子——选中态（强调条 + 底色 + 底部操作条）
-是侧边栏最要紧的视觉反馈，而点击无法脚本化，没有它这部分只能靠碰巧选中才看得到。
+`DAISY_SMOKE_SELECT` / `DAISY_SMOKE_OPEN` 这两个钩子存在的意义：选中态（强调条 + 底色 +
+底部操作条）和二级窗口都只能靠点击露出来，而合成鼠标事件被辅助功能权限拦，没有钩子
+就只能靠碰巧点到。
 
-按窗口 ID 截图：`screencapture -x -o -l $(python3 /tmp/daisy_shot.py 0) out.png`。
+按窗口 ID 精确截图（只拍 Daisy，不把桌面其它窗口带进去）：
+
+```bash
+ID=$(swift scripts/win-id.swift Daisy | head -1)
+screencapture -x -o -l$ID out.png     # -o：不要系统阴影，背景透明
+```
+
+阅读顺序：先用 `-o` 拿干净窗口图，需要投影时再用 Pillow 用 alpha 通道合成一层
+高斯模糊的黑色阴影（README 里那两张就是这么来的）。
 
 ## 二级界面的表单几何（2026-11-07，11-08 修订）
 

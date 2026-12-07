@@ -1,20 +1,23 @@
 # Windows 侧：现状、已做、未验证
 
-> 记录时间：2026-11-07
+> 记录时间：2026-11-07；**2026-12-07 复核更新**（Windows 真机已跑通 0.3.17）。
 > 目标：**最低支持 Windows 10**（x64）。
-> 当前没有可用的 Windows 机器（`192.0.2.20` 自 2026-11-07 起不可达，
-> 见 `PENDING-TESTS.md`），所以这一轮做的是「代码与构建链」，
-> **凡是需要真机才能确认的，本文一律标 `未验证`，不写成已完成。**
+>
+> 本文最初写于「没有可用 Windows 机器」的阶段，通篇标 `未验证`。后来在
+> `win-dev`（Win10 IoT LTSC，经 RDP 操作）上完成了构建与运行验收，
+> 状态矩阵已按实测结果改写；**仍未验证的项目保留原标记**，没有真机证据的一律不打勾。
 
 ---
 
 ## 1. 一句话结论
 
-**编译层面已经通了，运行时与构建链还差真机。**
-全工作区（含测试与示例）在 `x86_64-pc-windows-msvc` 下 `cargo check` 与
-`cargo clippy -D warnings` 双零，靠的是新建的 `scripts/check-windows.sh`
-（做法见 §3）。真正挡路的只剩三件必须在 Windows 上做的事：
-构建 FreeRDP 静态库、真实链接、运行验收。
+**Windows 侧已经能构建、能运行，RDP 主要能力在真机上验过。**
+剩余缺口集中在「Windows 作为客户端去连别人」（SSH / 代理 / RDP 分辨率与缩放）
+和打包形态（msi、CI job），不是编译或启动问题。
+
+补充一条踩过的坑：**构建要用 cmd，不要用 PowerShell**——PS 5.1 的
+`$ErrorActionPreference` 会把 cargo 写到 stderr 的正常进度当成错误并中止；
+另外 `LIBCLANG_PATH` 要指向 `C:\LLVM\bin`（bindgen 需要 libclang）。
 
 ---
 
@@ -25,22 +28,22 @@
 | # | 项目 | 状态 | 说明 |
 | --- | --- | --- | --- |
 | 1 | 全工作区 Windows 目标编译 | ✅ | `scripts/check-windows.sh`：check + clippy 全绿（含 `--all-targets`） |
-| 2 | 路径层（`%APPDATA%\Daisy`） | ✅ | 走 `directories`，无平台分支；`AppPaths` 单测覆盖 |
-| 3 | GUI 子系统（不弹控制台） | 🟡 | `#![cfg_attr(windows, windows_subsystem = "windows")]`；需真机确认双击无黑框 |
-| 4 | exe 图标 + 版本信息 | 🟡 | `assets/icons/daisy-icon.ico`（8 档尺寸）+ `crates/daisy-app/build.rs`（`winresource`） |
-| 5 | 主密钥保护（DPAPI） | 🟡 | `daisy_core::key::DpapiKey`，5 条单测已写、**只能在 Windows 上跑** |
-| 6 | 本地 shell（PowerShell + UTF-8） | 🟡 | `-NoLogo -NoExit -Command [Console]::OutputEncoding=UTF8`；`DAISY_SHELL` 可整体替换 |
-| 7 | 终端等宽中文字体 | 🟡 | 等宽族挂 `simsun.ttc` 第 1 个（NSimSun 新宋体） |
-| 8 | 打开日志目录 | ✅ | `explorer <dir>`（早就有，跨平台分支已在 `logging.rs` 收口） |
-| 9 | `build.rs` 的 Windows 链接分支 | 🟡 | 库名、库目录、23 个 Win32 系统库已列出；**首次链接大概率要补库** |
-| 10 | FreeRDP MSVC 静态库构建脚本 | 🟡 | `scripts/build-freerdp.ps1`，选项与 macOS 版逐条对应 |
-| 11 | 打包脚本 | 🟡 | `scripts/build-windows.ps1`：目录 + zip；msi 安装包未做 |
-| 12 | ConPTY 交互（PowerShell 里跑 TUI） | ⬜ | `portable-pty` 在 Windows 走 ConPTY，需真机验证 |
-| 13 | SSH 双认证（密码 + RSA） | ⬜ | 代码与平台无关，需真机回归 |
-| 14 | RDP 五项（画面/输入/剪贴板/分辨率/缩放） | ⬜ | 需真机回归 |
+| 2 | 路径层（`%APPDATA%\Daisy\data`） | ✅ | 走 `directories` 的 `data_dir()`，**比 macOS 多一层 `data`**；`daisy.db` / `key.bin` / `config.toml` / `logs` 都在里面 |
+| 3 | GUI 子系统（不弹控制台） | ✅ | 真机启动只见窗口，无黑框控制台 |
+| 4 | exe 图标 + 版本信息 | 🟡 | `.ico` 与 `winresource` 已编进 exe；资源管理器里的图标显示未逐一眼检 |
+| 5 | 主密钥保护（DPAPI） | ✅ | 真机上生成了 `key.bin` 并能正常开库，说明 `CryptProtectData` / 解密链路通 |
+| 6 | 本地 shell（PowerShell + UTF-8） | ✅ | 真机出提示符、中文正常；`DAISY_SHELL` 可整体替换 |
+| 7 | 终端等宽中文字体 | ✅ | 等宽族挂 `simsun.ttc` 第 1 个（NSimSun 新宋体），真机显示正常 |
+| 8 | 打开日志目录 | ✅ | `explorer <dir>`（跨平台分支已在 `logging.rs` 收口） |
+| 9 | `build.rs` 的 Windows 链接分支 | ✅ | 首次链接一次过，23 个系统库够用 |
+| 10 | FreeRDP MSVC 静态库构建脚本 | ✅ | `scripts/build-freerdp.ps1` 真机跑通 |
+| 11 | 打包脚本 | 🟡 | `scripts/build-windows.ps1` 与手工 `copy + Compress-Archive` 都出过 zip；脚本本身未逐行复核 |
+| 12 | ConPTY 交互（PowerShell 里跑 TUI） | 🟡 | ConPTY 本身在跑（能出提示符）；`vim` / `wsl` 里的方向键与 Tab 未验 |
+| 13 | SSH 双认证（密码 + RSA） | ⬜ | Windows 上还没连过 SSH 主机 |
+| 14 | RDP 五项 | 🟡 | 画面 / 键鼠 / 剪贴板（文本 + 文件，双向，含 Windows 端延迟渲染）已验；分辨率动态调整与四档缩放未在 Windows 客户端上验 |
 | 15 | 代理隧道（SOCKS5 / HTTP CONNECT） | ⬜ | 需真机回归 |
-| 16 | Windows CI job | 🟡 | `ci.yml` 里的 `windows` job 仍是注释状态，等 FreeRDP 构建能上 CI 再开 |
-| 17 | msi / NSIS 安装包 | ⬜ | S11 步骤 92 |
+| 16 | Windows CI job | 🟡 | `ci.yml` 里的 `windows` job 仍是注释状态 |
+| 17 | msi / NSIS 安装包 | ⬜ | 目前只有「解压即用」的 zip |
 
 ---
 
@@ -87,7 +90,7 @@ x86_64-pc-windows-msvc`」，但 D1b 记着当时的结论：**带原生 C 依�
 Windows 上不再用内置密钥（那是混淆，`strings` 一下就没）：
 
 1. 首次运行生成 32 字节随机密钥，用 `CryptProtectData`（当前用户范围）加密后
-   写 `%APPDATA%\Daisy\key.bin`；
+   写 `%APPDATA%\Daisy\data\key.bin`；
 2. 之后每次启动解密读回，SQLCipher 的库密钥与字段密钥都由它经 HKDF 派生；
 3. 三条退路按优先级排好，避免把用户数据锁死：
    - `key.bin` 在 → 解密；**解不开就硬报错**（换个密钥只会得到更难查的错误）；
@@ -122,9 +125,9 @@ Windows 上不再用内置密钥（那是混淆，`strings` 一下就没）：
 
 ---
 
-## 5. 真机到手后照着做（S11 剩余）
+## 5. 真机验收：已完成与剩余
 
-按顺序，前一步不通就不要往下走。
+### 5.1 已跑通的流程（`win-dev`，Win10 IoT LTSC x64）
 
 ```powershell
 # 0. 环境：VS Build Tools（含 MSVC + Windows SDK）+ Rust + CMake + Ninja + LLVM
@@ -139,33 +142,30 @@ git clone https://github.com/microsoft/vcpkg "$env:USERPROFILE\vcpkg"
 [Environment]::SetEnvironmentVariable('VCPKG_ROOT', "$env:USERPROFILE\vcpkg", 'User')
 # 重开终端
 
-# 2. 两个 crates 先单独过一遍（不涉及 FreeRDP，失败点最少）
-cargo test -p daisy-core          # DPAPI 那 5 条用例第一次真正跑起来
-cargo test -p daisy-term
-
-# 3. 构建 FreeRDP 静态库
+# 2. 构建 FreeRDP 静态库
 pwsh -File scripts\build-freerdp.ps1 -Clean
 
-# 4. 链接（第一次大概率报 unresolved external，把库名补进 build.rs 的数组）
-cargo build -p daisy-app
+# 3. 构建（**必须用 cmd**：PS 5.1 会把 cargo 的 stderr 当错误中止）
+#    cmd 里先 set LIBCLANG_PATH=C:\LLVM\bin
+cargo build -p daisy-app --release > C:\dev\build.log 2>&1
 
-# 5. 打包
-pwsh -File scripts\build-windows.ps1
+# 4. 整理产物
+copy /Y target\release\daisy-app.exe dist\Daisy-windows-x64\daisy.exe
 ```
 
-**判定标准**
+### 5.2 剩余项（按优先级）
 
 | 检查 | 通过条件 | 失败先看 |
 | --- | --- | --- |
-| DPAPI 单测 | 5/5 通过；`key.bin` 里搜不到明文密钥 | `dpapi` 模块的 `protect` / `unprotect` |
-| 双击 exe | 不弹黑框；资源管理器显示雏菊图标 | `main.rs` 的 `windows_subsystem`；`build.rs` 的 rc 编译告警 |
-| 首次运行 | `%APPDATA%\Daisy` 下出现 `daisy.db` + `key.bin`，日志里「密钥来源：Windows DPAPI」 | `key_provider` 分支 |
-| 本地终端 | PowerShell 起来即有提示符；`dir` 的中文文件名不乱码 | `DAISY_SHELL`；`[Console]::OutputEncoding` |
+| SSH（Windows 客户端） | 密码与 RSA 各连通一台真实主机 | 与 macOS 同一套代码，先看凭据解密 |
+| 代理隧道 | SOCKS5 与 HTTP CONNECT 各通一次 | `daisy-net` 的 dialer |
+| RDP 分辨率 / 缩放 | 拖窗口改分辨率；四档缩放切换 | `daisy-rdp/src/display.rs` |
 | 终端 TUI | 在 `wsl` / `vim` 里方向键、Tab 不被界面截走 | `terminal.rs` 的 `EventFilter` |
-| SSH | 密码与 RSA 各连通一台真实主机 | 与 macOS 同一套代码，先看凭据解密 |
-| RDP | 画面 / 键鼠 / 剪贴板 / 分辨率 / 缩放 五项 | `PENDING-TESTS.md` 的 P1（证书）与 P3 |
-| 代理 | SOCKS5 与 HTTP CONNECT 各通一次 | `daisy-net` 的 dialer |
+| 双击 exe | 资源管理器显示雏菊图标（无黑框已确认） | `build.rs` 的 rc 编译告警 |
 | 干净机器 | 没有 VC++ 运行库的机器上也能起（静态 CRT） | `build.rs` 的 `CMAKE_MSVC_RUNTIME_LIBRARY` |
+
+已确认通过的：DPAPI 开库（`key.bin` 生成且能解）、本地 PowerShell 终端与中文显示、
+双击启动无控制台、RDP 画面 / 键鼠 / 剪贴板（文本与文件双向、Windows 端延迟渲染）。
 
 ---
 
@@ -173,7 +173,7 @@ pwsh -File scripts\build-windows.ps1
 
 | # | 风险 | 等级 | 对策 |
 | --- | --- | --- | --- |
-| R19 | **FreeRDP 首次 MSVC 链接大概率缺库** | 中 | 库清单在 `build.rs::configure_windows` 集中一处，按 `unresolved external` 逐个补；不改业务代码 |
+| R19 | **FreeRDP 首次 MSVC 链接大概率缺库** | 低（已归档） | 实测首次链接一次通过；库清单仍在 `build.rs::configure_windows` 集中一处，将来缺库照旧按 `unresolved external` 逐个补 |
 | R20 | **DPAPI 与登录方式耦合**：域账户、服务账户、漫游配置文件下行为可能不同 | 中 | 三条退路已排：解不开就硬报错并给出可执行的提示；DPAPI 不可用退回内置密钥且不写 `key.bin` |
 | R21 | **ConPTY 的 UTF-8 假设未验证** | 中 | `DAISY_SHELL` 逃逸口；若 `[Console]::OutputEncoding` 在某版本上无效，改为启动脚本里 `chcp 65001` |
 | R22 | 等宽中文的 NSimSun 在部分精简版 Windows 上缺失 | 低 | `monospace_candidates()` 返回空表时自动回落比例字体（只是对齐变差，不缺字） |

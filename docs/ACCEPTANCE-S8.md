@@ -5,6 +5,10 @@
 >
 > **还没验的部分统一记在 [`PENDING-TESTS.md`](PENDING-TESTS.md)**（含命令、判定标准、
 > 失败排查），本文档只记「已经验过并留下证据」的内容。
+>
+> 本文是**按时间追加**的验收流水，越往后越新；当前的整体状态以 [README](../README.md)
+> 的功能表为准。文中引用的部分截图（`rdp-*.png`）在早期整理时没有随仓库保存，
+> 判定以表格里的日志摘录与命令输出为准。
 
 ---
 
@@ -772,3 +776,24 @@ WARN RDP 会话「IPv6 回环」结束：RDP 连接失败：传输层失败（Th
 - `scripts/check.sh` 全绿：`fmt --check` → 工作区测试 **601 通过** → clippy 零警告 →
   Windows 目标交叉检查通过 → 界面冒烟通过。
 - 新增 4 条单测（脚本解析、坏脚本报错、修饰键抬起顺序、Shift 按需插入）。
+
+---
+
+## 2026-12-07 Windows 客户端验收（0.3.16 / 0.3.17）
+
+这一轮验收的是**反方向**：Daisy 跑在 Windows 上，去连别的机器。环境
+`win-dev`（Win10 IoT LTSC x64，经 RDP 操作，无 SSH）。
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| 构建 | ✅ | 0.3.16 首次全量 `1m 46s`；0.3.17 增量 `58.72s`，7 个 crate 全部编到当前版本 |
+| 启动 | ✅ | 窗口标题 `Daisy 0.3.17`、右下角 `v0.3.17`，主机列表与本地 PowerShell 终端正常，无黑框控制台 |
+| 数据目录 | ✅ | `%APPDATA%\Daisy` 下只有 `data` 一层，里面是 `daisy.db` / `key.bin` / `config.toml` / `logs`（`dir /b` 实测） |
+| 文件剪贴板（Windows 端，延迟渲染） | ✅ | 本地只声明 `FILEDESCRIPTORW` + `FILECONTENTS`，粘贴时才 `IStream::Read` 拉字节；40 MB 级文件不再冻结界面，带系统进度框（`FD_PROGRESSUI`） |
+| 文件剪贴板（macOS 端） | ✅ | 全量下载后落盘 `~/Library/Caches/Daisy/clipboard/<时间戳>/` 再挂 `file-url`，Finder 里 `⌘V` 可取；右键没有「粘贴项目」是系统限制，非缺陷 |
+| 下载进度 | ✅ | 横幅显示 `已收 / 总计`，修掉了「一开局就 100%」（曾误用预分配缓冲的 `len()` 当已收字节） |
+| 吞吐 | ✅ | 同一对机器 0.65 → 3.57 → 4.44 MB/s；块大小阶梯 1→2→4 MB，拟合上限约 5.3 MB/s（疑似链路真实上行） |
+| 剪贴板缓存清理 | ✅ | 下一批整批替换 + 启动时清超过 24 小时的批次 |
+
+仍未验：Windows 客户端侧的 SSH、代理隧道、RDP 分辨率与缩放（见
+[`PLATFORM-WINDOWS.md`](PLATFORM-WINDOWS.md) §5.2）。

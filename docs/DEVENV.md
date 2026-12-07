@@ -36,7 +36,7 @@
 | --- | --- |
 | `aarch64-apple-darwin` | macOS Apple Silicon，本地开发主目标 |
 | `x86_64-apple-darwin` | macOS Intel，发布兼容 |
-| `x86_64-pc-windows-msvc` | Windows x64。开发期用于 `cargo check --target` 交叉检查；实际链接与打包在 S11 Windows 适配阶段完成 |
+| `x86_64-pc-windows-msvc` | Windows x64。开发期用于 `cargo check --target` 交叉检查；真正的链接与打包在 `win-dev`（Win10）上完成，见 [DEVENV-WINDOWS.md](DEVENV-WINDOWS.md) |
 
 > 注意：在 macOS 上无法真正**链接** `x86_64-pc-windows-msvc` 产物（缺 MSVC 链接器）。所以开发期的用法是 `cargo check`，不是 `cargo build`。
 

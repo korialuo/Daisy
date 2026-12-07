@@ -181,6 +181,32 @@ release 构建   17 分 54 秒（首次；debug 约 1 分 12 秒增量）
 启动验证：窗口标题 `Daisy 0.2.3`，中文界面正常，**没有黑框控制台**，左侧主机/代理与本地
 PowerShell 终端（ConPTY）都可用。只剩 `LNK4099`（openssl 的 `ossl_static.pdb` 缺失）警告，无害。
 
+### 3.2 复测（2026-12-07，0.3.17）
+
+```
+增量构建   58.7 秒（只改了 host_form.rs 与版本号，target 缓存还在）
+产物       daisy.exe   34,204,672 字节
+打包       Daisy-0.3.17-windows-x64.zip   13,797,343 字节（约 60 秒）
+```
+
+这次同步源码不用 tar 包，改成「下 GitHub archive 的 zip + `robocopy /E`」——
+**只覆盖同名文件、不删 `target/` 和 `dist/`**，增量缓存得以保留：
+
+```powershell
+$zip='C:\dev\daisy-src.zip'; $tmp='C:\dev\daisy-new'
+Invoke-WebRequest 'https://ghfast.top/https://github.com/korialuo/daisy/archive/refs/heads/main.zip' -OutFile $zip
+Expand-Archive $zip -DestinationPath $tmp -Force
+robocopy (Join-Path $tmp 'Daisy-main') 'C:\dev\daisy' /E /NFL /NDL /NJH /NJS /R:1 /W:1
+```
+
+两个实测坑：
+
+- **打包不要用 `Compress-Archive <目录>\*`**：`dist\Daisy-windows-x64` 里若混进别的 exe
+  （比如留了一份旧版本做对照），zip 会把这些无关文件一起打进去，体积从 13.8 MB 涨到 27.6 MB。
+  显式列出 `daisy.exe,LICENSE,README.md`。
+- **`Get-Content -Tail` 读正在写入的 `build.log` 会拿到旧快照**（读到 7.9 KB 而实际已 42 KB），
+  要改用 `Select-String -Pattern xxx | Select-Object -Last N`。
+
 **同步源码到这台机器**：`sendclip` 只能发文本，二进制传不过去。走公开仓库 + 代理：
 
 ```powershell
@@ -201,7 +227,7 @@ tar -xzf C:\dev\src.tar.gz --strip-components=1 -C C:\dev\daisy
 | 主密钥 | `EmbeddedKey`（混淆） | `DpapiKey`（真加密，`key.bin`） |
 | 本地 shell | `$SHELL -l` | `powershell.exe -NoLogo -NoExit -Command ...` |
 | exe/窗口图标 | `daisy.icns` + `with_icon` | `daisy-icon.ico`（资源）+ `with_icon`（窗口） |
-| 控制台 | 终端里跑，日志能看见 stderr | GUI 子系统，**stderr 没有去处**，全看 `%APPDATA%\Daisy\logs` |
+| 控制台 | 终端里跑，日志能看见 stderr | GUI 子系统，**stderr 没有去处**，全看 `%APPDATA%\Daisy\data\logs` |
 
 ---
 
