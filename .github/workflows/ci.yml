@@ -4,27 +4,65 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # 缓存键里带上它：改版本时自动失效，不用手工清缓存
+  FREERDP_VERSION: 3.32.1
 
 jobs:
-  # macOS 是当前开发主平台，跑完整质量门
-  macos:
-    name: macOS · fmt + clippy + test + 交叉 check
-    runs-on: macos-14
+  # 格式检查单独跑在 ubuntu 上：秒级、无依赖，任何一次推送都能给出结论。
+  fmt:
+    name: 格式检查 · rustfmt
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # 工具链完全由 rust-toolchain.toml 决定，避免两处版本打架
+      # 只用 rustfmt，不按 rust-toolchain.toml 装三个 target（那是给 macOS 构建用的）
+      - name: 安装工具链
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt
+
+      - name: cargo fmt --check
+        run: cargo +1.99.0 fmt --all -- --check
+
+  macos:
+    name: macOS · clippy + test + 交叉 check
+    # 必须显式要 Intel 镜像：`macos-14` / `macos-latest` 现在解析成
+    # `macos-XX-arm64-us-default`，本账号拿不到那个配置，job 会在
+    # 1 秒内以 "configuration ... is not supported" 被取消。
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      # 版本、components、targets 全由 rust-toolchain.toml 决定
       - name: 安装工具链（读取 rust-toolchain.toml）
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: 格式检查
-        run: cargo fmt --all -- --check
+      - name: 构建依赖
+        run: |
+          for f in openssl@3 cmake ninja; do
+            brew list "$f" >/dev/null 2>&1 || brew install "$f"
+          done
+
+      # FreeRDP 静态库是本项目的前置：daisy-rdp/build.rs 找不到
+      # vendor/dist/freerdp-macos-* 会直接 panic，后面 clippy / test 全跑不了。
+      # 编译一次十几分钟，所以按「版本 + 架构 + 构建脚本哈希」缓存安装目录。
+      - name: 恢复 FreeRDP 静态库
+        id: freerdp
+        uses: actions/cache@v4
+        with:
+          path: vendor/dist
+          key: freerdp-${{ env.FREERDP_VERSION }}-${{ runner.arch }}-${{ hashFiles('scripts/build-freerdp.sh', 'scripts/fetch-freerdp.sh') }}
+
+      - name: 构建 FreeRDP（缓存未命中时）
+        if: steps.freerdp.outputs.cache-hit != 'true'
+        run: |
+          scripts/fetch-freerdp.sh
+          scripts/build-freerdp.sh
 
       - name: clippy 零警告
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -32,25 +70,8 @@ jobs:
       - name: 单元测试
         run: cargo test --workspace
 
-      # 交叉 check 的假 OpenSSL 安装目录要借宿主的 openssl@3 头文件；
-      # runner 上通常已有，这条负责兜住没有的镜像。
-      - name: 确保 openssl@3 存在（交叉 check 用头文件）
-        run: brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-
       - name: Windows 交叉 check（全工作区，桩编译器 + 假 OpenSSL）
         run: scripts/check-windows.sh --clippy
 
-      - name: 界面烟雾测试
-        run: DAISY_SMOKE_MS=3000 cargo run -q -p daisy-app
-
-  # Windows 构建在 S11 适配阶段启用。
-  # 届时需要先构建 FreeRDP 静态库（CMake + vcpkg + Strawberry Perl + NASM），
-  # 再跑 daisy-rdp 的真实链接与打包。
-  # windows:
-  #   name: Windows · build + test
-  #   runs-on: windows-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - run: rustup show
-  #     - uses: Swatinem/rust-cache@v2
-  #     - run: cargo test --workspace
+      # 界面烟雾测试只在有图形会话的机器上有意义：runner 没有 WindowServer，
+      # 拉起窗口会超时。本地提交前跑 scripts/check.sh 覆盖这一段。
