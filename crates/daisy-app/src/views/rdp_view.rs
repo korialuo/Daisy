@@ -1840,10 +1840,7 @@ impl RdpView {
 				match arboard::Clipboard::new()
 					.and_then(|mut clipboard| clipboard.set_text(text.clone()))
 				{
-					Ok(()) => self.notify(
-						format!("已复制 {} 字", text.chars().count()),
-						false,
-					),
+					Ok(()) => self.notify(format!("已复制 {} 字", text.chars().count()), false),
 					Err(error) => tracing::info!("[剪贴板] 写系统剪贴板失败：{error}"),
 				}
 			}
@@ -2027,9 +2024,7 @@ impl RdpView {
 			};
 			let broadcast = self.session.clipboard_server_broadcast();
 			if broadcast {
-				tracing::warn!(
-					"[剪贴板] 远端已广播内容但数据未到（协议层卡住，{detail}）"
-				);
+				tracing::warn!("[剪贴板] 远端已广播内容但数据未到（协议层卡住，{detail}）");
 			} else {
 				tracing::warn!("[剪贴板] 远端没有把剪贴板变化发过来（{detail}）");
 			}
@@ -3314,7 +3309,9 @@ fn batch_age(name: &str) -> Option<std::time::Duration> {
 		.duration_since(std::time::UNIX_EPOCH)
 		.ok()?
 		.as_millis() as u64;
-	Some(std::time::Duration::from_millis(now_ms.saturating_sub(created_ms)))
+	Some(std::time::Duration::from_millis(
+		now_ms.saturating_sub(created_ms),
+	))
 }
 
 /// 删掉超过 `max_age` 的缓存批次，返回删掉的条目数。

@@ -857,7 +857,8 @@ mod tests {
 	}
 
 	#[test]
-	fn cert_applies_only_to_the_recorded_endpoint() {		let recorded = ("10.0.0.9".to_string(), 3389u16);
+	fn cert_applies_only_to_the_recorded_endpoint() {
+		let recorded = ("10.0.0.9".to_string(), 3389u16);
 		assert!(cert_applies(Some(&recorded), "10.0.0.9", 3389));
 		// 改了地址或端口，旧指纹就不属于这个目标
 		assert!(!cert_applies(Some(&recorded), "10.0.0.10", 3389));

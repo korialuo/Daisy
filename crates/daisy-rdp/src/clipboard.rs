@@ -465,8 +465,7 @@ impl Download {
 		if !self.ranges_started || self.expected == 0 {
 			return;
 		}
-		while self.next_pos < self.expected
-			&& self.in_flight.len() + self.queued.len() < self.depth
+		while self.next_pos < self.expected && self.in_flight.len() + self.queued.len() < self.depth
 		{
 			let count = (self.expected - self.next_pos).min(u64::from(self.chunk)) as u32;
 			self.queued.push_back(FileRequest {
@@ -581,9 +580,7 @@ impl Download {
 				let request = self.in_flight.remove(i).request;
 				self.failed = Some(format!(
 					"下载「{}」超时：pos={} 的块请求 {} 次后服务端仍无响应",
-					self.entries[self.index].name,
-					request.position,
-					FILE_REQUEST_MAX_RETRIES
+					self.entries[self.index].name, request.position, FILE_REQUEST_MAX_RETRIES
 				));
 				return Vec::new();
 			}
@@ -617,9 +614,7 @@ impl Download {
 			return;
 		};
 		let InFlight {
-			request,
-			sent_at,
-			..
+			request, sent_at, ..
 		} = self.in_flight.remove(pos);
 
 		if !ok {
@@ -836,7 +831,11 @@ impl Download {
 	/// （`vec![0u8; expected]`），len 从第一块起就等于总长度，进度条会
 	/// 在收到 SIZE 应答的瞬间跳到 100%，然后一直挂着不动。
 	fn delivered(&self) -> u64 {
-		self.completed.iter().map(|f| f.data.len() as u64).sum::<u64>() + self.received
+		self.completed
+			.iter()
+			.map(|f| f.data.len() as u64)
+			.sum::<u64>()
+			+ self.received
 	}
 }
 
@@ -1310,19 +1309,18 @@ impl Clipboard {
 			}
 		};
 		match action {
-			Some(Action::Accept(pending)) => match Download::start(
-				pending.entries,
-				pending.clip_data_id,
-			) {
-				Ok(download) => {
-					let count = download.entries.len();
-					self.lock().download = Some(download);
-					tracing::info!("[剪贴板] 开始下载远端文件（共 {count} 个）");
-				},
-				Err(error) => {
-					tracing::warn!("[剪贴板] 远端文件下载取消：{error}");
-					self.lock().download_error = Some(error);
-				},
+			Some(Action::Accept(pending)) => {
+				match Download::start(pending.entries, pending.clip_data_id) {
+					Ok(download) => {
+						let count = download.entries.len();
+						self.lock().download = Some(download);
+						tracing::info!("[剪贴板] 开始下载远端文件（共 {count} 个）");
+					},
+					Err(error) => {
+						tracing::warn!("[剪贴板] 远端文件下载取消：{error}");
+						self.lock().download_error = Some(error);
+					},
+				}
 			},
 			Some(Action::Expire) => {
 				tracing::info!("[剪贴板] 待接收的远端文件超时作废");
@@ -1330,7 +1328,6 @@ impl Clipboard {
 			None => {},
 		}
 	}
-
 
 	///
 	/// 非延迟路径（macOS/Linux）是先下完才挂剪贴板：40 MB 在慢链路上要几十秒，
@@ -1582,9 +1579,9 @@ impl Clipboard {
 				let outstanding_pos = state.chunk_readers.iter().position(|r| r.sent_at.is_some());
 				if let Some(pos) = outstanding_pos {
 					// 已发的那个超时了吗？（按块大小估算，别把大预取块误判成超时）
-					let timed_out = state.chunk_readers[pos]
-						.sent_at
-						.is_some_and(|at| at.elapsed() >= request_wait(state.chunk_readers[pos].len));
+					let timed_out = state.chunk_readers[pos].sent_at.is_some_and(|at| {
+						at.elapsed() >= request_wait(state.chunk_readers[pos].len)
+					});
 					if !timed_out {
 						None // 还在等响应，本帧什么都不发
 					} else {
@@ -4181,7 +4178,10 @@ mod file_clipboard_tests {
 			clipboard.state.lock().unwrap().download.is_some(),
 			"接收后应开始下载"
 		);
-		assert!(clipboard.pending_download().is_none(), "确认后待确认态应清空");
+		assert!(
+			clipboard.pending_download().is_none(),
+			"确认后待确认态应清空"
+		);
 		assert_eq!(sent.lock().unwrap().len(), 1, "应只发出第一个 SIZE");
 	}
 
@@ -4239,10 +4239,7 @@ mod file_clipboard_tests {
 		clipboard.discard_pending_download();
 		assert!(clipboard.pending_download().is_none());
 		clipboard.drive_pending_download();
-		assert!(
-			clipboard.lock().download.is_none(),
-			"忽略后不该开始下载"
-		);
+		assert!(clipboard.lock().download.is_none(), "忽略后不该开始下载");
 	}
 
 	/// 挂太久（客户端锁有租期）作废，横幅自动消失。
@@ -4374,7 +4371,11 @@ mod file_clipboard_tests {
 
 		// 乱序/旧流号的响应必须被丢弃，且不能摘掉在飞的请求
 		download.on_response(request.stream_id + 100, true, b"junk");
-		assert_eq!(download.in_flight.len(), 1, "流号不对的响应不该摘下在飞请求");
+		assert_eq!(
+			download.in_flight.len(),
+			1,
+			"流号不对的响应不该摘下在飞请求"
+		);
 
 		// 第一块收齐 → 切到文件 1：先 SIZE
 		download.on_response(request.stream_id, true, b"0123456789");
@@ -4494,10 +4495,7 @@ mod file_clipboard_tests {
 		assert_eq!(first.position, 0);
 		assert_eq!(second.position, u64::from(FILE_CHUNK_SIZE));
 		assert_ne!(first.stream_id, second.stream_id, "并发的请求必须各有流号");
-		assert!(
-			download.pop_request().is_none(),
-			"在飞达到深度上限后不再发"
-		);
+		assert!(download.pop_request().is_none(), "在飞达到深度上限后不再发");
 
 		// 乱序：先回第二块，再回第一块
 		let second_bytes = vec![0x22u8; FILE_CHUNK_SIZE as usize];
@@ -4513,7 +4511,11 @@ mod file_clipboard_tests {
 		assert_eq!(third.position, u64::from(FILE_CHUNK_SIZE) * 2);
 
 		// 拼装结果按顺序，不是按到达顺序
-		download.on_response(third.stream_id, true, &vec![0x33u8; FILE_CHUNK_SIZE as usize]);
+		download.on_response(
+			third.stream_id,
+			true,
+			&vec![0x33u8; FILE_CHUNK_SIZE as usize],
+		);
 		let fourth = download.pop_request().expect("补最后一条");
 		assert_eq!(fourth.count, 100, "最后一块只剩 100 字节");
 		download.on_response(fourth.stream_id, true, &[0x44u8; 100]);

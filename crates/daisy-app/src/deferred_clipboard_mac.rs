@@ -118,9 +118,9 @@ define_class!(
 						"[剪贴板] File Promise 完成：第 {index} 个「{name}」{written} 字节，用时 {} ms",
 						started.elapsed().as_millis()
 					),
-					Err(error) => tracing::warn!(
-						"[剪贴板] File Promise 失败：第 {index} 个「{name}」{error}"
-					),
+					Err(error) => {
+						tracing::warn!("[剪贴板] File Promise 失败：第 {index} 个「{name}」{error}")
+					},
 				}
 				// SAFETY: 裸指针来自 into_raw，系统持有 block 到会话结束。
 				let block = unsafe { &*(handler.0 as *const block2::Block<dyn Fn(*mut NSError)>) };

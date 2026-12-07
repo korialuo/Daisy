@@ -182,12 +182,19 @@ fn press(client: &RdpClient, key: Key, down: bool) {
 /// 解析 `x,y` 形式的桌面坐标。写错就当 0,0——驱动脚本调试用，不值得 panic。
 fn parse_xy(arg: &str) -> (u16, u16) {
 	let mut parts = arg.split(',');
-	let x = parts.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-	let y = parts.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+	let x = parts
+		.next()
+		.and_then(|v| v.trim().parse().ok())
+		.unwrap_or(0);
+	let y = parts
+		.next()
+		.and_then(|v| v.trim().parse().ok())
+		.unwrap_or(0);
 	(x, y)
 }
 
-fn tap(client: &RdpClient, key: Key) {	press(client, key, true);
+fn tap(client: &RdpClient, key: Key) {
+	press(client, key, true);
 	client.input_gap(30);
 	press(client, key, false);
 	client.input_gap(40);

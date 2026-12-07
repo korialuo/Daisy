@@ -470,10 +470,7 @@ impl IDataObject_Impl for DeferredDataObject_Impl {
 		);
 		if etc.cfFormat == self.formats.file_descriptor {
 			if etc.tymed & (TYMED_HGLOBAL.0 as u32) == 0 {
-				tracing::warn!(
-					"[剪贴板] 拒绝描述表：tymed={:#06x} 不含 HGLOBAL",
-					etc.tymed
-				);
+				tracing::warn!("[剪贴板] 拒绝描述表：tymed={:#06x} 不含 HGLOBAL", etc.tymed);
 				return Err(DV_E_TYMED.into());
 			}
 			let only = if etc.lindex >= 0 {
@@ -508,11 +505,7 @@ impl IDataObject_Impl for DeferredDataObject_Impl {
 				);
 				return Err(DV_E_TYMED.into());
 			}
-			let index = if etc.lindex < 0 {
-				0
-			} else {
-				etc.lindex as u32
-			};
+			let index = if etc.lindex < 0 { 0 } else { etc.lindex as u32 };
 			let Some(file) = self.files.get(index as usize) else {
 				return Err(DV_E_LINDEX.into());
 			};
@@ -549,22 +542,14 @@ impl IDataObject_Impl for DeferredDataObject_Impl {
 			if etc.tymed & (TYMED_HGLOBAL.0 as u32) == 0 {
 				return DV_E_TYMED;
 			}
-			if index_ok {
-				S_OK
-			} else {
-				DV_E_LINDEX
-			}
+			if index_ok { S_OK } else { DV_E_LINDEX }
 		} else if etc.cfFormat == self.formats.file_contents {
 			// 这里必须与 `GetData` 完全一致：声明只给 IStream，就不能对
 			// `TYMED_HGLOBAL` 的询问回 S_OK。
 			if etc.tymed & (TYMED_ISTREAM.0 as u32) == 0 {
 				return DV_E_TYMED;
 			}
-			if index_ok {
-				S_OK
-			} else {
-				DV_E_LINDEX
-			}
+			if index_ok { S_OK } else { DV_E_LINDEX }
 		} else {
 			S_FALSE
 		}
@@ -597,11 +582,8 @@ impl IDataObject_Impl for DeferredDataObject_Impl {
 		// 一个文件一条 `FileContents`（lindex = 文件序号）。只给 lindex=0 时，
 		// 只有第一个文件取得到内容，其余在组里「有描述符没有内容」，
 		// shell 按描述符数量取内容就索引越界——同样是「数组绑定无效」。
-		let mut formats = vec![self.format_etc(
-			self.formats.file_descriptor,
-			TYMED_HGLOBAL.0 as u32,
-			-1,
-		)];
+		let mut formats =
+			vec![self.format_etc(self.formats.file_descriptor, TYMED_HGLOBAL.0 as u32, -1)];
 		for index in 0..self.files.len() {
 			formats.push(self.format_etc(
 				self.formats.file_contents,

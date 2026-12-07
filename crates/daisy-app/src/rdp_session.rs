@@ -816,9 +816,7 @@ fn run(
 						// 「图形初始化失败」的红字，过几秒又自己消失。
 						// 界面侧会在收到 `DisplayReady` 后自己重发。
 						if matches!(error, daisy_rdp::RdpError::DisplayNotReady) {
-							tracing::debug!(
-								"[分辨率] {width}×{height} 暂缓：显示通道还没就绪"
-							);
+							tracing::debug!("[分辨率] {width}×{height} 暂缓：显示通道还没就绪");
 						} else {
 							tracing::warn!("[分辨率] {width}×{height} 请求失败：{error}");
 							let _ = statuses.send(RdpStatus::ResizeFailed(error.to_string()));
