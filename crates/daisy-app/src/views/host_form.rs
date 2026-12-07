@@ -218,6 +218,7 @@ pub fn ui(
 				});
 
 				// 协议。RDP 的连接界面尚在 S8 收尾，先允许保存。
+				let protocol_before = state.host.protocol;
 				super::field_ui(ui, "协议", |ui| {
 					egui::ComboBox::from_id_salt("protocol")
 						.selected_text(state.host.protocol.as_str().to_uppercase())
@@ -226,6 +227,15 @@ pub fn ui(
 							ui.selectable_value(&mut state.host.protocol, Protocol::Rdp, "RDP");
 						});
 				});
+				// 换协议就换默认端口（SSH 22 / RDP 3389）。只在端口还是
+				// **原协议的默认值**时才动——用户手填的 2222 不该被吞掉。
+				if state.host.protocol != protocol_before {
+					state.host.port = port_after_protocol_switch(
+						protocol_before,
+						state.host.protocol,
+						state.host.port,
+					);
+				}
 
 				super::field(ui, "地址", |ui| {
 					super::text_row(
@@ -605,6 +615,18 @@ fn jump_picker(
 	});
 }
 
+/// 切换协议后端口应该变成什么。
+///
+/// 只处理「端口还是原协议默认值」这一种情况（SSH 22 ↔ RDP 3389）：
+/// 用户如果已经把端口改成 2222 这类自定义值，说明他自己有安排，
+/// 换协议时不该被悄悄覆盖。
+fn port_after_protocol_switch(from: Protocol, to: Protocol, port: u16) -> u16 {
+	if from == to || port != from.default_port() {
+		return port;
+	}
+	to.default_port()
+}
+
 /// 库里那枚指纹是否仍然适用于表单当前填写的地址。
 ///
 /// 用户改了地址 / 端口之后，旧指纹就不属于新目标了——继续显示会让人
@@ -808,8 +830,34 @@ mod tests {
 	}
 
 	#[test]
-	fn cert_applies_only_to_the_recorded_endpoint() {
-		let recorded = ("10.0.0.9".to_string(), 3389u16);
+	fn protocol_switch_carries_the_default_port() {
+		// 默认值之间互切：22 ↔ 3389
+		assert_eq!(
+			port_after_protocol_switch(Protocol::Ssh, Protocol::Rdp, 22),
+			3389
+		);
+		assert_eq!(
+			port_after_protocol_switch(Protocol::Rdp, Protocol::Ssh, 3389),
+			22
+		);
+		// 用户自己填过端口，就别动它
+		assert_eq!(
+			port_after_protocol_switch(Protocol::Ssh, Protocol::Rdp, 2222),
+			2222
+		);
+		assert_eq!(
+			port_after_protocol_switch(Protocol::Rdp, Protocol::Ssh, 13389),
+			13389
+		);
+		// 同一个协议不算切换
+		assert_eq!(
+			port_after_protocol_switch(Protocol::Ssh, Protocol::Ssh, 22),
+			22
+		);
+	}
+
+	#[test]
+	fn cert_applies_only_to_the_recorded_endpoint() {		let recorded = ("10.0.0.9".to_string(), 3389u16);
 		assert!(cert_applies(Some(&recorded), "10.0.0.9", 3389));
 		// 改了地址或端口，旧指纹就不属于这个目标
 		assert!(!cert_applies(Some(&recorded), "10.0.0.10", 3389));
