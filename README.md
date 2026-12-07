@@ -186,6 +186,11 @@ DAISY_DATA_DIR=/tmp/daisy-demo DAISY_SMOKE_MS=8000 cargo run -p daisy-app
 
 验收记录（`docs/ACCEPTANCE-*.md`）保留了各阶段真机验证的原始日志与结论。
 
+> **关于文档里的地址**：凡是出现的主机地址都取自文档保留段——IPv4 用
+> `192.0.2.0/24`、`198.51.100.0/24`（RFC 5737）、IPv6 用 `2001:db8::/32`（RFC 3849），
+> 域名用 `example.com`，主机名与用户名是 `win-dev`、`dba` 这类代称。
+> 它们只用来描述拓扑关系，不对应任何真实机器；照抄不保证能连上。
+
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。

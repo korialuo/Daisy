@@ -1014,7 +1014,7 @@ mod tests {
 
 	#[test]
 	fn home_name_strips_path() {
-		assert_eq!(home_name("/home/user"), "korialuo");
+		assert_eq!(home_name("/home/user"), "user");
 		assert_eq!(home_name("/root"), "root");
 		assert_eq!(home_name("/"), "/");
 	}
