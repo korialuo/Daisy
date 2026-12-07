@@ -88,12 +88,21 @@ jobs:
       - name: 测试失败摘要
         if: failure()
         run: |
+          # 三处都写：job summary（人看）、annotation（公开 API 可读，
+          # 公开仓库的 job 日志要授权才能下载）、以及步骤日志本身。
           {
             echo '### 单元测试失败'
             echo '```'
-            grep -E '^(failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked|test result: FAILED)' /tmp/test.log | head -80
+            grep -E '^(failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked)' /tmp/test.log | head -40
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+          grep -E '^(failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked)' /tmp/test.log \
+            | head -20 \
+            | while IFS= read -r line; do
+                echo "::error title=单元测试失败::${line//$'\r'/}"
+              done
+
           tail -40 /tmp/test.log
 
       - name: Windows 交叉 check（全工作区，桩编译器 + 假 OpenSSL）
