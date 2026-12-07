@@ -506,6 +506,9 @@ impl Download {
 		});
 		self.expected = 0;
 		self.index += 1;
+		// 字节数已经记进 `completed`：`received` 必须归零，否则下一个文件
+		// （或完成态本身）的进度会把这一份再算一遍，直接超 100%。
+		self.received = 0;
 	}
 
 	/// 超限检查：任何一个文件超过 [`MAX_FILE_SIZE`] 都直接失败。
@@ -825,6 +828,15 @@ impl Download {
 			return None;
 		}
 		Some(std::mem::take(&mut self.completed))
+	}
+
+	/// 已就位的字节数：前面完成的文件 + 当前文件真正收到的部分。
+	///
+	/// **不能用 `buffer.len()`**：`begin_ranges` 按整文件大小预分配
+	/// （`vec![0u8; expected]`），len 从第一块起就等于总长度，进度条会
+	/// 在收到 SIZE 应答的瞬间跳到 100%，然后一直挂着不动。
+	fn delivered(&self) -> u64 {
+		self.completed.iter().map(|f| f.data.len() as u64).sum::<u64>() + self.received
 	}
 }
 
@@ -1327,13 +1339,7 @@ impl Clipboard {
 		let state = self.lock();
 		let download = state.download.as_ref()?;
 		let total = download.entries.iter().map(|e| e.size).sum::<u64>();
-		let done = download
-			.completed
-			.iter()
-			.map(|f| f.data.len() as u64)
-			.sum::<u64>()
-			+ download.buffer.len() as u64;
-		Some((done, total))
+		Some((download.delivered(), total))
 	}
 
 	/// 取走远端文件清单（延迟渲染）。收到描述表后由 [`Self::take_remote_manifest`]
@@ -4395,6 +4401,77 @@ mod file_clipboard_tests {
 	}
 
 	/// 流水线：一个 3.5 块的文件应在飞多条、位置顺序推进、streamId 各不相同；
+	/// 进度必须是「真正到手的字节」而不是缓冲容量。
+	///
+	/// 真机（2026-12-07，mac 复制 38.7 MB 到 win-dev）：横幅一出现就是
+	/// 100%，因为 `begin_ranges` 按整文件大小预分配（`vec![0u8; expected]`），
+	/// 拿 `buffer.len()` 当已收字节时，收到 SIZE 应答那一刻就等于总长度。
+	#[test]
+	fn progress_tracks_received_bytes_not_allocation() {
+		let chunk = u64::from(FILE_CHUNK_SIZE);
+		let size = chunk * 2;
+		let mut download = Download::start(
+			vec![FileEntry {
+				name: "big.bin".into(),
+				size,
+			}],
+			None,
+		)
+		.expect("应能开始");
+		assert_eq!(download.delivered(), 0, "还没取字节，进度必须为 0");
+
+		let size_request = download.pop_request().expect("先发 SIZE");
+		download.on_response(size_request.stream_id, true, &size.to_le_bytes());
+		assert_eq!(
+			download.delivered(),
+			0,
+			"SIZE 应答只做预分配，不代表收到字节"
+		);
+
+		let first = download.pop_request().expect("第 1 条 RANGE");
+		download.on_response(first.stream_id, true, &vec![0u8; FILE_CHUNK_SIZE as usize]);
+		assert_eq!(download.delivered(), chunk);
+
+		let second = download.pop_request().expect("第 2 条 RANGE");
+		download.on_response(second.stream_id, true, &vec![0u8; FILE_CHUNK_SIZE as usize]);
+		assert!(download.finished);
+		assert_eq!(download.delivered(), size, "全部到手才满格");
+	}
+
+	/// 多文件切换时不能把上一个文件的已收字节累加到下一个上。
+	#[test]
+	fn progress_does_not_carry_over_between_files() {
+		let half = u64::from(FILE_CHUNK_SIZE) / 2;
+		let mut download = Download::start(
+			vec![
+				FileEntry {
+					name: "a.bin".into(),
+					size: half,
+				},
+				FileEntry {
+					name: "b.bin".into(),
+					size: half,
+				},
+			],
+			None,
+		)
+		.expect("应能开始");
+
+		let size_a = download.pop_request().expect("A 的 SIZE");
+		download.on_response(size_a.stream_id, true, &half.to_le_bytes());
+		let range_a = download.pop_request().expect("A 的 RANGE");
+		download.on_response(range_a.stream_id, true, &vec![0u8; half as usize]);
+		assert_eq!(download.delivered(), half, "第一个文件完成后应是一半");
+
+		let size_b = download.pop_request().expect("B 的 SIZE");
+		download.on_response(size_b.stream_id, true, &half.to_le_bytes());
+		assert_eq!(
+			download.delivered(),
+			half,
+			"切到下一个文件不能把上一个的字节数再算一遍"
+		);
+	}
+
 	/// 响应乱序到达也必须按 `position` 正确落位。
 	#[test]
 	fn download_pipelines_and_reorders() {
