@@ -1,9 +1,9 @@
 # Daisy
 
-跨平台的远程连接工具：SSH、RDP、代理隧道，单窗口多标签。
+跨平台的远程连接工具：SSH、RDP、SFTP，代理隧道与跳板机，单窗口多标签。
 
 界面用 egui 绘制，终端渲染基于 `alacritty_terminal`，本地库用 SQLCipher 加密，
-凭据字段再做一层 AES-256-GCM。
+凭据字段再用 HKDF 派生密钥做一层 AES-256-GCM。
 
 ![主界面](assets/screenshots/main.png)
 
@@ -18,8 +18,9 @@
 | 本地终端（PTY + VTE 渲染，`vim` 彩色正常） | ✅ |
 | 终端文本选择与复制粘贴（拖选 / 双击选词 / 三击选行、右键菜单复制粘贴、`⌘C` `⌘V`） | ✅ |
 | SSH：密码 / RSA 密钥双认证，IP / 域名 / IPv6 | ✅ 已在真实 Linux（CentOS Stream 9 / OpenSSH 9.9）验收 |
+| SFTP 文件管理：浏览、上传、下载、删除、复制粘贴 | ✅ |
 | 代理隧道：SOCKS5 / HTTP CONNECT / 跳板机（ProxyJump） | ✅ |
-| 主机管理：分组树（两层）、搜索、排序、右键菜单、拖拽重排标签页 | ✅ |
+| 主机管理：分组树（两层）、搜索、右键菜单、拖拽排序、多标签重排 | ✅ |
 | 主题（深/浅）、界面缩放、终端字号与配色 | ✅ |
 | 全局提示浮层、状态栏、日志落盘 | ✅ |
 | RDP：连接、认证、画面显示（FreeRDP 3.x FFI + 专用会话线程） | ✅ 已在真实 Windows Server 上验证出图 |
@@ -27,6 +28,8 @@
 | RDP：画面缩放四档（适应窗口 / 铺满 / 原始大小 / 自定义 25%–400%，按主机记忆） | ✅ |
 | RDP：Windows 光标（服务端下发位图 → 本地解码绘制，画出后隐藏本机光标） | ✅ |
 | RDP：剪贴板（文本与文件，双向；文件走 MS-RDPECLIP 分片传输） | ✅ 已在真实 Windows 上双向验收 |
+| RDP：剪贴板延迟渲染（Windows 端粘贴时才取字节，与 mstsc 一致） | ✅ |
+| RDP：证书指纹（首连记录，变更时二次确认） | ✅ |
 | RDP：分辨率动态调整（跟随窗口 / 固定档，按主机记忆） | ✅ |
 | RDP：内容放大倍数（100%–500%，独立于分辨率，按主机记忆） | ✅ |
 | Windows 适配 | ✅ 已在真实 Windows 10 上构建运行（x64，静态链接 `+crt-static`） |
@@ -42,8 +45,11 @@
 ```bash
 scripts/fetch-freerdp.sh    # 首次：拉 FreeRDP 3.32.1 源码到 vendor/freerdp（带 SHA256 校验）
 scripts/build-freerdp.sh    # 首次：编静态库到 vendor/dist/freerdp-macos-<arch>，耗时较长
-cargo build --release
+cargo build --release -p daisy-app
 ```
+
+工作区有多个 crate，`cargo build/run` 要带 `-p daisy-app`，否则 cargo 会报
+「could not determine which binary to run」。
 
 开发环境（工具链版本、target 清单、代理配置）的完整记录见
 [docs/DEVENV.md](docs/DEVENV.md)。
@@ -51,7 +57,7 @@ cargo build --release
 ## 运行
 
 ```bash
-cargo run --release          # 或 ./target/release/daisy-app
+cargo run --release -p daisy-app      # 或 ./target/release/daisy-app
 ```
 
 打包成 macOS 应用：
@@ -63,6 +69,9 @@ scripts/build-macos.sh       # → dist/Daisy.app 与 dist/Daisy-<版本>-releas
 打包脚本会校验二进制没有指向 Homebrew / `/usr/local` 的动态库依赖——
 本机装了 Homebrew 时，动态依赖会让程序在干净机器上直接起不来。
 
+Windows 侧没有安装包：`dist\Daisy-windows-x64\daisy.exe` 双击就能运行，
+静态链接、不依赖 VC 运行时，拷到别的机器也一样。
+
 ### Windows（最低 Windows 10 x64）
 
 前置比 macOS 多几样（MSVC + CMake + vcpkg + Perl + NASM + LLVM），
@@ -73,9 +82,12 @@ pwsh -File scripts\build-freerdp.ps1 -Clean   # 首次：FreeRDP 静态库（vcp
 pwsh -File scripts\build-windows.ps1          # → dist\Daisy-windows-x64\{daisy.exe} + zip
 ```
 
-> **Windows 侧尚未在真机验收**：工具链与构建脚本已就绪，目前做到「全工作区
-> Windows 目标交叉检查通过 + 构建脚本可跑」，还没有在真实 Windows 机器上出包并运行。
-> 装机清单、验证命令与已知坑见 [docs/DEVENV-WINDOWS.md](docs/DEVENV-WINDOWS.md)。
+已在 Windows 10 x64 真机上构建、运行并验收：RDP 画面、键鼠注入、剪贴板（文本与文件、
+双向复制粘贴）都跑通过。产物是单个 `daisy.exe`（`+crt-static` 静态链接，不依赖 VC 运行时），
+双击即可运行。
+
+构建时**用 cmd 而不是 PowerShell**：PS 5.1 会把 cargo 的 stderr 当 ErrorRecord 中止。
+装机清单、验证命令与其它已知坑见 [docs/DEVENV-WINDOWS.md](docs/DEVENV-WINDOWS.md)。
 
 ## 质量门禁
 
@@ -101,10 +113,13 @@ Windows 目标交叉检查不是简单的 `cargo check --target`——带原生 
 
 | 内容 | macOS | Windows |
 | --- | --- | --- |
-| 加密库 | `~/Library/Application Support/Daisy/daisy.db` | `%APPDATA%\Daisy\daisy.db` |
-| 主密钥 | 无（内置密钥） | `%APPDATA%\Daisy\key.bin`（DPAPI 加密） |
-| 配置 | `~/Library/Application Support/Daisy/config.toml` | `%APPDATA%\Daisy\config.toml` |
-| 日志 | `~/Library/Application Support/Daisy/logs/daisy.<日期>` | `%APPDATA%\Daisy\logs\daisy.<日期>` |
+| 加密库 | `~/Library/Application Support/Daisy/daisy.db` | `%APPDATA%\Daisy\data\daisy.db` |
+| 主密钥 | 无（内置密钥） | `%APPDATA%\Daisy\data\key.bin`（DPAPI 加密） |
+| 配置 | `~/Library/Application Support/Daisy/config.toml` | `%APPDATA%\Daisy\data\config.toml` |
+| 日志 | `~/Library/Application Support/Daisy/logs/daisy.<日期>` | `%APPDATA%\Daisy\data\logs\daisy.<日期>` |
+
+Windows 上多出的 `data` 层来自 `directories` crate 的 `data_dir()`（`%APPDATA%\Daisy` 下
+只有一个 `data` 目录，真正的文件都在里面）。
 
 日志按日滚动、保留 7 天；界面「设置 → 日志 → 打开」可直接打开目录。
 配置文件**只在改动过配置时才生成**——没改过就用内置默认值。
@@ -119,19 +134,24 @@ Windows 用 DPAPI（真随机的密钥，绑定当前 Windows 用户）。这条
 | --- | --- |
 | `DAISY_DATA_DIR` | 覆盖数据目录（库、配置、日志一起走）。灌测试数据、隔离验证用 |
 | `DAISY_LOG` | 日志级别，**优先于**配置里的 `log_level` |
-| `DAISY_SMOKE_MS` | 指定毫秒后自动关窗；窗口固定到 (80,80) 便于自动化截图 |
+| `DAISY_SMOKE_MS` | 指定毫秒后自动关窗；窗口固定到 (80,80)、尺寸 1200×800，便于自动化截图 |
 | `DAISY_SMOKE_AUTOCONNECT` | 启动后自动连接指定名称的主机（走与双击完全相同的那条路径） |
+| `DAISY_SMOKE_SELECT` | 启动后选中指定名称的主机（选中态的强调条、底部操作条用于截图核对） |
+| `DAISY_SMOKE_TERM_INPUT` | 首帧后往本地终端输入一段文本（`\n` 表示回车），用于截取带输出的终端画面 |
 | `DAISY_SMOKE_RDP_SCALE` | 强制 RDP 会话的初始缩放档（`fit`/`fill`/`actual`/`custom`），用于逐档截图核对 |
 | `DAISY_SMOKE_RDP_DETACH` | 出图后自动把画面独立到单独窗口，用于核对弹窗与全屏 |
 | `DAISY_SMOKE_RDP_KEY` | 会话出图后注入输入：`win+r` 发按键、`move:x,y` 把指针移到指定桌面坐标（用于验证光标位置） |
 | `DAISY_SMOKE_OPEN` | 启动即打开某个窗口：`settings` / `new-host` / `new-proxy` / `edit-host:<名称>`。用于无人值守核对窗口布局 |
 | `DAISY_SEED_PASSWORD` | `seed_host` 示例读口令用（口令不进命令行，避免被 `ps` 看到） |
 
+还有一批只用于验收的钩子（RDP 分辨率 / DPI / 缩放 / 粘贴 / 确认，SFTP 自动下载，
+字体切换、窗口缩放、剪贴板文件），完整清单与语义见 `crates/daisy-app/src/main.rs` 顶部注释。
+
 演示数据与截图辅助：
 
 ```bash
 DAISY_DATA_DIR=/tmp/daisy-demo cargo run -p daisy-app --example seed_group_demo
-DAISY_DATA_DIR=/tmp/daisy-demo DAISY_SMOKE_MS=8000 cargo run
+DAISY_DATA_DIR=/tmp/daisy-demo DAISY_SMOKE_MS=8000 cargo run -p daisy-app
 ```
 
 图标资源由 `scripts/make-icon.py` 生成（需要 Pillow），产出
@@ -141,9 +161,14 @@ DAISY_DATA_DIR=/tmp/daisy-demo DAISY_SMOKE_MS=8000 cargo run
 ## 已知问题
 
 - **RDP over IPv6 只验证到地址层**：地址解析与 TCP 建立已实测，协议层（握手/画面/输入）
-  缺 IPv6 目标机，计划在 Windows 适配阶段补验。
+  仍缺 IPv6 目标机，未做端到端验证。
+- **macOS 上远端文件的粘贴方式受限**：Finder 的右键菜单里没有「粘贴项目」，只能 `⌘V`。
+  原因是系统只接受磁盘上真实存在的 `file-url`（`NSFilePromiseProvider` 在 Finder 里读不到），
+  所以远端文件会先落到 `~/Library/Caches/Daisy/clipboard/<时间戳>/` 再挂剪贴板；
+  这批文件在下次复制或超过 24 小时后自动清理。超过 8 MB 时会先问是否接收——两级 RDP 链里
+  外层的文件通常并不需要。
 - **本地库密钥内置**：按设计取舍——密钥硬编码在二进制里，属于**混淆而非加密**，
-  挡不住对本地文件有读取权限的攻击者。
+  挡不住对本地文件有读取权限的攻击者（Windows 侧用 DPAPI，是真加密）。
 - **日志级别跟随配置文件时**：改级别即时生效，但若启动时设了 `DAISY_LOG`，
   环境变量在整个进程生命周期内优先。
 - **打包未做公证**：`scripts/build-macos.sh` 只做 ad-hoc 签名，本机与内部测试可用；
@@ -155,6 +180,11 @@ DAISY_DATA_DIR=/tmp/daisy-demo DAISY_SMOKE_MS=8000 cargo run
 | --- | --- |
 | [docs/DEVENV.md](docs/DEVENV.md) | macOS 开发环境记录（工具链版本、target 清单、代理配置） |
 | [docs/DEVENV-WINDOWS.md](docs/DEVENV-WINDOWS.md) | Windows 开发环境（工具清单、VS2019/2022 组件、验证命令、已知坑） |
+| [docs/SFTP.md](docs/SFTP.md) | 文件管理的交互约定与路径处理 |
+| [docs/UI-POLISH.md](docs/UI-POLISH.md) | 界面细节清单（间距、字重、浮层位置） |
+| [docs/PLATFORM-WINDOWS.md](docs/PLATFORM-WINDOWS.md) | Windows 平台适配记录 |
+
+验收记录（`docs/ACCEPTANCE-*.md`）保留了各阶段真机验证的原始日志与结论。
 
 ## 许可证
 
@@ -164,13 +194,15 @@ MIT，见 [LICENSE](LICENSE)。
 
 ```
 crates/
-  daisy-core/     领域模型、配置、地址解析、日志初始化（不依赖 GUI 与协议）
+  daisy-core/     领域模型、配置、地址解析、密钥、日志初始化（不依赖 GUI 与协议）
   daisy-store/    SQLCipher 加密库、schema 迁移、字段级加密
   daisy-net/      SOCKS5 / HTTP CONNECT 拨号器、隧道、端口转发
   daisy-ssh/      russh 会话、认证、跳板机、known_hosts
-  daisy-rdp/      FreeRDP FFI 绑定、RAII 封装、目标地址解析
+  daisy-rdp/      FreeRDP FFI 绑定、RAII 封装、剪贴板通道、目标地址解析
   daisy-term/     PTY、VTE 网格、渲染、配色
-  daisy-app/      egui 界面、会话管理、视图
+  daisy-app/      egui 界面、会话管理、视图（终端 / RDP / SFTP / 设置）
 assets/icons/     应用图标（由 scripts/make-icon.py 生成）
-scripts/          构建、打包、质量门禁、图标生成
+scripts/          构建、打包、质量门禁、图标生成、dmg 布局
+docs/             开发环境、平台适配与验收记录
+vendor/           FreeRDP 源码与静态库（由 scripts/fetch-freerdp.sh 拉取，不入库）
 ```
