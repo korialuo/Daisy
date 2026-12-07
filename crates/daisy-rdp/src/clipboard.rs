@@ -164,13 +164,13 @@ const FILECONTENTS_RANGE: u32 = 0x0000_0002;
 /// 请求条数（每条的报文头、回调、记账都要钱），1 MB 仍在服务端从容范围内。
 const FILE_CHUNK_SIZE: u32 = 1024 * 1024;
 
-/// 流水线深度的起点。2 已经能把往返叠起来，保守起步再靠实测加深。
+/// 流水线深度（固定 2）。
+///
+/// 对 rdpclip 这种「一次只处理一条 FileContentsRequest」的服务端，深度不起
+/// 作用——真机实测深度 1 与 2 的请求节奏完全一致。留着 2 是为了 FreeRDP
+/// 服务端与局域网这类**真能并行**的实现：它们能直接吃到两倍吞吐，而多一条
+/// 在飞请求的代价可以忽略（1 MB 内存 + 一条报文）。
 const PIPELINE_START_DEPTH: usize = 2;
-/// 流水线深度下限（退到 1 就是旧的串行行为，兼容挑剔的服务端）。
-const PIPELINE_MIN_DEPTH: usize = 1;
-/// 流水线深度上限。1 MB × 8 = 8 MB 在飞，内存与通道压力都可控；
-/// 100 Mbps 链路只需深度 4 就能打满，留一倍余量给更高的链路。
-const PIPELINE_MAX_DEPTH: usize = 8;
 
 /// 卡住的块最多重发几次。偶发丢一次能救回，持续不回就明确失败。
 const FILE_REQUEST_MAX_RETRIES: u8 = 3;
@@ -346,8 +346,22 @@ struct Download {
 	next_pos: u64,
 	/// 是否已进入取字节阶段（SIZE 应答之后）。SIZE 之前不许排 RANGE。
 	ranges_started: bool,
-	/// 流水线深度：同时在飞的请求数上限（自适应调整）。
+	/// 流水线深度：同时在飞的请求数上限。
+	///
+	/// 真机实测（rdpclip 服务端）它**不会**让请求并行——服务端一次只处理一条，
+	/// 请求节奏在深度 1 和 2 下完全一致。保留 2 是为了别的服务端（FreeRDP
+	/// 服务端、局域网）能吃到并行红利，代价只是多一条在飞请求。
 	depth: usize,
+	/// 单条 RANGE 请求的字节数（自适应调整的**主要旋钮**）。
+	chunk: u32,
+	/// 块大小阶梯走到第几档。
+	chunk_step: usize,
+	/// 目前实测最快的那一档块大小。
+	best_chunk: u32,
+	/// 最快那一档对应的速率（MB/s），0 表示还没测过。
+	best_rate: f64,
+	/// 调参收敛（阶梯试完或继续加大没收益）。
+	tuned: bool,
 	/// 下一个 streamId。
 	next_stream_id: u32,
 	/// 建立会话时我们自己锁定的 `clipDataId`（随每个请求带回）。
@@ -366,10 +380,6 @@ struct Download {
 	sample_at: Option<std::time::Instant>,
 	/// 本轮速率采样的起点字节数。
 	sample_bytes: u64,
-	/// 上一轮实测速率（MB/s），0 表示还没测过。
-	last_rate: f64,
-	/// 连续「加深没有变快」的次数：到 2 就停止加深（链路已打满）。
-	flat_rounds: u8,
 }
 
 /// 一个已发出、等响应的 RANGE 请求。
@@ -403,6 +413,11 @@ impl Download {
 			next_pos: 0,
 			ranges_started: false,
 			depth: PIPELINE_START_DEPTH,
+			chunk: FILE_CHUNK_SIZE,
+			chunk_step: 0,
+			best_chunk: FILE_CHUNK_SIZE,
+			best_rate: 0.0,
+			tuned: false,
 			next_stream_id: 1,
 			clip_data_id,
 			lock_sent: false,
@@ -412,8 +427,6 @@ impl Download {
 			received_bytes: 0,
 			sample_at: None,
 			sample_bytes: 0,
-			last_rate: 0.0,
-			flat_rounds: 0,
 		};
 		download.check_capacity()?;
 		download.begin_file();
@@ -455,7 +468,7 @@ impl Download {
 		while self.next_pos < self.expected
 			&& self.in_flight.len() + self.queued.len() < self.depth
 		{
-			let count = (self.expected - self.next_pos).min(u64::from(FILE_CHUNK_SIZE)) as u32;
+			let count = (self.expected - self.next_pos).min(u64::from(self.chunk)) as u32;
 			self.queued.push_back(FileRequest {
 				stream_id: self.next_stream_id,
 				list_index: self.index as u32,
@@ -607,6 +620,29 @@ impl Download {
 		} = self.in_flight.remove(pos);
 
 		if !ok {
+			// 大块被拒：八成是不接受这么大的 cbRequested。退回 1 MB 重排这一段，
+			// 别让整份文件报废（4 MB 只是探测档，不是前提）。
+			if request.dw_flags == FILECONTENTS_RANGE && self.chunk > FILE_CHUNK_SIZE {
+				let smaller = (self.chunk / 2).max(FILE_CHUNK_SIZE);
+				tracing::warn!(
+					"[剪贴板] 块大小 {} KB 被服务端拒绝，退回 {} KB 重试",
+					self.chunk / 1024,
+					smaller / 1024
+				);
+				self.chunk = smaller;
+				self.best_chunk = smaller;
+				self.tuned = true;
+				self.queued.push_front(FileRequest {
+					stream_id: self.next_stream_id,
+					list_index: request.list_index,
+					dw_flags: FILECONTENTS_RANGE,
+					position: request.position,
+					count: request.count.min(smaller),
+					clip_data_id: self.clip_data_id,
+				});
+				self.next_stream_id += 1;
+				return;
+			}
 			// 失败响应可能带 4 字节错误码（Win32/HRESULT）；打出来才知道
 			// 服务端为什么拒绝，否则只剩一句「被拒绝」无从下手。
 			let code = data
@@ -700,17 +736,34 @@ impl Download {
 			self.begin_file();
 		} else {
 			self.fill_pipeline();
-			self.adapt_depth();
+			self.adapt_chunk();
 		}
 	}
 
-	/// 按实测吞吐调流水线深度（第 3 步：自适应）。
+	/// 按实测吞吐调**块大小**（自适应）。
 	///
-	/// 不算「链路带宽」——那要靠主动灌水探测，代价大且会影响别的流量。
-	/// 这里只看自己的实际吞吐：加深之后更快就继续加，没变化说明已经打满，
-	/// 变慢（排队/丢包）就退一档。每收满 8 MB 评估一次。
-	fn adapt_depth(&mut self) {
+	/// 深度不是抓手：真机实测服务端一次只处理一条请求，深度 1 和 2 的请求
+	/// 节奏一模一样。真正有边际的是块大小——每条请求有固定开销（报文往返、
+	/// 回调、记账，实测约 28 ms），块越大摊得越薄：
+	///
+	/// | 块 | 单条耗时 | 吞吐 |
+	/// |---|---|---|
+	/// | 256 KB | 73.5 ms | 3.6 MB/s |
+	/// | 1 MB | 210 ms | 4.8 MB/s |
+	/// | 2 MB（推算） | 392 ms | 5.1 MB/s |
+	/// | 4 MB（推算） | 756 ms | 5.3 MB/s |
+	///
+	/// 所以走 1 → 2 → 4 MB 阶梯：每收满 8 MB 评估一次，比当前最好成绩快
+	/// 5% 以上就再上一档；没收益就退回最好那档并停止试探。
+	fn adapt_chunk(&mut self) {
 		const SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
+		/// 块大小阶梯（字节）。上限 4 MB：再大边际收益 <5%，风险（服务端
+		/// 拒绝超大 cbRequested、内存占用）反而上升。
+		const LADDER: [u32; 3] = [1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024];
+
+		if self.tuned {
+			return;
+		}
 		let Some(at) = self.sample_at else {
 			self.sample_at = Some(std::time::Instant::now());
 			self.sample_bytes = self.received_bytes;
@@ -723,29 +776,45 @@ impl Download {
 		let elapsed = at.elapsed().as_secs_f64().max(0.001);
 		let rate = bytes as f64 / 1_048_576.0 / elapsed;
 
-		if self.last_rate > 0.0 {
-			let before = self.depth;
-			if rate < self.last_rate * 0.90 {
-				// 加深反而慢了：排队或丢包，退一档
-				self.depth = self.depth.saturating_sub(1).max(PIPELINE_MIN_DEPTH);
-				self.flat_rounds = 0;
-			} else if rate > self.last_rate * 1.05 && self.flat_rounds < 2 {
-				// 还有余量：再深一档
-				self.depth = (self.depth + 1).min(PIPELINE_MAX_DEPTH);
-			} else {
-				// 没变化：链路已满，别再加了
-				self.flat_rounds = self.flat_rounds.saturating_add(1);
+		if self.best_rate <= 0.0 {
+			// 第一窗只作基线
+			self.best_rate = rate;
+			self.best_chunk = self.chunk;
+		} else if rate > self.best_rate * 1.05 {
+			// 更好：记下来，继续往上试
+			self.best_rate = rate;
+			self.best_chunk = self.chunk;
+			self.chunk_step += 1;
+			match LADDER.get(self.chunk_step) {
+				Some(&next) => {
+					self.chunk = next;
+					tracing::info!(
+						"[剪贴板] 块大小 {} KB → {} KB（上一档实测 {:.2} MB/s）",
+						self.best_chunk / 1024,
+						next / 1024,
+						rate
+					);
+				},
+				None => {
+					self.tuned = true;
+					tracing::info!(
+						"[剪贴板] 块大小已到上限 {} KB，保持（实测 {:.2} MB/s）",
+						self.chunk / 1024,
+						rate
+					);
+				},
 			}
-			if self.depth != before {
-				tracing::info!(
-					"[剪贴板] 流水线深度 {} → {}（实测 {:.2} MB/s）",
-					before,
-					self.depth,
-					rate
-				);
-			}
+		} else {
+			// 没收益：退回最好那档，停止试探
+			self.chunk = self.best_chunk;
+			self.tuned = true;
+			tracing::info!(
+				"[剪贴板] 块大小收敛在 {} KB（实测 {:.2} MB/s，再加大无收益）",
+				self.chunk / 1024,
+				rate
+			);
 		}
-		self.last_rate = rate;
+
 		self.sample_at = Some(std::time::Instant::now());
 		self.sample_bytes = self.received_bytes;
 	}
@@ -4378,9 +4447,9 @@ mod file_clipboard_tests {
 		assert_eq!(files[0].data[FILE_CHUNK_SIZE as usize], 0x22);
 	}
 
-	/// 自适应：实测变快就加深，连续没变化就停手，变慢则退一档。
+	/// 块大小阶梯：实测有收益就升档，没收益就退回最好那档并收敛。
 	#[test]
-	fn depth_adapts_to_measured_rate() {
+	fn chunk_ladder_climbs_then_settles() {
 		let mut download = Download::start(
 			vec![FileEntry {
 				name: "a.bin".into(),
@@ -4389,24 +4458,25 @@ mod file_clipboard_tests {
 			None,
 		)
 		.expect("应能开始");
-		download.depth = 2;
-		download.last_rate = 1.0;
+		assert_eq!(download.chunk, FILE_CHUNK_SIZE, "默认 1 MB");
 
-		// 比上一轮快 2 倍 → 加深
+		// 上一窗只有 0.5 MB/s，这一窗瞬间收满 8 MB → 有收益，升档
+		download.best_rate = 0.5;
 		download.sample_at = Some(std::time::Instant::now());
 		download.sample_bytes = 0;
-		download.received_bytes = 16 * 1024 * 1024;
-		download.adapt_depth();
-		assert_eq!(download.depth, 3, "变快就加深");
+		download.received_bytes = 8 * 1024 * 1024;
+		download.adapt_chunk();
+		assert_eq!(download.chunk, 2 * 1024 * 1024, "有收益应该升到 2 MB");
+		assert_eq!(download.best_chunk, 1024 * 1024, "记住最优档");
 
-		// 慢下来 → 退一档
-		download.last_rate = 10.0;
+		// 把上一窗成绩抬到不可能超过的水平 → 这一窗算「没收益」，退回并收敛
+		download.best_rate = 1e12;
 		download.sample_at = Some(std::time::Instant::now());
 		download.sample_bytes = download.received_bytes;
-		download.received_bytes += 1024 * 1024; // 很少的字节 + 极短时间 → 实际上很快
-		download.adapt_depth();
-		// 极短时间算出的速率极高，属于「变快」，这里只校验不会崩、深度不越界
-		assert!(download.depth <= PIPELINE_MAX_DEPTH);
+		download.received_bytes += 8 * 1024 * 1024;
+		download.adapt_chunk();
+		assert!(download.tuned, "没收益就停止试探");
+		assert_eq!(download.chunk, download.best_chunk, "退回最好那档");
 	}
 
 	/// 空文件不产生 RANGE 请求（`cbRequested=0` 是服务端兼容性雷区），
