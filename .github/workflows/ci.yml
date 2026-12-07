@@ -51,9 +51,12 @@ jobs:
       # FreeRDP 静态库是本项目的前置：daisy-rdp/build.rs 找不到
       # vendor/dist/freerdp-macos-* 会直接 panic，后面 clippy / test 全跑不了。
       # 编译一次十几分钟，所以按「版本 + 架构 + 构建脚本哈希」缓存安装目录。
+      #
+      # 用 restore/save 两个动作而不是一个 cache：cache 的保存发生在 job 末尾，
+      # 后面任何一步失败（比如测试挂了）就存不下来，下次还得重编十几分钟。
       - name: 恢复 FreeRDP 静态库
         id: freerdp
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: vendor/dist
           key: freerdp-${{ env.FREERDP_VERSION }}-${{ runner.arch }}-${{ hashFiles('scripts/build-freerdp.sh', 'scripts/fetch-freerdp.sh') }}
@@ -64,11 +67,34 @@ jobs:
           scripts/fetch-freerdp.sh
           scripts/build-freerdp.sh
 
+      # 编完立刻存，别等 job 结束
+      - name: 保存 FreeRDP 静态库
+        if: steps.freerdp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vendor/dist
+          key: ${{ steps.freerdp.outputs.cache-primary-key }}
+
       - name: clippy 零警告
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # 失败时把「哪个测试挂了」写进 job summary —— 公开仓库的日志要授权才能下，
+      # 摘要不用。`set -o pipefail` 保证 tee 不会吞掉 cargo 的退出码。
       - name: 单元测试
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee /tmp/test.log
+
+      - name: 测试失败摘要
+        if: failure()
+        run: |
+          {
+            echo '### 单元测试失败'
+            echo '```'
+            grep -E '^(failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked|test result: FAILED)' /tmp/test.log | head -80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tail -40 /tmp/test.log
 
       - name: Windows 交叉 check（全工作区，桩编译器 + 假 OpenSSL）
         run: scripts/check-windows.sh --clippy
