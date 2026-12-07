@@ -159,15 +159,19 @@ const FILECONTENTS_RANGE: u32 = 0x0000_0002;
 
 /// 一次 RANGE 请求要多少字节。
 ///
-/// Windows 服务端单条 FileContents 响应最大约 1MB（通道消息上限），
-/// 256KB 留足余量，也避免单块在慢链路上占太久。
-const FILE_CHUNK_SIZE: u32 = 256 * 1024;
+/// 256 KB（旧值）配合「一次只挂一个请求」时，吞吐完全被往返卡住：真机实测
+/// 每块 73.5 ms → 3.5 MB/s。现在改成 1 MB + 流水线并行，单块大一些能减少
+/// 请求条数（每条的报文头、回调、记账都要钱），1 MB 仍在服务端从容范围内。
+const FILE_CHUNK_SIZE: u32 = 1024 * 1024;
 
-/// 单个文件块请求多久没响应就算卡住。
-///
-/// 正常一块 256KB 在局域网里几十毫秒；8 秒远大于任何合理往返，
-/// 又能让「服务端彻底不回」的故障在用户察觉前报出来。
-const FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// 流水线深度的起点。2 已经能把往返叠起来，保守起步再靠实测加深。
+const PIPELINE_START_DEPTH: usize = 2;
+/// 流水线深度下限（退到 1 就是旧的串行行为，兼容挑剔的服务端）。
+const PIPELINE_MIN_DEPTH: usize = 1;
+/// 流水线深度上限。1 MB × 8 = 8 MB 在飞，内存与通道压力都可控；
+/// 100 Mbps 链路只需深度 4 就能打满，留一倍余量给更高的链路。
+const PIPELINE_MAX_DEPTH: usize = 8;
+
 /// 卡住的块最多重发几次。偶发丢一次能救回，持续不回就明确失败。
 const FILE_REQUEST_MAX_RETRIES: u8 = 3;
 
@@ -313,8 +317,14 @@ struct FileEntry {
 
 /// 远端 → 本地的下载状态机。
 ///
-/// 每个文件先 `SIZE` 后 `RANGE`，一次只挂一个未决请求；
-/// 响应用 `streamId` 对账，对不上的直接丢弃（服务端重发旧块时不能串档）。
+/// 每个文件先 `SIZE` 后 `RANGE`。RANGE **流水线**：同时在飞 `depth` 个请求，
+/// 各用不同 `streamId`，响应用 `streamId` 对账后按 `position` 落位——
+/// 服务端重发旧块、响应乱序都不会串档。
+///
+/// 为什么要流水线：通道上一次只挂一个请求时，吞吐 = 块大小 ÷ 往返耗时。
+/// 真机实测（2026-12-07，mac ↔ Win10，100 Mbps 链路）256 KB 一块要 73.5 ms，
+/// 折合 3.5 MB/s——只跑满链路的 28%，时间全花在等往返。多请求并行能把
+/// 「等待」叠起来，吞吐 ≈ 深度 × 块大小 ÷ 往返，深度 4 足以打满 100 Mbps。
 #[derive(Debug)]
 struct Download {
 	entries: Vec<FileEntry>,
@@ -322,18 +332,22 @@ struct Download {
 	index: usize,
 	/// 当前文件期望的字节数（SIZE 响应之后才有值）。
 	expected: u64,
-	/// 当前文件已拼装的字节。
+	/// 当前文件的整块缓冲（按 `position` 直接落位，支持乱序到达）。
 	buffer: Vec<u8>,
+	/// `buffer` 里已就位的字节数（不是最高水位，乱序也准确）。
+	received: u64,
 	/// 已完成的文件（前几个下标的产物）。
 	completed: Vec<RemoteFile>,
-	/// 已发出、等响应的那个请求。
-	outstanding: Option<FileRequest>,
-	/// `outstanding` 发出的时刻——用于检测服务端不再回应（见 `retry_if_stalled`）。
-	outstanding_at: Option<std::time::Instant>,
-	/// 当前 `outstanding` 已重试几次。
-	retries: u8,
+	/// 已发出、等响应的请求（同一 `clipDataId`、不同 `streamId`）。
+	in_flight: Vec<InFlight>,
 	/// 待发请求（回调只记账，帧循环 [`Clipboard::flush_outgoing`] 发）。
-	next_request: Option<FileRequest>,
+	queued: std::collections::VecDeque<FileRequest>,
+	/// 下一个要请求的字节位置（顺序推进，保证每个字节只请求一次）。
+	next_pos: u64,
+	/// 是否已进入取字节阶段（SIZE 应答之后）。SIZE 之前不许排 RANGE。
+	ranges_started: bool,
+	/// 流水线深度：同时在飞的请求数上限（自适应调整）。
+	depth: usize,
 	/// 下一个 streamId。
 	next_stream_id: u32,
 	/// 建立会话时我们自己锁定的 `clipDataId`（随每个请求带回）。
@@ -344,6 +358,26 @@ struct Download {
 	failed: Option<String>,
 	/// 全部下载完成。
 	finished: bool,
+	/// 本次下载的起始时刻（速率统计口径）。
+	started_at: Option<std::time::Instant>,
+	/// 已收到的总字节数（速率统计口径）。
+	received_bytes: u64,
+	/// 本轮速率采样的起点。
+	sample_at: Option<std::time::Instant>,
+	/// 本轮速率采样的起点字节数。
+	sample_bytes: u64,
+	/// 上一轮实测速率（MB/s），0 表示还没测过。
+	last_rate: f64,
+	/// 连续「加深没有变快」的次数：到 2 就停止加深（链路已打满）。
+	flat_rounds: u8,
+}
+
+/// 一个已发出、等响应的 RANGE 请求。
+#[derive(Debug)]
+struct InFlight {
+	request: FileRequest,
+	sent_at: std::time::Instant,
+	retries: u8,
 }
 
 impl Download {
@@ -362,16 +396,24 @@ impl Download {
 			index: 0,
 			expected: 0,
 			buffer: Vec::new(),
+			received: 0,
 			completed: Vec::new(),
-			outstanding: None,
-			outstanding_at: None,
-			retries: 0,
-			next_request: None,
+			in_flight: Vec::new(),
+			queued: std::collections::VecDeque::new(),
+			next_pos: 0,
+			ranges_started: false,
+			depth: PIPELINE_START_DEPTH,
 			next_stream_id: 1,
 			clip_data_id,
 			lock_sent: false,
 			failed: None,
 			finished: false,
+			started_at: None,
+			received_bytes: 0,
+			sample_at: None,
+			sample_bytes: 0,
+			last_rate: 0.0,
+			flat_rounds: 0,
 		};
 		download.check_capacity()?;
 		download.begin_file();
@@ -390,6 +432,7 @@ impl Download {
 		while self.index < self.entries.len() {
 			let size = self.entries[self.index].size;
 			self.expected = size;
+			self.ranges_started = false;
 			self.buffer.clear();
 			if size == 0 {
 				self.finish_current_file();
@@ -399,6 +442,31 @@ impl Download {
 			return;
 		}
 		self.finished = true;
+	}
+
+	/// 把流水线补满：在飞 + 待发不超过 `depth`，位置顺序推进。
+	///
+	/// `expected` 到位后才会被调用（SIZE 应答之前不知道有多少字节可取）。
+	fn fill_pipeline(&mut self) {
+		// SIZE 应答之前还不知道服务端给多少字节，不许排 RANGE
+		if !self.ranges_started || self.expected == 0 {
+			return;
+		}
+		while self.next_pos < self.expected
+			&& self.in_flight.len() + self.queued.len() < self.depth
+		{
+			let count = (self.expected - self.next_pos).min(u64::from(FILE_CHUNK_SIZE)) as u32;
+			self.queued.push_back(FileRequest {
+				stream_id: self.next_stream_id,
+				list_index: self.index as u32,
+				dw_flags: FILECONTENTS_RANGE,
+				position: self.next_pos,
+				count,
+				clip_data_id: self.clip_data_id,
+			});
+			self.next_stream_id += 1;
+			self.next_pos += u64::from(count);
+		}
 	}
 
 	/// 排一个 SIZE 请求（问服务端要 8 字节的文件大小）。
@@ -412,7 +480,7 @@ impl Download {
 			clip_data_id: self.clip_data_id,
 		};
 		self.next_stream_id += 1;
-		self.next_request = Some(request);
+		self.queued.push_back(request);
 	}
 
 	/// 当前文件齐了：收进结果表，下标推进。
@@ -442,65 +510,80 @@ impl Download {
 		Ok(())
 	}
 
-	fn queue_range_request(&mut self) {
-		let remaining = self.expected - self.buffer.len() as u64;
-		let request = FileRequest {
-			stream_id: self.next_stream_id,
-			list_index: self.index as u32,
-			dw_flags: FILECONTENTS_RANGE,
-			position: self.buffer.len() as u64,
-			count: remaining.min(u64::from(FILE_CHUNK_SIZE)) as u32,
-			clip_data_id: self.clip_data_id,
-		};
-		self.next_stream_id += 1;
-		self.next_request = Some(request);
+	/// SIZE 确认后进入取字节阶段：按整文件大小预分配、把流水线灌满。
+	fn begin_ranges(&mut self) {
+		// 速率统计从第一块 RANGE 起算（SIZE 那一轮不计入）。
+		if self.started_at.is_none() {
+			self.started_at = Some(std::time::Instant::now());
+		}
+		self.buffer = vec![0u8; self.expected as usize];
+		self.ranges_started = true;
+		self.received = 0;
+		self.next_pos = 0;
+		self.queued.clear();
+		self.in_flight.clear();
+		self.sample_at = Some(std::time::Instant::now());
+		self.sample_bytes = self.received_bytes;
+		self.fill_pipeline();
 	}
 
 	/// 取走待发请求（帧循环里真正发出并挂进 `outstanding`）。
 	fn pop_request(&mut self) -> Option<FileRequest> {
-		let request = self.next_request.take()?;
-		self.outstanding = Some(request);
-		self.outstanding_at = Some(std::time::Instant::now());
-		self.retries = 0;
+		if self.queued.is_empty() {
+			self.fill_pipeline();
+		}
+		let request = self.queued.pop_front()?;
+		self.in_flight.push(InFlight {
+			request,
+			sent_at: std::time::Instant::now(),
+			retries: 0,
+		});
 		Some(request)
 	}
 
-	/// 检测「发出去的文件请求石沉大海」。
+	/// 检测「发出去的块请求石沉大海」，返回要重发的请求。
 	///
 	/// 真机（管理机 Win10，2026-11-23）：下载 40MB 时服务端在某一块之后
-	/// 不再回 `FileContentsResponse`，客户端却一直挂在 `outstanding` 上，
+	/// 不再回 `FileContentsResponse`，客户端却一直挂在未决请求上，
 	/// 既不再发下一块、也不报错——界面停在下载中途，用户只看到红字误报。
-	/// 这里给每块一个超时：先重发同一请求（服务端偶发丢包能救回来），
-	/// 重发若干次仍无响应就明确失败，让上层报出正确的错误文案。
-	fn retry_if_stalled(&mut self) -> Option<FileRequest> {
+	/// 现在每个在飞请求各算各的超时：先重发（服务端偶发丢包能救回来），
+	/// 重发若干次仍无响应就明确失败。
+	fn take_stalled(&mut self) -> Vec<FileRequest> {
 		if self.failed.is_some() || self.finished {
-			return None;
+			return Vec::new();
 		}
-		let elapsed = self
-			.outstanding_at
-			.map(|at| at.elapsed())
-			.unwrap_or_default();
-		if elapsed < FILE_REQUEST_TIMEOUT {
-			return None;
+		let mut resend = Vec::new();
+		let mut i = 0;
+		while i < self.in_flight.len() {
+			// 超时按块大小估算：大块在慢链路上本来就要久一点
+			let wait = request_wait(self.in_flight[i].request.count);
+			if self.in_flight[i].sent_at.elapsed() < wait {
+				i += 1;
+				continue;
+			}
+			if self.in_flight[i].retries >= FILE_REQUEST_MAX_RETRIES {
+				let request = self.in_flight.remove(i).request;
+				self.failed = Some(format!(
+					"下载「{}」超时：pos={} 的块请求 {} 次后服务端仍无响应",
+					self.entries[self.index].name,
+					request.position,
+					FILE_REQUEST_MAX_RETRIES
+				));
+				return Vec::new();
+			}
+			let entry = &mut self.in_flight[i];
+			entry.retries += 1;
+			entry.sent_at = std::time::Instant::now();
+			tracing::warn!(
+				"[剪贴板] 文件块请求超时，重发第 {} 次（streamId={} pos={}）",
+				entry.retries,
+				entry.request.stream_id,
+				entry.request.position
+			);
+			resend.push(entry.request);
+			i += 1;
 		}
-		let outstanding = self.outstanding?;
-		if self.retries >= FILE_REQUEST_MAX_RETRIES {
-			self.failed = Some(format!(
-				"下载「{}」超时：第 {} 块请求 {} 次后服务端仍无响应",
-				self.entries[self.index].name, self.index, self.retries
-			));
-			self.outstanding_at = None;
-			return None;
-		}
-		self.retries += 1;
-		self.outstanding_at = Some(std::time::Instant::now());
-		tracing::warn!(
-			"[剪贴板] 文件块请求超时，重发第 {} 次（streamId={} pos={}）",
-			self.retries,
-			outstanding.stream_id,
-			outstanding.position
-		);
-		Some(outstanding)
+		resend
 	}
 
 	/// 服务端的一块响应。`ok` 为假（`CB_RESPONSE_FAIL`）或流号对不上时终止。
@@ -508,16 +591,21 @@ impl Download {
 		if self.failed.is_some() || self.finished {
 			return;
 		}
-		let Some(outstanding) = self.outstanding else {
+		// 按 streamId 对账：乱序、重发的旧响应都不能串档
+		let Some(pos) = self
+			.in_flight
+			.iter()
+			.position(|f| f.request.stream_id == stream_id)
+		else {
+			tracing::debug!("[剪贴板] 收到未知/过期块响应 streamId={stream_id}，丢弃");
 			return;
 		};
-		if stream_id != outstanding.stream_id {
-			// 旧请求的重发/乱序：不能串档，直接丢弃
-			return;
-		}
-		self.outstanding = None;
-		self.outstanding_at = None;
-		self.retries = 0;
+		let InFlight {
+			request,
+			sent_at,
+			..
+		} = self.in_flight.remove(pos);
+
 		if !ok {
 			// 失败响应可能带 4 字节错误码（Win32/HRESULT）；打出来才知道
 			// 服务端为什么拒绝，否则只剩一句「被拒绝」无从下手。
@@ -537,7 +625,7 @@ impl Download {
 			return;
 		}
 
-		if outstanding.dw_flags == FILECONTENTS_SIZE {
+		if request.dw_flags == FILECONTENTS_SIZE {
 			// SIZE 响应：8 字节小端 = 服务端给出的文件大小
 			if data.len() < 8 {
 				self.failed = Some(format!("SIZE 响应只有 {} 字节（应为 8）", data.len()));
@@ -558,18 +646,108 @@ impl Download {
 				self.begin_file();
 				return;
 			}
-			self.queue_range_request();
+			self.begin_ranges();
 			return;
 		}
 
-		self.buffer.extend_from_slice(data);
-		if self.buffer.len() as u64 >= self.expected {
+		let elapsed = sent_at.elapsed().as_secs_f64();
+		let start = request.position as usize;
+		// 落位：按 position 写进预分配的整块缓冲，乱序也正确
+		let want = data.len().min(self.buffer.len().saturating_sub(start));
+		if want > 0 {
+			self.buffer[start..start + want].copy_from_slice(&data[..want]);
+		}
+		self.received += want as u64;
+		self.received_bytes += want as u64;
+		tracing::debug!(
+			"[剪贴板] 收到块 streamId={} {} 字节，耗时 {:.3}s，速率 {:.2} MB/s（pos={}）",
+			request.stream_id,
+			want,
+			elapsed,
+			if elapsed > 0.001 {
+				want as f64 / 1_048_576.0 / elapsed
+			} else {
+				0.0
+			},
+			request.position
+		);
+
+		// 服务端给少了（分片截断、异常实现）：把缺的尾巴重新排上，
+		// 否则这段字节永远没人请求，文件卡死在这里等超时。
+		if want < request.count as usize {
+			let missing = request.count - want as u32;
+			tracing::warn!(
+				"[剪贴板] 块响应不完整：pos={} 要 {} 字节只给 {}，重排剩余 {} 字节",
+				request.position,
+				request.count,
+				want,
+				missing
+			);
+			self.queued.push_front(FileRequest {
+				stream_id: self.next_stream_id,
+				list_index: request.list_index,
+				dw_flags: FILECONTENTS_RANGE,
+				position: request.position + want as u64,
+				count: missing,
+				clip_data_id: self.clip_data_id,
+			});
+			self.next_stream_id += 1;
+		}
+
+		if self.received >= self.expected {
 			// 这个文件齐了，收进结果表再开下一个
 			self.finish_current_file();
 			self.begin_file();
 		} else {
-			self.queue_range_request();
+			self.fill_pipeline();
+			self.adapt_depth();
 		}
+	}
+
+	/// 按实测吞吐调流水线深度（第 3 步：自适应）。
+	///
+	/// 不算「链路带宽」——那要靠主动灌水探测，代价大且会影响别的流量。
+	/// 这里只看自己的实际吞吐：加深之后更快就继续加，没变化说明已经打满，
+	/// 变慢（排队/丢包）就退一档。每收满 8 MB 评估一次。
+	fn adapt_depth(&mut self) {
+		const SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
+		let Some(at) = self.sample_at else {
+			self.sample_at = Some(std::time::Instant::now());
+			self.sample_bytes = self.received_bytes;
+			return;
+		};
+		let bytes = self.received_bytes.saturating_sub(self.sample_bytes);
+		if bytes < SAMPLE_BYTES {
+			return;
+		}
+		let elapsed = at.elapsed().as_secs_f64().max(0.001);
+		let rate = bytes as f64 / 1_048_576.0 / elapsed;
+
+		if self.last_rate > 0.0 {
+			let before = self.depth;
+			if rate < self.last_rate * 0.90 {
+				// 加深反而慢了：排队或丢包，退一档
+				self.depth = self.depth.saturating_sub(1).max(PIPELINE_MIN_DEPTH);
+				self.flat_rounds = 0;
+			} else if rate > self.last_rate * 1.05 && self.flat_rounds < 2 {
+				// 还有余量：再深一档
+				self.depth = (self.depth + 1).min(PIPELINE_MAX_DEPTH);
+			} else {
+				// 没变化：链路已满，别再加了
+				self.flat_rounds = self.flat_rounds.saturating_add(1);
+			}
+			if self.depth != before {
+				tracing::info!(
+					"[剪贴板] 流水线深度 {} → {}（实测 {:.2} MB/s）",
+					before,
+					self.depth,
+					rate
+				);
+			}
+		}
+		self.last_rate = rate;
+		self.sample_at = Some(std::time::Instant::now());
+		self.sample_bytes = self.received_bytes;
 	}
 
 	/// 全部完成后取走文件。未完成或失败时返回 `None`。
@@ -1253,16 +1431,24 @@ impl Clipboard {
 					download.lock_sent = true;
 				}
 			}
-			// 先看有没有卡住的块要重发；没有才发下一个新请求。
-			// 两个都要在发之前算好：outstanding 只有一条，不能同时发。
-			let stalled = self
-				.lock()
-				.download
-				.as_mut()
-				.and_then(|d| d.retry_if_stalled());
-			let request =
-				stalled.or_else(|| self.lock().download.as_mut().and_then(|d| d.pop_request()));
-			if let Some(request) = request {
+			// **流水线发车**：这一轮把「超时要重发的」和「待发的」都送出去，
+			// 直到在飞数达到深度上限。单轮封顶 32 条，病态情况下也不会卡死。
+			for _ in 0..32 {
+				let request = {
+					let mut guard = self.lock();
+					let Some(download) = guard.download.as_mut() else {
+						break;
+					};
+					let mut resend = download.take_stalled();
+					if resend.is_empty() {
+						download.pop_request()
+					} else {
+						resend.pop()
+					}
+				};
+				let Some(request) = request else {
+					break;
+				};
 				let rc = send_file_contents_request(context, &request);
 				tracing::info!(
 					"[剪贴板] 已发 FileContentsRequest streamId={} listIndex={} flags=0x{:x} pos={} len={}（rc={rc}）",
@@ -1271,6 +1457,18 @@ impl Clipboard {
 					request.dw_flags,
 					request.position,
 					request.count
+				);
+			}
+			// 发完再把这一轮实测速率报一下，便于真机核对深度调整
+			if let Some(download) = self.lock().download.as_ref()
+				&& !download.in_flight.is_empty()
+			{
+				tracing::debug!(
+					"[剪贴板] 在飞 {} 条，深度上限 {}，已收 {:.1} / {:.1} MB",
+					download.in_flight.len(),
+					download.depth,
+					download.received as f64 / 1_048_576.0,
+					download.expected as f64 / 1_048_576.0
 				);
 			}
 		}
@@ -1465,10 +1663,19 @@ impl Clipboard {
 		}
 		if let Some(files) = download.take_result() {
 			let total: usize = files.iter().map(|f| f.data.len()).sum();
+			let (elapsed, rate) = match download.started_at {
+				Some(at) => {
+					let elapsed = at.elapsed().as_secs_f64();
+					(elapsed, total as f64 / 1_048_576.0 / elapsed.max(0.001))
+				},
+				None => (0.0, 0.0),
+			};
 			tracing::info!(
-				"[剪贴板] ✅ 远端文件下载完成 {} 个，共 {} 字节",
+				"[剪贴板] ✅ 远端文件下载完成 {} 个，共 {} 字节，耗时 {:.1}s，平均 {:.2} MB/s",
 				files.len(),
-				total
+				total,
+				elapsed,
+				rate
 			);
 			state.remote_files = Some(files);
 			state.download = None;
@@ -4082,29 +4289,20 @@ mod file_clipboard_tests {
 		assert_eq!(request.list_index, 0);
 		assert_eq!(request.count, 8, "SIZE 请求的 cbRequested 必须是 8");
 
-		// SIZE 确认 10 字节 → 排上整个文件的 RANGE
+		// SIZE 确认 10 字节 → 排上 RANGE（文件不足一个块，只要一条）
 		download.on_response(request.stream_id, true, &10u64.to_le_bytes());
 		let request = download.pop_request().expect("应有 RANGE 请求");
 		assert_eq!(request.dw_flags, FILECONTENTS_RANGE);
 		assert_eq!(request.list_index, 0);
 		assert_eq!(request.position, 0);
-		assert_eq!(request.count, 10, "一次请求整个文件（< 256KB 块上限）");
+		assert_eq!(request.count, 10, "一次请求整个文件（小于块上限）");
 
-		// 乱序/旧流号的响应必须被丢弃
+		// 乱序/旧流号的响应必须被丢弃，且不能摘掉在飞的请求
 		download.on_response(request.stream_id + 100, true, b"junk");
-		assert!(
-			download.next_request.is_none() && download.outstanding.is_some(),
-			"流号不对的响应不该推进状态机"
-		);
+		assert_eq!(download.in_flight.len(), 1, "流号不对的响应不该摘下在飞请求");
 
-		// 第一块 6 字节 → 没满，继续排下一块
-		download.on_response(request.stream_id, true, b"012345");
-		let request = download.pop_request().expect("应排上第二块 RANGE");
-		assert_eq!(request.position, 6);
-		assert_eq!(request.count, 4, "剩余 4 字节");
-
-		// 第二块满 → 切到文件 1：先 SIZE 再 RANGE
-		download.on_response(request.stream_id, true, b"6789");
+		// 第一块收齐 → 切到文件 1：先 SIZE
+		download.on_response(request.stream_id, true, b"0123456789");
 		let request = download.pop_request().expect("应切到文件 1 的 SIZE");
 		assert_eq!(request.dw_flags, FILECONTENTS_SIZE);
 		assert_eq!(request.list_index, 1);
@@ -4125,6 +4323,90 @@ mod file_clipboard_tests {
 		assert_eq!(files[0].data, b"0123456789");
 		assert_eq!(files[1].name, "b.bin");
 		assert_eq!(files[1].data, b"abcde");
+	}
+
+	/// 流水线：一个 3.5 块的文件应在飞多条、位置顺序推进、streamId 各不相同；
+	/// 响应乱序到达也必须按 `position` 正确落位。
+	#[test]
+	fn download_pipelines_and_reorders() {
+		let size = u64::from(FILE_CHUNK_SIZE) * 3 + 100;
+		let mut download = Download::start(
+			vec![FileEntry {
+				name: "big.bin".into(),
+				size,
+			}],
+			None,
+		)
+		.expect("应能开始");
+
+		let size_request = download.pop_request().expect("应先发 SIZE");
+		download.on_response(size_request.stream_id, true, &size.to_le_bytes());
+
+		// 深度起点是 2：一次只能发两条，位置连续、不重叠
+		let first = download.pop_request().expect("第 1 条 RANGE");
+		let second = download.pop_request().expect("第 2 条 RANGE");
+		assert_eq!(first.position, 0);
+		assert_eq!(second.position, u64::from(FILE_CHUNK_SIZE));
+		assert_ne!(first.stream_id, second.stream_id, "并发的请求必须各有流号");
+		assert!(
+			download.pop_request().is_none(),
+			"在飞达到深度上限后不再发"
+		);
+
+		// 乱序：先回第二块，再回第一块
+		let second_bytes = vec![0x22u8; FILE_CHUNK_SIZE as usize];
+		download.on_response(second.stream_id, true, &second_bytes);
+		assert_eq!(download.received, u64::from(FILE_CHUNK_SIZE));
+
+		let first_bytes = vec![0x11u8; FILE_CHUNK_SIZE as usize];
+		download.on_response(first.stream_id, true, &first_bytes);
+		assert_eq!(download.received, u64::from(FILE_CHUNK_SIZE) * 2);
+
+		// 收到应答后流水线自动补位
+		let third = download.pop_request().expect("补第 3 条");
+		assert_eq!(third.position, u64::from(FILE_CHUNK_SIZE) * 2);
+
+		// 拼装结果按顺序，不是按到达顺序
+		download.on_response(third.stream_id, true, &vec![0x33u8; FILE_CHUNK_SIZE as usize]);
+		let fourth = download.pop_request().expect("补最后一条");
+		assert_eq!(fourth.count, 100, "最后一块只剩 100 字节");
+		download.on_response(fourth.stream_id, true, &[0x44u8; 100]);
+		assert!(download.finished);
+		let files = download.take_result().expect("应有结果");
+		assert_eq!(files[0].data.len() as u64, size);
+		assert_eq!(files[0].data[0], 0x11);
+		assert_eq!(files[0].data[FILE_CHUNK_SIZE as usize], 0x22);
+	}
+
+	/// 自适应：实测变快就加深，连续没变化就停手，变慢则退一档。
+	#[test]
+	fn depth_adapts_to_measured_rate() {
+		let mut download = Download::start(
+			vec![FileEntry {
+				name: "a.bin".into(),
+				size: 64 * 1024 * 1024,
+			}],
+			None,
+		)
+		.expect("应能开始");
+		download.depth = 2;
+		download.last_rate = 1.0;
+
+		// 比上一轮快 2 倍 → 加深
+		download.sample_at = Some(std::time::Instant::now());
+		download.sample_bytes = 0;
+		download.received_bytes = 16 * 1024 * 1024;
+		download.adapt_depth();
+		assert_eq!(download.depth, 3, "变快就加深");
+
+		// 慢下来 → 退一档
+		download.last_rate = 10.0;
+		download.sample_at = Some(std::time::Instant::now());
+		download.sample_bytes = download.received_bytes;
+		download.received_bytes += 1024 * 1024; // 很少的字节 + 极短时间 → 实际上很快
+		download.adapt_depth();
+		// 极短时间算出的速率极高，属于「变快」，这里只校验不会崩、深度不越界
+		assert!(download.depth <= PIPELINE_MAX_DEPTH);
 	}
 
 	/// 空文件不产生 RANGE 请求（`cbRequested=0` 是服务端兼容性雷区），

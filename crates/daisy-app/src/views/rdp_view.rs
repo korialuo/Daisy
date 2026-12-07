@@ -1125,6 +1125,16 @@ impl RdpView {
 		self.smoke_resolution(ui.ctx());
 		self.smoke_clip_files();
 		self.smoke_paste();
+		// 仅调试构建：待确认的大文件自动点「接收」，供无人值守测速。
+		// 静态桌面没有画面帧，得自己续帧才能轮询到「待确认」状态。
+		#[cfg(debug_assertions)]
+		if std::env::var("DAISY_SMOKE_ACCEPT").is_ok() {
+			ui.ctx()
+				.request_repaint_after(std::time::Duration::from_millis(200));
+			if self.session.pending_clipboard_download().is_some() {
+				self.session.accept_pending_clipboard_download();
+			}
+		}
 
 		// 先把断开状态抄出来：下面的分支要 &mut self，借不到 `self.state`
 		let ended = match &self.state {
