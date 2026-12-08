@@ -540,10 +540,11 @@ mod tests {
 			"fWide 应为 1"
 		);
 		// 头部之后的 UTF-16LE 内容：把路径段拼回来核对。
-		let wide: Vec<u16> = bytes[20..]
-			.chunks_exact(2)
-			.map(|c| u16::from_le_bytes([c[0], c[1]]))
-			.collect();
+		// 用 `as_chunks` 而不是 `chunks_exact(2)`：后者在 clippy 1.99 上会触发
+		// `chunks_exact_to_as_chunks`，而这段是 Windows 专用代码，只有交叉
+		// clippy 才检查得到（macOS 原生 clippy 根本看不到它）。
+		let (pairs, _) = bytes[20..].as_chunks::<2>();
+		let wide: Vec<u16> = pairs.iter().map(|c| u16::from_le_bytes(*c)).collect();
 		let text = String::from_utf16(&wide).unwrap();
 		assert!(text.contains(r"C:\dev\a.txt"), "路径表缺 a.txt：{text:?}");
 		assert!(text.contains(r"C:\dev\b.md"), "路径表缺 b.md：{text:?}");

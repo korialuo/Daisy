@@ -106,7 +106,7 @@ jobs:
           PATTERN='^(error|error\[|ld:|ld64|clang|note: |failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked|FAILED:|CMake Error|ninja: )'
 
           {
-            for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log; do
+            for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log /tmp/win-check.log; do
               [ -f "$f" ] || continue
               echo "### $(basename "$f")"
               echo '```'
@@ -115,7 +115,7 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-          for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log; do
+          for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log /tmp/win-check.log; do
             [ -f "$f" ] || continue
             grep -E "$PATTERN" "$f" | head -20 | while IFS= read -r line; do
               echo "::error title=$(basename "$f")::${line//$'\r'/}"
@@ -125,7 +125,7 @@ jobs:
           # 摘要和 annotation 都可能被平台吞掉/截断，再推一份完整日志到
           # ci-logs 分支，任何人都能直接看。
           mkdir -p /tmp/logrepo
-          for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log; do
+          for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log /tmp/win-check.log; do
             [ -f "$f" ] && cp "$f" "/tmp/logrepo/$(basename "$f")"
           done
           cd /tmp/logrepo
@@ -141,7 +141,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Windows 交叉 check（全工作区，桩编译器 + 假 OpenSSL）
-        run: scripts/check-windows.sh --clippy
+        run: |
+          set -o pipefail
+          scripts/check-windows.sh --clippy 2>&1 | tee /tmp/win-check.log
 
       # 界面烟雾测试只在有图形会话的机器上有意义：runner 没有 WindowServer，
       # 拉起窗口会超时。本地提交前跑 scripts/check.sh 覆盖这一段。
