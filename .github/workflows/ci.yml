@@ -65,11 +65,17 @@ jobs:
           path: vendor/dist
           key: freerdp-${{ env.FREERDP_VERSION }}-${{ runner.arch }}-${{ hashFiles('scripts/build-freerdp.sh', 'scripts/fetch-freerdp.sh') }}
 
+      - name: 拉取 FreeRDP 源码（缓存未命中时）
+        if: steps.freerdp.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          scripts/fetch-freerdp.sh 2>&1 | tee /tmp/freerdp-fetch.log
+
       - name: 构建 FreeRDP（缓存未命中时）
         if: steps.freerdp.outputs.cache-hit != 'true'
         run: |
-          scripts/fetch-freerdp.sh
-          scripts/build-freerdp.sh
+          set -o pipefail
+          scripts/build-freerdp.sh 2>&1 | tee /tmp/freerdp.log
 
       # 编完立刻存，别等 job 结束
       - name: 保存 FreeRDP 静态库
@@ -89,30 +95,39 @@ jobs:
           set -o pipefail
           cargo test --workspace 2>&1 | tee /tmp/test.log
 
-      - name: 测试失败摘要
+      - name: 失败摘要
         if: failure()
         run: |
           # 三处都写：job summary（人看）、annotation（公开 API 可读，
           # 公开仓库的 job 日志要授权才能下载）、步骤日志本身。
           # 注意也要抓编译/链接错误：链接只有 cargo test 会做，clippy 不做，
           # 所以「clippy 过了但 test 挂了」多半是链接问题。
-          PATTERN='^(error|error\[|ld:|ld64|clang|note: |failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked)'
+          # FreeRDP 自身构建失败时 test.log 根本不存在，所以两个日志都要看。
+          PATTERN='^(error|error\[|ld:|ld64|clang|note: |failures:|    [a-z0-9_:]+$|---- .* stdout ----|thread .* panicked|FAILED:|CMake Error|ninja: )'
 
           {
-            echo '### 单元测试失败'
-            echo '```'
-            grep -E "$PATTERN" /tmp/test.log | head -60
-            echo '```'
+            for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log; do
+              [ -f "$f" ] || continue
+              echo "### $(basename "$f")"
+              echo '```'
+              grep -E "$PATTERN" "$f" | head -40
+              echo '```'
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
-          grep -E "$PATTERN" /tmp/test.log | head -20 | while IFS= read -r line; do
-            echo "::error title=单元测试失败::${line//$'\r'/}"
+          for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log; do
+            [ -f "$f" ] || continue
+            grep -E "$PATTERN" "$f" | head -20 | while IFS= read -r line; do
+              echo "::error title=$(basename "$f")::${line//$'\r'/}"
+            done
           done
 
           # 摘要和 annotation 都可能被平台吞掉/截断，再推一份完整日志到
           # ci-logs 分支，任何人都能直接看。
           mkdir -p /tmp/logrepo
-          cp /tmp/test.log /tmp/logrepo/test.log 2>/dev/null || true
+          for f in /tmp/freerdp-fetch.log /tmp/freerdp.log /tmp/test.log; do
+            [ -f "$f" ] && cp "$f" "/tmp/logrepo/$(basename "$f")"
+          done
           cd /tmp/logrepo
           git init -q .
           git config user.name daisy-ci
