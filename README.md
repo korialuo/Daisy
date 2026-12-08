@@ -109,6 +109,17 @@ Windows 目标交叉检查不是简单的 `cargo check --target`——带原生 
 把「编译第三方 C 依赖」换成「建空产物文件」，只在预处理（`-E`，openssl-sys 认版本要用）
 时转交宿主 clang。所以**连 `daisy-app` 一起查**。
 
+GitHub Actions（`.github/workflows/ci.yml`）跑的就是上面这套：
+
+| job | 内容 |
+|---|---|
+| `格式检查` | Ubuntu + `cargo fmt --all -- --check`，秒级 |
+| `macOS` | `macos-15-intel`：编译 FreeRDP 静态库（按脚本哈希缓存）→ clippy 零警告 → 全量测试 → Windows 交叉 check |
+
+失败时会把完整日志推到 `ci-logs` 分支：公开仓库的 job 日志要授权才能下载，
+这个分支任何人都能直接看。注意 CI 只验证「能编译、测试通过」，
+**RDP / SSH 的真实链路仍需在真机上验**（见 `docs/ACCEPTANCE-*.md`）。
+
 ## 数据与日志
 
 | 内容 | macOS | Windows |

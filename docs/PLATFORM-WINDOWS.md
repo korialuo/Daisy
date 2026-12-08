@@ -42,7 +42,7 @@
 | 13 | SSH 双认证（密码 + RSA） | ⬜ | Windows 上还没连过 SSH 主机 |
 | 14 | RDP 五项 | 🟡 | 画面 / 键鼠 / 剪贴板（文本 + 文件，双向，含 Windows 端延迟渲染）已验；分辨率动态调整与四档缩放未在 Windows 客户端上验 |
 | 15 | 代理隧道（SOCKS5 / HTTP CONNECT） | ⬜ | 需真机回归 |
-| 16 | Windows CI job | 🟡 | `ci.yml` 里的 `windows` job 仍是注释状态 |
+| 16 | Windows CI job | 🟡 | 没有独立的 Windows runner：CI 在 macOS Intel runner 上跑 `scripts/check-windows.sh --clippy`（全工作区交叉 check），真机链接与运行仍靠手工；`build-windows.ps1` 未进 CI |
 | 17 | msi / NSIS 安装包 | ⬜ | 目前只有「解压即用」的 zip |
 
 ---
