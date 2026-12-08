@@ -1,5 +1,7 @@
 # Daisy
 
+[![CI](https://github.com/korialuo/Daisy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/korialuo/Daisy/actions/workflows/ci.yml)
+
 跨平台的远程连接工具：SSH、RDP、SFTP，代理隧道与跳板机，单窗口多标签。
 
 界面用 egui 绘制，终端渲染基于 `alacritty_terminal`，本地库用 SQLCipher 加密，
