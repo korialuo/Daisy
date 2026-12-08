@@ -953,10 +953,37 @@ mod tests {
 		let params = ConnectionParams::new("127.0.0.1", "u", "p").with_resolution(64, 64);
 		let session = RdpSession::spawn(params, None);
 
-		// 等线程自己结束（连接会被拒），或主动断开
-		std::thread::sleep(std::time::Duration::from_millis(200));
+		// 「多久报出第一条状态」跟机器快慢有关：原先固定 sleep 200ms，本机够，
+		// 但 CI 的 Intel runner 上线程还没跑到上报点，测试就偶发失败。
+		// 改成轮询等待，最多 10 秒——连接被拒通常会很快。
+		let mut statuses = Vec::new();
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while std::time::Instant::now() < deadline {
+			statuses = session.drain_statuses();
+			if !statuses.is_empty() {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+
+		// 幂等性：重复断开不应 panic（线程已结束或仍在跑都要安全）
 		session.disconnect();
-		let statuses = session.drain_statuses();
+		session.disconnect();
+
+		// 前面没等到状态时，给「主动断开」这条路径一点时间把 Ended 送出来
+		if statuses.is_empty() {
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+			while std::time::Instant::now() < deadline {
+				let more = session.drain_statuses();
+				let empty = more.is_empty();
+				statuses.extend(more);
+				if !empty {
+					break;
+				}
+				std::thread::sleep(std::time::Duration::from_millis(50));
+			}
+		}
+
 		assert!(
 			!statuses.is_empty(),
 			"线程收尾前应至少回报一条状态（连接失败或已断开）"
