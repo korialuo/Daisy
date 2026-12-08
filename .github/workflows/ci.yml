@@ -65,11 +65,45 @@ jobs:
           path: vendor/dist
           key: freerdp-${{ env.FREERDP_VERSION }}-${{ runner.arch }}-${{ hashFiles('scripts/build-freerdp.sh', 'scripts/fetch-freerdp.sh') }}
 
+      # 源码包单独缓存：key 只含版本号，不含脚本哈希。这样即便 dist 缓存
+      # 因为脚本改动（或仓库缓存被淘汰）失效，拉源码也不用再走网络——
+      # runner 偶发解析不了 codeload.github.com，一次失败就整条流水线红。
+      - name: 恢复 FreeRDP 源码包
+        id: freerdp-src
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor/.cache
+          key: freerdp-src-${{ env.FREERDP_VERSION }}
+
       - name: 拉取 FreeRDP 源码（缓存未命中时）
         if: steps.freerdp.outputs.cache-hit != 'true'
         run: |
           set -o pipefail
-          scripts/fetch-freerdp.sh 2>&1 | tee /tmp/freerdp-fetch.log
+          # 脚本内是 curl --retry 3 --retry-delay 2，对 DNS 抖动不够；
+          # 外层再套三轮，间隔逐步拉长。
+          for i in 1 2 3; do
+            echo "== 第 $i 次尝试 =="
+            if scripts/fetch-freerdp.sh 2>&1 | tee /tmp/freerdp-fetch.log; then
+              exit 0
+            fi
+            sleep $((i * 15))
+          done
+          echo "三次都失败" >&2
+          exit 1
+
+      # 只有在「dist 未命中（所以要拉源码）且源码包也没命中」时才需要回存，
+      # 否则 vendor/.cache 根本不存在，cache/save 会因路径校验直接失败。
+      - name: 保存 FreeRDP 源码包
+        if: steps.freerdp.outputs.cache-hit != 'true' && steps.freerdp-src.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vendor/.cache
+          key: ${{ steps.freerdp-src.outputs.cache-primary-key }}
+
+      - name: FreeRDP 缓存命中情况
+        run: |
+          echo "dist: hit=${{ steps.freerdp.outputs.cache-hit }} matched=${{ steps.freerdp.outputs.cache-matched-key }}"
+          echo "src : hit=${{ steps.freerdp-src.outputs.cache-hit }} matched=${{ steps.freerdp-src.outputs.cache-matched-key }}"
 
       - name: 构建 FreeRDP（缓存未命中时）
         if: steps.freerdp.outputs.cache-hit != 'true'
