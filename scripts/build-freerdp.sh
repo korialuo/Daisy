@@ -54,10 +54,18 @@ WITH_OPUS="${WITH_OPUS:-OFF}"
 # 所以只有 Intel 暴露。
 # 处理：x86_64 时把这些探测定义成 0，FreeRDP 走 SSE2 基线路径——功能不受影响，
 # 只是不启用 AVX/AVX2 优化。
+#
+# 必须用 `-include` 注入头文件，不能直接写 `-D__builtin_cpu_supports(x)=0`：
+# 函数式宏带括号，Ninja 把 CFLAGS 原样拼进命令行又交给 `/bin/sh`，括号会被当成
+# shell 语法（`syntax error near unexpected token '('`），连 CMake 的编译器探测
+# 都过不去。`-include <路径>` 里没有括号，安全。
 CFLAGS_EXTRA=""
 if [[ "$ARCH" == "x86_64" ]]; then
-  CFLAGS_EXTRA="-D__builtin_cpu_supports(x)=0"
-  log "x86_64：屏蔽 __builtin_cpu_supports（Apple clang 缺 __cpu_model）"
+  CPU_COMPAT_H="$BUILD/cpu-compat.h"
+  mkdir -p "$BUILD"
+  printf '#define __builtin_cpu_supports(x) 0\n' > "$CPU_COMPAT_H"
+  CFLAGS_EXTRA="-include $CPU_COMPAT_H"
+  log "x86_64：用 $CPU_COMPAT_H 屏蔽 __builtin_cpu_supports（Apple clang 缺 __cpu_model）"
 fi
 if [[ "$WITH_OPUS" == "ON" ]]; then
   CFLAGS_EXTRA="$CFLAGS_EXTRA -I$(brew --prefix opus)/include"
