@@ -877,6 +877,10 @@ mod tests {
 	/// 数一个目录里有多少字体文件（按 [`collect`] 的深度规则走）。
 	///
 	/// 用来判断「资产目录里到底有没有东西」——只看目录在不在是不够的。
+	///
+	/// 跟着调用方一起只在 macOS 编译：交叉 check 到 Windows 目标时那条测试被
+	/// `cfg` 掉，这个函数就没人用了，而交叉 clippy 带 `-D warnings`。
+	#[cfg(target_os = "macos")]
 	fn font_files_under(dir: &Path, depth: usize) -> usize {
 		let Ok(entries) = std::fs::read_dir(dir) else {
 			return 0;
