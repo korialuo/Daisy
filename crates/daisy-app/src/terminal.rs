@@ -821,6 +821,32 @@ fn clipboard_text() -> Option<String> {
 	}
 }
 
+/// 什么都不写的链路：测试里拿它造「没有对端」的画面。
+///
+/// 放在两个测试模块外面共用。用它而不是真 shell，是因为真 shell 随时会把
+/// 提示符写进网格，注入的那行就未必落在第 0 行（CI 上就是这么挂的）。
+#[cfg(test)]
+struct SilentLink;
+
+#[cfg(test)]
+impl daisy_term::SessionLink for SilentLink {
+	fn try_recv(&mut self) -> Option<daisy_term::LinkEvent> {
+		None
+	}
+
+	fn write(&mut self, _data: &[u8]) -> daisy_term::Result<()> {
+		Ok(())
+	}
+
+	fn resize(&mut self, _cols: u16, _rows: u16) -> daisy_term::Result<()> {
+		Ok(())
+	}
+
+	fn shutdown(&mut self) -> daisy_term::Result<bool> {
+		Ok(true)
+	}
+}
+
 #[cfg(test)]
 // `screen_text` 只被拉起真实 shell 的用例用到（`/bin/sh`），Windows 目标下
 // 没被引用——同 daisy-term，这是平台差异不是死代码。
@@ -1066,7 +1092,11 @@ mod tests {
 		}
 	}
 
-	/// 起一个本地终端并在第 0 行灌入一段文本。
+	/// 挂一个不说话的对端，并在第 0 行灌入一段文本。
+	///
+	/// 用 [`SilentLink`] 而不是真 shell：真 shell 会随时把自己的提示符写进网格，
+	/// 注入的那行就未必落在第 0 行——CI 上「单击清选区」就是这么偶发挂掉的。
+	/// 这些用例测的是选区与菜单的接线，不需要 PTY。
 	///
 	/// **每一帧都要给同一个 `screen_rect`**。`RawInput::default()` 不带屏幕尺寸，
 	/// egui 会按 10000×10000 的无限画布排版，终端被算成 1185×625；等到后面
@@ -1083,7 +1113,8 @@ mod tests {
 		let mut warmup = ctx.run_ui(warmup_input, |_ui| {});
 		warmup.textures_delta.clear();
 
-		let mut view = TerminalView::local_shell(&ctx, SCROLLBACK).expect("启动本地终端失败");
+		let mut view = TerminalView::attach(&ctx, Box::new(SilentLink), "测试画面", SCROLLBACK)
+			.expect("挂载假链路失败");
 
 		let first_input = egui::RawInput {
 			screen_rect: test_screen(),
@@ -2015,25 +2046,4 @@ mod appearance_tests {
 
 	/// 测试里统一用的回滚行数：跟随库默认值，不另造数字。
 	const SCROLLBACK: usize = daisy_term::DEFAULT_SCROLLBACK;
-
-	/// 什么都不写的链路。
-	struct SilentLink;
-
-	impl daisy_term::SessionLink for SilentLink {
-		fn try_recv(&mut self) -> Option<daisy_term::LinkEvent> {
-			None
-		}
-
-		fn write(&mut self, _data: &[u8]) -> daisy_term::Result<()> {
-			Ok(())
-		}
-
-		fn resize(&mut self, _cols: u16, _rows: u16) -> daisy_term::Result<()> {
-			Ok(())
-		}
-
-		fn shutdown(&mut self) -> daisy_term::Result<bool> {
-			Ok(true)
-		}
-	}
 }
