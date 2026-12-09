@@ -3012,7 +3012,11 @@ impl RdpView {
 				} => {
 					self.pointer_button(image_rect, pos, button, pressed);
 				},
-				egui::Event::MouseWheel { unit, delta, .. } => {
+				// 滚轮跟着指针走。上面那道门控只要求「有焦点**或**指针在画面上」，
+				// 而画布拿着焦点时，指针完全可以停在设置窗口上——那种情况把
+				// 滚轮转给远端，就成了「设置窗口在滚，远端桌面也跟着滚」。
+				// `response.hovered()` 会看层序，被窗口盖住时为 false。
+				egui::Event::MouseWheel { unit, delta, .. } if hovering => {
 					self.mouse_wheel(unit, delta);
 				},
 				_ => {},

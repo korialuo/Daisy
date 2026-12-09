@@ -336,7 +336,7 @@ impl TerminalView {
 				self.handle_keyboard(ui);
 			}
 		}
-		self.handle_scroll(ui);
+		self.handle_scroll(ui, rect);
 
 		let mut snapshot = self.session.snapshot();
 		// 会话结束后不画光标：一块留在屏幕上的方块光标等于在催用户输入，
@@ -621,7 +621,18 @@ impl TerminalView {
 		self.notice.take()
 	}
 
-	fn handle_scroll(&mut self, ui: &egui::Ui) {
+	/// 滚轮只归指针底下的那一层。
+	///
+	/// `smooth_scroll_delta` 是**整个视口共享**的，而设置、关于、新建主机这些
+	/// 二级窗口都是同一视口里的 `egui::Window`（只是层更高）。不判命中的话，
+	/// 两边读同一份增量——用户看到的就是「在设置窗口里滚一下，背后的终端
+	/// 跟着滚」。`rect_contains_pointer` 除了比坐标还会看 `layer_id_at`，
+	/// 所以浮层盖住画面时它返回 false，正好是「滚轮归谁」的判据。
+	fn handle_scroll(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+		if !ui.rect_contains_pointer(rect) {
+			return;
+		}
+
 		// egui 0.36 只公开了平滑后的滚动量，原始值对外不可见。
 		// 对终端来说平滑滚动反而更自然，直接用即可。
 		let delta = ui.input(|input| input.smooth_scroll_delta.y);
@@ -1774,6 +1785,105 @@ mod tests {
 		}
 
 		panic!("没有点击就应能输入，实际画面：{screen:?}");
+	}
+	// ---------- 滚轮归属 ----------
+	//
+	// 二级窗口（设置 / 关于 / 新建主机）都是**同一视口**里的 `egui::Window`，
+	// 和背后的终端读的是同一份 `smooth_scroll_delta`。所以「滚轮归谁」只能靠
+	// 指针的层序判定，不能靠「谁在读这个值」。
+
+	/// 喂一帧：指针落在 `pointer`，可选一次滚轮，可选在 `window` 处盖一个窗口。
+	#[cfg(unix)]
+	fn pass_with_wheel_and_window(
+		ctx: &egui::Context,
+		view: &mut TerminalView,
+		pointer: egui::Pos2,
+		wheel: Option<egui::Vec2>,
+		window: Option<egui::Pos2>,
+	) {
+		let mut events = vec![egui::Event::PointerMoved(pointer)];
+		if let Some(delta) = wheel {
+			events.push(egui::Event::MouseWheel {
+				unit: egui::MouseWheelUnit::Line,
+				delta,
+				phase: egui::TouchPhase::Move,
+				modifiers: egui::Modifiers::default(),
+			});
+		}
+		let input = egui::RawInput {
+			events,
+			screen_rect: test_screen(),
+			..Default::default()
+		};
+		let mut output = ctx.run_ui(input, |ui| {
+			view.ui(ui);
+			if let Some(at) = window {
+				egui::Window::new("遮挡")
+					.fixed_pos(at)
+					.show(ui.ctx(), |ui| {
+						ui.label("盖住画面");
+					});
+			}
+		});
+		output.textures_delta.clear();
+	}
+
+	/// 在设置窗口上滚动，背后的终端**不能**跟着滚。
+	///
+	/// 反方向也断言一次：指针回到终端上时滚轮必须照常生效，否则就是「一刀切
+	/// 把滚轮禁掉」——那种修法看着对，实际是把功能弄没了。
+	#[cfg(unix)]
+	#[test]
+	fn wheel_over_a_dialog_does_not_scroll_the_terminal_behind_it() {
+		let ctx = egui::Context::default();
+		let mut warmup = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+		warmup.textures_delta.clear();
+		let (mut view, _) = attached_view(&ctx);
+
+		// 灌出回滚历史：没有历史时滚轮本来也没得滚，断言会假绿
+		for index in 0..200 {
+			view.session.inject(format!("line {index}\r\n").as_bytes());
+		}
+		pass_with_wheel_and_window(&ctx, &mut view, egui::pos2(10.0, 10.0), None, None);
+		assert_eq!(view.session.display_offset(), 0, "前置：终端应当停在底部");
+
+		// 指针停在盖住画面的窗口上，往上滚
+		let window_at = egui::pos2(200.0, 150.0);
+		let over_window = egui::pos2(260.0, 190.0);
+		// 先把窗口摆上来空跑几帧：`layer_id_at` 认的是上一帧登记的层矩形，
+		// 窗口刚出现的那一帧它还不知道。真实操作里窗口早开着，滚轮不会落在首帧。
+		for _ in 0..3 {
+			pass_with_wheel_and_window(&ctx, &mut view, over_window, None, Some(window_at));
+		}
+		for _ in 0..4 {
+			pass_with_wheel_and_window(
+				&ctx,
+				&mut view,
+				over_window,
+				Some(egui::vec2(0.0, 3.0)),
+				Some(window_at),
+			);
+		}
+		assert_eq!(
+			view.session.display_offset(),
+			0,
+			"滚轮打在设置窗口上时，背后的终端不该跟着滚"
+		);
+
+		// 同一个滚轮量，指针落回终端：这次必须滚
+		for _ in 0..4 {
+			pass_with_wheel_and_window(
+				&ctx,
+				&mut view,
+				egui::pos2(10.0, 10.0),
+				Some(egui::vec2(0.0, 3.0)),
+				None,
+			);
+		}
+		assert!(
+			view.session.display_offset() > 0,
+			"指针在终端上时滚轮应当照常滚进历史"
+		);
 	}
 }
 
