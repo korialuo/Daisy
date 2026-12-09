@@ -68,6 +68,18 @@ impl TabContent {
 		}
 	}
 
+	/// 就地重连。返回 `true` 表示已经重新发起（RDP 自己留着参数），
+	/// `false` 表示得走应用层重建（SSH 的凭据要从库里现取）。
+	fn reconnect_in_place(&mut self) -> bool {
+		match self {
+			Self::Rdp(view) => {
+				view.reconnect_now();
+				true
+			},
+			Self::Terminal(_) => false,
+		}
+	}
+
 	/// 向终端写一串字节（无人值守验证钩子用）。
 	///
 	/// RDP 画面没有「写一段文本」这回事，返回 `false` 让调用方知道没写成。
@@ -132,6 +144,58 @@ struct SessionTab {
 	state: TabState,
 	/// 来源主机（`host:port`）。SSH 标签页用来在首连时记 known_hosts。
 	endpoint: Option<(String, u16)>,
+	/// 连接类型。标题左边的 `本地` / `SSH` / `RDP` 徽标按它取字。
+	kind: SessionKind,
+	/// 对应的主机记录 id。右键「连接」要靠它重建连接参数——
+	/// 视图里不留凭据，只有应用层手里有库。
+	host_id: Option<i64>,
+}
+
+/// 标签页的连接类型。
+///
+/// 本地 shell 也给它一个字（`本地`）：一排标签里有的带徽标、有的不带，
+/// 读起来像是漏画了一个。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionKind {
+	/// 本地 PTY。
+	Local,
+	/// SSH 远端 shell。
+	Ssh,
+	/// RDP 远程桌面。
+	Rdp,
+}
+
+impl SessionKind {
+	/// 徽标文案。本地终端**不挂**：标题本来就叫「本地终端」，再加个「本地」
+	/// 读起来是「本地 本地终端」；而且本地会话不存在「这是哪种协议」的疑问。
+	#[must_use]
+	fn badge(self) -> &'static str {
+		match self {
+			Self::Local => "",
+			Self::Ssh => "SSH",
+			Self::Rdp => "RDP",
+		}
+	}
+}
+
+/// 用户从标签右键菜单点了「连接」之后，应用层要做什么。
+///
+/// 管理器不自己重连：SSH 参数要现算（密码从库里解出来、跳板机要重新拼），
+/// 这些只有 `main.rs` 拿得到。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Relaunch {
+	/// 本地终端：在**原位置**再开一个 PTY。
+	Local {
+		/// 标签页下标。
+		index: usize,
+	},
+	/// 远端会话：按 `host_id` 重建参数后连进这个位置。
+	Host {
+		/// 标签页下标。
+		index: usize,
+		/// 主机记录 id。
+		host_id: i64,
+	},
 }
 
 /// 会话管理器：持有全部标签页与连接器。
@@ -144,6 +208,8 @@ pub struct SessionManager {
 	/// （先建标签页、后应用配置）就会让第一个标签页用旧配色。
 	palette: Palette,
 	font_size: f32,
+	/// 右键菜单里点了「连接」，等应用层来取。
+	pending_relaunch: Option<Relaunch>,
 }
 
 impl SessionManager {
@@ -157,6 +223,7 @@ impl SessionManager {
 			// 默认深色；设置页改主题后由 `set_palette` 更新
 			palette: Palette::daisy_dark(),
 			font_size: 14.0,
+			pending_relaunch: None,
 		}
 	}
 
@@ -203,21 +270,36 @@ impl SessionManager {
 
 	/// 开一个本地终端标签页。
 	pub fn open_local(&mut self, ctx: &egui::Context) {
+		self.spawn_local(ctx, None);
+	}
+
+	/// 在指定位置重新拉起一个本地终端（右键「连接」走这条）。
+	pub fn reopen_local(&mut self, index: usize, ctx: &egui::Context) {
+		self.spawn_local(ctx, Some(index));
+	}
+
+	fn spawn_local(&mut self, ctx: &egui::Context, slot: Option<usize>) {
 		match TerminalView::local_shell(ctx) {
 			Ok(mut view) => {
 				tracing::info!("已打开本地终端标签页");
 				self.style_new_view(ctx, &mut view);
-				self.push(
+				self.place(
+					slot,
 					view.title().to_owned(),
 					TabState::Live(TabContent::Terminal(Box::new(view))),
+					None,
+					SessionKind::Local,
 					None,
 				);
 			},
 			Err(error) => {
 				tracing::error!("启动本地终端失败：{error}");
-				self.push(
+				self.place(
+					slot,
 					"本地终端".to_owned(),
 					TabState::Failed(error.to_string()),
+					None,
+					SessionKind::Local,
 					None,
 				);
 			},
@@ -248,17 +330,41 @@ impl SessionManager {
 		expected_cert: Option<String>,
 	) {
 		let view = RdpView::new(title.clone(), params, host_id, display, expected_cert);
-		self.push(title, TabState::Live(TabContent::Rdp(Box::new(view))), None);
+		self.place(
+			None,
+			title,
+			TabState::Live(TabContent::Rdp(Box::new(view))),
+			None,
+			SessionKind::Rdp,
+			host_id,
+		);
 	}
 
 	/// 开一个 SSH 标签页（先显示「连接中」，结果经 [`SessionManager::poll`] 回收）。
-	pub fn open_ssh(&mut self, params: SshParams, title: String, endpoint: (String, u16)) {
+	///
+	/// `slot` 为 `Some` 时**替换**那一格而不是新开：右键「连接」必须连回原位，
+	/// 否则标签顺序会乱，旧的那格还留在原地显示「已结束」。
+	pub fn open_ssh(
+		&mut self,
+		params: SshParams,
+		title: String,
+		endpoint: (String, u16),
+		host_id: Option<i64>,
+		slot: Option<usize>,
+	) {
 		let request_id = self.next_request_id;
 		self.next_request_id = self.next_request_id.wrapping_add(1);
 
 		// 首帧尺寸先按经验值给，界面量出真实区域后会 resize 校正
 		self.connector.request(request_id, params, 100, 30);
-		self.push(title, TabState::Connecting { request_id }, Some(endpoint));
+		self.place(
+			slot,
+			title,
+			TabState::Connecting { request_id },
+			Some(endpoint),
+			SessionKind::Ssh,
+			host_id,
+		);
 	}
 
 	/// 开一个经跳板机的 SSH 标签页。
@@ -269,12 +375,60 @@ impl SessionManager {
 		spec: crate::connect::JumpSpec,
 		title: String,
 		endpoint: (String, u16),
+		host_id: Option<i64>,
+		slot: Option<usize>,
 	) {
 		let request_id = self.next_request_id;
 		self.next_request_id = self.next_request_id.wrapping_add(1);
 
 		self.connector.request_jump(request_id, spec, 100, 30);
-		self.push(title, TabState::Connecting { request_id }, Some(endpoint));
+		self.place(
+			slot,
+			title,
+			TabState::Connecting { request_id },
+			Some(endpoint),
+			SessionKind::Ssh,
+			host_id,
+		);
+	}
+
+	/// 断开标签页里的会话，**保留标签页本身**和它已经滚出来的内容。
+	///
+	/// 关标签是「不要这一个会话了」，断开是「先停一下、等会儿还要连回来」——
+	/// 后者必须留住画面，用户要能翻回去看断开前那几行输出。
+	pub fn disconnect(&mut self, index: usize) {
+		let Some(tab) = self.tabs.get_mut(index) else {
+			return;
+		};
+		match &mut tab.state {
+			TabState::Live(content) => {
+				tracing::info!("按用户请求断开标签页「{}」", tab.title);
+				if let Some(error) = content.close() {
+					tracing::debug!("断开会话时出错：{error}");
+				}
+			},
+			// 连接中还没有可断的链路（连接器没有取消接口）；失败态本来就没连着
+			TabState::Connecting { .. } | TabState::Failed(_) => {},
+		}
+	}
+
+	/// 取走右键菜单攒下的「连接」请求。应用层每帧取一次。
+	#[must_use]
+	pub fn take_relaunch(&mut self) -> Option<Relaunch> {
+		self.pending_relaunch.take()
+	}
+
+	/// 这个标签页现在算「连着」吗——决定右键菜单给「断开」还是「连接」。
+	fn tab_is_connected(tab: &SessionTab) -> bool {
+		match &tab.state {
+			// 连接中也算连着：链路正在建，此时没有可点的相反动作
+			TabState::Connecting { .. } => true,
+			TabState::Failed(_) => false,
+			TabState::Live(content) => match content {
+				TabContent::Terminal(view) => !view.is_disconnected(),
+				TabContent::Rdp(view) => view.is_connected(),
+			},
+		}
 	}
 
 	/// 关闭指定标签页。
@@ -368,21 +522,32 @@ impl SessionManager {
 			let mut to_close: Option<usize> = None;
 			let mut to_select: Option<usize> = None;
 			let mut to_move: Option<(usize, usize)> = None;
+			let mut to_disconnect: Option<usize> = None;
+			let mut to_relaunch: Option<usize> = None;
 
 			for index in 0..self.tabs.len() {
 				let selected = index == self.active;
-				let label = {
+				let (label, badge, connected, can_relaunch) = {
 					let tab = &self.tabs[index];
-					match &tab.state {
+					let label = match &tab.state {
 						TabState::Connecting { .. } => format!("{} …", tab.title),
 						// 用汉字而不是 `✕`：CJK 字体缺这个字形时会渲染成方框
 						// （见 docs/UI-POLISH.md 的约定）
 						TabState::Failed(_) => format!("{} · 失败", tab.title),
 						TabState::Live(content) => content.title().to_owned(),
-					}
+					};
+					// 重连要么是本地终端（自己起 PTY），要么得有主机记录
+					// 才能现算凭据；两者都没有就没法重连，菜单项置灰
+					let can_relaunch = tab.kind == SessionKind::Local || tab.host_id.is_some();
+					(
+						label,
+						tab.kind.badge(),
+						Self::tab_is_connected(tab),
+						can_relaunch,
+					)
 				};
 
-				let hit = tab_widget(ui, &label, selected, index);
+				let hit = tab_widget(ui, badge, &label, selected, index);
 
 				if hit.open_clicked {
 					to_select = Some(index);
@@ -390,6 +555,30 @@ impl SessionManager {
 				if hit.close_clicked {
 					to_close = Some(index);
 				}
+
+				// 右键菜单：连着就给「断开」，断了就给「连接」。
+				// 只捕获算好的值，不借 `self`——闭包里改不了它。
+				hit.response.clone().context_menu(|ui| {
+					crate::views::menu(ui, |ui| {
+						if connected {
+							if ui
+								.button("断开")
+								.on_hover_text("断开这条会话，标签页与已经输出的内容都留着")
+								.clicked()
+							{
+								to_disconnect = Some(index);
+								ui.close();
+							}
+						} else if ui
+							.add_enabled(can_relaunch, egui::Button::new("连接"))
+							.on_hover_text("按这台主机当前的设置重新连接")
+							.clicked()
+						{
+							to_relaunch = Some(index);
+							ui.close();
+						}
+					});
+				});
 
 				// 拖拽悬停在本标签上：按指针在左/右半边决定插前还是插后
 				if let Some(payload) = hit.response.dnd_hover_payload::<usize>() {
@@ -415,6 +604,28 @@ impl SessionManager {
 			}
 			if let Some(index) = to_select {
 				self.select(index);
+			}
+			if let Some(index) = to_disconnect {
+				self.disconnect(index);
+			}
+			if let Some(index) = to_relaunch {
+				// RDP 自己留着参数、能就地重连；SSH 与本地终端都得让应用层来
+				let in_place = match self.tabs.get_mut(index).map(|tab| &mut tab.state) {
+					Some(TabState::Live(content)) => content.reconnect_in_place(),
+					_ => false,
+				};
+				if in_place {
+					self.active = index;
+					self.focus_active();
+				} else {
+					// 只登记意图：重建 SSH 参数要解库里的密码，那是应用层的事
+					let tab = &self.tabs[index];
+					self.pending_relaunch = match (tab.kind, tab.host_id) {
+						(SessionKind::Local, _) => Some(Relaunch::Local { index }),
+						(_, Some(host_id)) => Some(Relaunch::Host { index, host_id }),
+						(_, None) => None,
+					};
+				}
 			}
 			// 顺序要紧：先关闭再重排，否则索引已经变了
 			if let Some((from, to)) = to_move {
@@ -594,13 +805,41 @@ impl SessionManager {
 	}
 
 	/// 追加标签页并选中它。
-	fn push(&mut self, title: String, state: TabState, endpoint: Option<(String, u16)>) {
-		self.tabs.push(SessionTab {
-			title,
-			state,
-			endpoint,
-		});
-		self.active = self.tabs.len() - 1;
+	/// 把标签页放到指定位置；`slot` 为 `None` 或越界时新开一个。
+	///
+	/// 「重新连接」必须落在原有那一格：否则原来那格还留着「已结束」，
+	/// 新会话跑到末尾，标签顺序和用户手指的位置就对不上了。
+	fn place(
+		&mut self,
+		slot: Option<usize>,
+		title: String,
+		state: TabState,
+		endpoint: Option<(String, u16)>,
+		kind: SessionKind,
+		host_id: Option<i64>,
+	) {
+		match slot.filter(|&index| index < self.tabs.len()) {
+			Some(index) => {
+				let tab = &mut self.tabs[index];
+				tab.title = title;
+				tab.state = state;
+				tab.endpoint = endpoint;
+				tab.kind = kind;
+				tab.host_id = host_id;
+				self.active = index;
+				self.focus_active();
+			},
+			None => {
+				self.tabs.push(SessionTab {
+					title,
+					state,
+					endpoint,
+					kind,
+					host_id,
+				});
+				self.active = self.tabs.len() - 1;
+			},
+		}
 	}
 }
 
@@ -639,6 +878,8 @@ fn plan_move(len: usize, active: usize, from: usize, to: usize) -> Option<(usize
 
 /// 标签的左内边距（文字起点）。
 const TAB_PAD_LEFT: f32 = 12.0;
+/// 类型徽标（`SSH` / `RDP` / `本地`）与标题之间的间隙。
+const TAB_BADGE_GAP: f32 = 6.0;
 /// 文字末尾到 × 图形的间隙。
 const TAB_CLOSE_GAP: f32 = 8.0;
 /// × 十字的边长。
@@ -678,8 +919,8 @@ struct TabHit {
 ///
 /// 改成自己管：`click_and_drag` 让 egui 等指针真的移动了再判定拖动，
 /// 拖动开始时把索引塞进拖拽载荷，落点由调用方画插入指示线。
-fn tab_widget(ui: &mut egui::Ui, label: &str, selected: bool, index: usize) -> TabHit {
-	let (rect, close_rect) = tab_item(ui, label, selected);
+fn tab_widget(ui: &mut egui::Ui, badge: &str, label: &str, selected: bool, index: usize) -> TabHit {
+	let (rect, close_rect) = tab_item(ui, badge, label, selected);
 
 	let response = ui.interact(
 		rect,
@@ -717,7 +958,12 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, selected: bool, index: usize) -> T
 /// 视觉上**不给选中项填整块底色**，只在底部画一条强调线。
 /// 原来用 `selectable_label` 时每个选中项都是一整块蓝，
 /// 一排标签里几块蓝比终端内容还抢眼。
-fn tab_item(ui: &mut egui::Ui, label: &str, selected: bool) -> (egui::Rect, egui::Rect) {
+fn tab_item(
+	ui: &mut egui::Ui,
+	badge: &str,
+	label: &str,
+	selected: bool,
+) -> (egui::Rect, egui::Rect) {
 	let tokens = design::tokens(ui.ctx());
 	let pointer = ui.ctx().pointer_interact_pos();
 	let font = egui::FontId::proportional(design::FONT_BASE);
@@ -729,9 +975,23 @@ fn tab_item(ui: &mut egui::Ui, label: &str, selected: bool) -> (egui::Rect, egui
 	let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
 	let text_width = galley.size().x;
 
+	// 类型徽标：比标题小一号、更灰，读起来像标注而不是标题的一部分。
+	// 空徽标连间隙都不占，否则本地终端会凭空多出 6pt 左内边距。
+	let badge_galley = ui.painter().layout_no_wrap(
+		badge.to_owned(),
+		egui::FontId::proportional(design::FONT_XS),
+		tokens.text_faint,
+	);
+	let badge_width = if badge.is_empty() {
+		0.0
+	} else {
+		badge_galley.size().x + TAB_BADGE_GAP
+	};
+
 	// 关闭键的位置**始终预留**：只在悬停时才展开宽度的话，
 	// 鼠标扫过整排标签时它们会左右跳动。
-	let width = TAB_PAD_LEFT + text_width + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH + TAB_PAD_RIGHT;
+	let width =
+		TAB_PAD_LEFT + badge_width + text_width + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH + TAB_PAD_RIGHT;
 	let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
 
 	// 悬停用几何判定（指针在不在矩形里）：交互控件注册在拖拽源之后，
@@ -742,7 +1002,15 @@ fn tab_item(ui: &mut egui::Ui, label: &str, selected: bool) -> (egui::Rect, egui
 		painter.rect_filled(rect, design::RADIUS_MD, tokens.bg_hover);
 	}
 
-	let text_pos = egui::pos2(rect.left() + TAB_PAD_LEFT, rect.center().y);
+	// 徽标与标题同一个基线：各自按自己的行框高度上移一半，墨迹才对得齐
+	let badge_pos = egui::pos2(rect.left() + TAB_PAD_LEFT, rect.center().y);
+	painter.galley(
+		badge_pos - egui::vec2(0.0, badge_galley.size().y * 0.5),
+		badge_galley.clone(),
+		tokens.text_faint,
+	);
+
+	let text_pos = egui::pos2(rect.left() + TAB_PAD_LEFT + badge_width, rect.center().y);
 	painter.galley(
 		text_pos - egui::vec2(0.0, galley.size().y * 0.5),
 		galley.clone(),
@@ -756,7 +1024,12 @@ fn tab_item(ui: &mut egui::Ui, label: &str, selected: bool) -> (egui::Rect, egui
 	let ink_center_y = text_pos.y - galley.size().y * 0.5 + ink.center().y;
 
 	let close_center = egui::pos2(
-		rect.left() + TAB_PAD_LEFT + text_width + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH * 0.5,
+		rect.left()
+			+ TAB_PAD_LEFT
+			+ badge_width
+			+ text_width
+			+ TAB_CLOSE_GAP
+			+ TAB_CLOSE_GLYPH * 0.5,
 		ink_center_y,
 	);
 	let close_rect = egui::Rect::from_center_size(close_center, egui::Vec2::splat(TAB_CLOSE_HIT));
@@ -832,7 +1105,7 @@ mod tests {
 		let mut close = false;
 		let mut output = ctx.run_ui(raw_input(events), |ui| {
 			egui::Panel::top("tabs").show(ui, |ui| {
-				let hit = tab_widget(ui, "本地终端", false, 0);
+				let hit = tab_widget(ui, "本地", "本地终端", false, 0);
 				rect = hit.response.rect;
 				open = hit.open_clicked;
 				close = hit.close_clicked;
@@ -923,7 +1196,9 @@ mod tests {
 	#[test]
 	fn close_hit_area_does_not_cover_the_label() {
 		let text = 60.0_f32;
-		let text_end = TAB_PAD_LEFT + text;
+		// 标题起点在徽标之后，徽标宽度是「文字宽度 + 间隙」——这里取 24 当代表
+		let text_start = TAB_PAD_LEFT + 24.0;
+		let text_end = text_start + text;
 		let center = text_end + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH * 0.5;
 		let width = text_end + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH + TAB_PAD_RIGHT;
 
@@ -941,6 +1216,131 @@ mod tests {
 			assert!(TAB_CLOSE_GLYPH <= design::FONT_BASE);
 			assert!(TAB_CLOSE_GLYPH > 0.0);
 		}
+	}
+
+	// ---------- 类型徽标 + 右键「连接 / 断开」 ----------
+
+	/// 用给定徽标与标题量一次标签宽度。
+	fn tab_rect(ctx: &egui::Context, badge: &str, label: &str) -> egui::Rect {
+		let mut rect = egui::Rect::ZERO;
+		let mut output = ctx.run_ui(raw_input(Vec::new()), |ui| {
+			egui::Panel::top("tabs").show(ui, |ui| {
+				let hit = tab_widget(ui, badge, label, false, 0);
+				rect = hit.response.rect;
+			});
+		});
+		output.textures_delta.clear();
+		rect
+	}
+
+	/// 一段文字在当前字体下的宽度。
+	fn text_width(ctx: &egui::Context, text: &str, size: f32) -> f32 {
+		ctx.fonts_mut(|fonts| {
+			fonts
+				.layout_no_wrap(
+					text.to_owned(),
+					egui::FontId::proportional(size),
+					egui::Color32::WHITE,
+				)
+				.size()
+				.x
+		})
+	}
+
+	/// 徽标挤在标题左边：标签要按它变宽，且多出来的正好是「徽标 + 间隙」。
+	///
+	/// 这条盯的是最容易犯的错——把徽标画上去却忘了把它算进宽度，
+	/// 结果标题压在徽标上，或者 × 叠在标题末尾。
+	#[test]
+	fn badge_widens_the_tab_by_its_own_width() {
+		let ctx = egui::Context::default();
+		// 先空跑一帧建好字体表，否则量不到真实字宽
+		let mut warmup = ctx.run_ui(raw_input(Vec::new()), |_ui| {});
+		warmup.textures_delta.clear();
+
+		let plain = tab_rect(&ctx, "", "LinuxServer1");
+		let badged = tab_rect(&ctx, "SSH", "LinuxServer1");
+		let expected = text_width(&ctx, "SSH", design::FONT_XS) + TAB_BADGE_GAP;
+		let grown = badged.width() - plain.width();
+
+		assert!(grown > 0.0, "带上徽标后标签应当更宽");
+		assert!(
+			(grown - expected).abs() < 0.5,
+			"多出来的宽度应当等于徽标宽度 + 间隙：实际 {grown}，期望 {expected}"
+		);
+	}
+
+	/// 远端会话挂协议徽标，本地终端不挂（标题已经叫「本地终端」了）。
+	#[test]
+	fn remote_sessions_are_badged_and_local_ones_are_not() {
+		assert_eq!(SessionKind::Ssh.badge(), "SSH");
+		assert_eq!(SessionKind::Rdp.badge(), "RDP");
+		assert_eq!(SessionKind::Local.badge(), "");
+	}
+
+	/// 右键「连接」必须连回**原来那一格**。
+	///
+	/// 换成「新开一个」就有两个后果：标签顺序变了（新会话跑到末尾），
+	/// 而旧那格还留在原地显示「已结束」，用户会以为连失败了。
+	#[test]
+	fn relaunching_lands_in_the_same_slot() {
+		let mut mgr = SessionManager::new();
+		mgr.place(
+			None,
+			"远端 A".to_owned(),
+			TabState::Failed("先失败一次".to_owned()),
+			Some(("192.0.2.10".to_owned(), 22)),
+			SessionKind::Ssh,
+			Some(7),
+		);
+		mgr.place(
+			None,
+			"本地终端".to_owned(),
+			TabState::Failed("顺手开的".to_owned()),
+			None,
+			SessionKind::Local,
+			None,
+		);
+		assert_eq!(mgr.len(), 2);
+		assert_eq!(mgr.active, 1, "前置：最后开的那格是选中的");
+
+		mgr.place(
+			Some(0),
+			"远端 A".to_owned(),
+			TabState::Connecting { request_id: 42 },
+			Some(("192.0.2.10".to_owned(), 22)),
+			SessionKind::Ssh,
+			Some(7),
+		);
+
+		assert_eq!(mgr.len(), 2, "重连不该多出一个标签页");
+		assert_eq!(mgr.tabs[0].title, "远端 A");
+		assert!(matches!(mgr.tabs[0].state, TabState::Connecting { .. }));
+		assert_eq!(mgr.active, 0, "重连后选中项应当回到那一格");
+	}
+
+	/// 越界的 `slot` 退回「新开一个」，不能把已有标签覆掉或 panic。
+	#[test]
+	fn out_of_range_slot_appends() {
+		let mut mgr = SessionManager::new();
+		mgr.place(
+			None,
+			"唯一一格".to_owned(),
+			TabState::Failed("x".to_owned()),
+			None,
+			SessionKind::Local,
+			None,
+		);
+		mgr.place(
+			Some(5),
+			"新的".to_owned(),
+			TabState::Failed("y".to_owned()),
+			None,
+			SessionKind::Local,
+			None,
+		);
+		assert_eq!(mgr.len(), 2);
+		assert_eq!(mgr.tabs[0].title, "唯一一格", "原来那格不该被动");
 	}
 
 	#[test]

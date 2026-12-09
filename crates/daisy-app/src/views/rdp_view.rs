@@ -1108,6 +1108,22 @@ impl RdpView {
 		self.session.disconnect();
 	}
 
+	/// 这条会话还连着吗（连接中也算连着）。
+	///
+	/// 标签栏右键菜单按它决定给「连接」还是「断开」。
+	#[must_use]
+	pub fn is_connected(&self) -> bool {
+		!matches!(self.state, ViewState::Ended { .. })
+	}
+
+	/// 就地重连（标签右键菜单的「连接」走这条）。
+	///
+	/// RDP 自己留着一份 `params`，不需要应用层重建；SSH 那种要解库取密码的
+	/// 才得走应用层。
+	pub fn reconnect_now(&mut self) {
+		self.reconnect();
+	}
+
 	/// 断开会话。返回错误文案（正常关闭时为 `None`）。
 	pub fn close(&mut self) -> Option<String> {
 		self.session.disconnect();

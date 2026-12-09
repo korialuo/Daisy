@@ -254,6 +254,16 @@ impl TerminalView {
 		Ok(self.session.kill()?)
 	}
 
+	/// 链路是否已经结束（用户断开、远端关闭、进程退出都算）。
+	///
+	/// 标签栏的右键菜单按它决定给「连接」还是「断开」。注意这是**观察到的**
+	/// 状态：`close()` 只是把关闭请求交出去，链路真正收尾要等读线程看到 EOF，
+	/// 中间那一两帧仍算连着。
+	#[must_use]
+	pub fn is_disconnected(&self) -> bool {
+		self.session.is_exited()
+	}
+
 	/// 直接往链路写字节（无人值守验证钩子用，绕开键盘编码）。
 	pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
 		Ok(self.session.write(bytes)?)

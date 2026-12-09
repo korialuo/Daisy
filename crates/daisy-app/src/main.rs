@@ -65,7 +65,7 @@ mod theme;
 mod views;
 
 use connect::ProbeOutcome;
-use session_mgr::SessionManager;
+use session_mgr::{Relaunch, SessionManager};
 use store::Store;
 use theme::{ColorMode, ScaleBase};
 use views::host_form::{HostFormInput, HostFormOutcome, HostFormState};
@@ -1344,6 +1344,11 @@ impl DaisyApp {
 
 	/// 连接一台主机。SSH 走 `daisy-ssh`；RDP 目前只支持直连。
 	fn connect_host(&mut self, host: &Host) {
+		self.connect_host_into(host, None);
+	}
+
+	/// 连接一台主机，`slot` 为 `Some` 时连回那个标签页（右键「连接」）。
+	fn connect_host_into(&mut self, host: &Host, slot: Option<usize>) {
 		// 先取只读数据再动 sessions——`store` 的借用不能跨过可变借用
 		let plan = match self
 			.store
@@ -1368,7 +1373,8 @@ impl DaisyApp {
 		let endpoint = (host.host.clone(), host.port);
 		match plan {
 			ConnectionPlan::Direct(params) => {
-				self.sessions.open_ssh(params, host.name.clone(), endpoint);
+				self.sessions
+					.open_ssh(params, host.name.clone(), endpoint, host.id, slot);
 			},
 			ConnectionPlan::Rdp(params) => {
 				// 证书指纹在**开连之前**查好交给视图：握手一开始就要用
@@ -1394,7 +1400,7 @@ impl DaisyApp {
 					host_key,
 				};
 				self.sessions
-					.open_ssh_via_jump(spec, host.name.clone(), endpoint);
+					.open_ssh_via_jump(spec, host.name.clone(), endpoint, host.id, slot);
 			},
 		}
 	}
@@ -1671,6 +1677,25 @@ impl eframe::App for DaisyApp {
 		// 异步连接结果。store 借用与 sessions 可变借用是不同字段，允许并存
 		if let Some(store) = self.store.as_ref() {
 			self.sessions.poll(ui.ctx(), store);
+		}
+
+		// 标签右键菜单点了「连接」。放在这里而不是菜单里：重建 SSH 参数
+		// 要解库里的密码、还要重算跳板机，只有应用层做得到。
+		if let Some(request) = self.sessions.take_relaunch() {
+			match request {
+				Relaunch::Local { index } => self.sessions.reopen_local(index, ui.ctx()),
+				Relaunch::Host { index, host_id } => {
+					match self
+						.hosts
+						.iter()
+						.find(|host| host.id == Some(host_id))
+						.cloned()
+					{
+						Some(host) => self.connect_host_into(&host, Some(index)),
+						None => self.toast_error("这条会话对应的主机已经被删除了"),
+					}
+				},
+			}
 		}
 
 		// 弹出去的 RDP 桌面每帧都要画，**与当前看的是哪个标签页无关**：
