@@ -17,14 +17,51 @@ const CONTROL_WIDTH: f32 = 240.0;
 /// 终端字体下拉里「不指定」那一项的文案。
 const DEFAULT_FONT_LABEL: &str = "默认（Hack）";
 
+/// 配置里存的字体名在当前界面字体下显示不出来时的替代文案。
+///
+/// 这类名字只可能是阿拉伯文 / 天城文等本地化家族名（现在已经从列表里过滤掉了），
+/// 但更早的配置可能已经存进去，选中框不能跟着显示成方块。
+const UNKNOWN_FONT_LABEL: &str = "未知字体（名称无法显示）";
+
 /// 字体下拉弹层的高度（逻辑点）。
 ///
 /// 本机三百多个字体，列表必须能滚；弹层高度定死，滚动条才落在弹层里而不是
 /// 把整个窗口顶长。
 const FONT_MENU_HEIGHT: f32 = 320.0;
 
-/// 字体下拉里的一行：名字 + 「等宽 / 非等宽」徽标，**整行都能点**。
+/// 字体下拉的可见列表。
 ///
+/// macOS 上有一批字体在 `name` 表里只有本地化名（阿拉伯文、天城文……），
+/// 界面字体没有那些字形，列出来就是一排方块。用 egui 的字形覆盖判断筛掉——
+/// 跟实际渲染是同一套字体，不会出现「以为能显示、实际是方块」的偏差。
+///
+/// 缓存一次就够：界面字体是编译期固定的（设置里只能改终端字体、字号、缩放），
+/// 字号变化不影响字形覆盖。
+fn visible_fonts(
+	ctx: &egui::Context,
+	body: &egui::FontId,
+) -> &'static [&'static crate::font_catalog::SystemFont] {
+	use std::sync::OnceLock;
+	static CACHE: OnceLock<Vec<&'static crate::font_catalog::SystemFont>> = OnceLock::new();
+	if let Some(list) = CACHE.get() {
+		return list;
+	}
+
+	let all = crate::font_catalog::all();
+	let list = crate::font_catalog::retain_displayable(all, |name| {
+		ctx.fonts_mut(|fonts| fonts.has_glyphs(body, name))
+	});
+	if all.len() != list.len() {
+		tracing::debug!(
+			hidden = all.len() - list.len(),
+			"字体下拉：隐藏了名字无法显示的字体（阿拉伯文 / 天城文等本地化家族名）"
+		);
+	}
+	let _ = CACHE.set(list);
+	CACHE.get().map_or(&[], Vec::as_slice)
+}
+
+/// 字体下拉里的一行：名字 + 「等宽 / 非等宽」徽标，**整行都能点**。///
 /// 不用 `selectable_value`：它的响应只包住文字，点徽标或行尾没反应；而且
 /// 徽标得跟名字排在一行，纯文本的选中项塞不进第二段样式。
 fn font_row(ui: &mut egui::Ui, label: &str, monospaced: bool, selected: bool) -> bool {
@@ -137,11 +174,26 @@ pub fn ui(ctx: &egui::Context, config: &mut AppConfig, log_dir: &Path) -> Settin
 			super::section(ui, "终端");
 
 			super::field_ui(ui, "字体", |ui| {
+				// 在弹层外面算：`show_ui` 的闭包只在下拉展开时执行，放里面的话
+				// 不点开就永远不计算。`visible_fonts` 内部有缓存，每帧只是取一次 OnceLock。
+				let body = egui::TextStyle::Body.resolve(ui.style());
+				let fonts = visible_fonts(ui.ctx(), &body);
+
 				let selected = config
 					.terminal
 					.font_family
 					.clone()
 					.unwrap_or_else(|| DEFAULT_FONT_LABEL.to_string());
+				// 历史配置里可能存着名字显示不了的家族名（过滤前列表里还选得到），
+				// 照原样显示的话选中框里也是方块，换成可读的占位文案。
+				let selected = if ui
+					.ctx()
+					.fonts_mut(|fonts| fonts.has_glyphs(&body, &selected))
+				{
+					selected
+				} else {
+					UNKNOWN_FONT_LABEL.to_string()
+				};
 
 				egui::ComboBox::from_id_salt("terminal_font")
 					.width(CONTROL_WIDTH)
@@ -158,10 +210,10 @@ pub fn ui(ctx: &egui::Context, config: &mut AppConfig, log_dir: &Path) -> Settin
 							config.terminal.font_family = None;
 							ui.close();
 						}
-						for font in crate::font_catalog::all() {
+						for font in fonts {
 							let selected =
 								config.terminal.font_family.as_deref() == Some(font.family.as_str());
-							if font_row(ui, &font.family, font.monospaced, selected) {
+							if font_row(ui, font.family.as_str(), font.monospaced, selected) {
 								config.terminal.font_family = Some(font.family.clone());
 								ui.close();
 							}

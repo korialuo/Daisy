@@ -55,6 +55,28 @@ pub fn find(family: &str) -> Option<&'static SystemFont> {
 	all().iter().find(|font| font.family == family)
 }
 
+/// 只留下「家族名能被当前界面字体完整显示」的字体。
+///
+/// macOS 上有一批字体在 `name` 表里**只有本地化名、没有英文名**，取出来就是
+/// 阿拉伯文或天城文（`البيان`、`गुजराती एचटी`…）。界面字体没有那些字形，
+/// 下拉里就是一连串方块，选了也没有意义。
+///
+/// 判据交给调用方传入：设置页用 egui 的 `has_glyphs`（跟实际渲染同一套字体），
+/// 所以界面字体换了、字号变了，结果都跟着变，不会出现「代码里以为能显示、
+/// 实际显示成方块」的偏差。
+///
+/// 抽成独立函数是为了能单测——它本身不依赖 egui。
+#[must_use]
+pub fn retain_displayable<'a>(
+	fonts: impl IntoIterator<Item = &'a SystemFont>,
+	mut can_display: impl FnMut(&str) -> bool,
+) -> Vec<&'a SystemFont> {
+	fonts
+		.into_iter()
+		.filter(|font| can_display(&font.family))
+		.collect()
+}
+
 /// 扫描所有字体目录。
 fn scan_all() -> Vec<SystemFont> {
 	// family 作键去重：同一个家族在多个文件里出现时保留先扫到的
@@ -577,6 +599,113 @@ fn utf16be(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn face(family: &str, monospaced: bool) -> SystemFont {
+		SystemFont {
+			family: family.to_string(),
+			path: PathBuf::new(),
+			index: 0,
+			monospaced,
+			regular: true,
+		}
+	}
+
+	#[test]
+	fn displayable_filter_drops_names_the_ui_cannot_render() {
+		// macOS 上真实存在的三个例子：两个阿拉伯文、一个天城文，都只有本地化名
+		let fonts = [
+			face("Menlo", true),
+			face("البيان", false),
+			face("गुजराती एचटी", false),
+		];
+
+		// 模拟「界面字体只有拉丁字形」
+		let kept = retain_displayable(&fonts, |name| name.is_ascii());
+		assert_eq!(
+			kept.iter().map(|f| f.family.as_str()).collect::<Vec<_>>(),
+			vec!["Menlo"]
+		);
+	}
+
+	#[test]
+	fn displayable_filter_keeps_cjk_when_the_ui_has_cjk_glyphs() {
+		// 界面挂了中文字体时，纯中文家族名是能显示的——不能图省事按 ASCII 一刀切
+		let fonts = [face("冬青黑体", true), face("البيان", false)];
+		let kept = retain_displayable(&fonts, |name| {
+			!name.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+		});
+		assert_eq!(
+			kept.iter().map(|f| f.family.as_str()).collect::<Vec<_>>(),
+			vec!["冬青黑体"]
+		);
+	}
+
+	#[test]
+	fn egui_cannot_render_the_localized_names() {
+		// 判据本身要能用：默认界面字体（Hack + Ubuntu）没有阿拉伯与天城文字形，
+		// 所以 `has_glyphs` 对这些名字必须是 false，拉丁名必须是 true。
+		//
+		// 若哪天 epaint 的默认字体补上了阿拉伯字形，这条会失败——那时的正确
+		// 反应是把过滤放开，而不是改断言。
+		let ctx = egui::Context::default();
+		// 0.36 没有 `Context::run`，手动走一遍 pass，字形表才会建起来
+		ctx.begin_pass(egui::RawInput::default());
+		let body = egui::TextStyle::Body.resolve(&ctx.style_of(egui::Theme::Dark));
+
+		assert!(ctx.fonts_mut(|fonts| fonts.has_glyphs(&body, "Menlo")));
+		assert!(ctx.fonts_mut(|fonts| fonts.has_glyphs(&body, "Courier New")));
+		assert!(!ctx.fonts_mut(|fonts| fonts.has_glyphs(&body, "البيان")));
+		assert!(!ctx.fonts_mut(|fonts| fonts.has_glyphs(&body, "गुजराती एचटी")));
+		// `FullOutput` 里的纹理增量必须在 Drop 前处理掉（epaint 有 debug_assert）
+		let mut output = ctx.end_pass();
+		output.textures_delta.clear();
+	}
+
+	#[test]
+	fn real_catalog_hides_only_unrenderable_names() {
+		// 拿真实系统字体表 + 真实 egui 字体跑一遍完整过滤，确认：
+		// 被隐藏的都是「名字里没有拉丁字母」的本地化名，常见等宽字体一个不少。
+		let ctx = egui::Context::default();
+		ctx.begin_pass(egui::RawInput::default());
+		let body = egui::TextStyle::Body.resolve(&ctx.style_of(egui::Theme::Dark));
+
+		let all = all();
+		let kept = retain_displayable(all, |name| {
+			ctx.fonts_mut(|fonts| fonts.has_glyphs(&body, name))
+		});
+		let mut output = ctx.end_pass();
+		output.textures_delta.clear();
+
+		let hidden: Vec<&str> = all
+			.iter()
+			.filter(|font| !kept.iter().any(|k| k.family == font.family))
+			.map(|font| font.family.as_str())
+			.collect();
+
+		for name in &hidden {
+			assert!(
+				!name.chars().any(|c| c.is_ascii_alphabetic()),
+				"误隐藏了拉丁名字的字体：{name}"
+			);
+		}
+		for want in ["Menlo", "Monaco", "Courier New"] {
+			if all.iter().any(|font| font.family == want) {
+				assert!(
+					kept.iter().any(|font| font.family == want),
+					"{want} 被误过滤了"
+				);
+			}
+		}
+
+		// 本机（以及 CI 的 macOS runner）都带 Geeza Pro，用它确认这批确实被隐藏
+		if all.iter().any(|font| font.family == "Geeza Pro") {
+			assert!(
+				hidden.len() >= 10,
+				"应当隐藏十来个阿拉伯/天城文名字，实际 {}：{hidden:?}",
+				hidden.len()
+			);
+		}
+	}
 
 	#[test]
 	fn font_dirs_are_absolute() {
