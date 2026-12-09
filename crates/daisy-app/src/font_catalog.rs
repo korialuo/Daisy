@@ -168,6 +168,9 @@ fn font_dirs() -> Vec<PathBuf> {
 		if let Some(home) = std::env::var_os("HOME") {
 			dirs.push(PathBuf::from(home).join("Library/Fonts"));
 		}
+		// 苹方这类系统字体不在上面几个目录里，而在资产包里（见
+		// [`macos_asset_font_dirs`]）。不加这一条，用户在终端里根本选不到苹方。
+		dirs.extend(macos_asset_font_dirs());
 	} else {
 		dirs.push(PathBuf::from("/usr/share/fonts"));
 		dirs.push(PathBuf::from("/usr/local/share/fonts"));
@@ -179,6 +182,36 @@ fn font_dirs() -> Vec<PathBuf> {
 	}
 
 	dirs
+}
+
+/// macOS 资产包里的字体目录。
+///
+/// macOS 把一部分系统字体（苹方、不少语言包）塞进 `/System/Library/AssetsV2`
+/// 的资产包里，路径形如
+/// `com_apple_MobileAsset_Font8/<hash>.asset/AssetData/PingFang.ttc`——它们
+/// 不在 `/System/Library/Fonts` 下，所以只扫那几个目录时**根本列不出苹方**。
+///
+/// **只认名字以 `com_apple_MobileAsset_Font` 开头的目录**：AssetsV2 下还有
+/// 几十个非字体资产（图标、证书吊销列表、语音包……），整个递归会把启动拖慢
+/// 且一无所获。单是 `Font8` 就 1.1GB，但里面只有几十个字体文件，
+/// 而 [`read_faces`] 只 seek 读表目录，不整读文件。
+fn macos_asset_font_dirs() -> Vec<PathBuf> {
+	const ROOT: &str = "/System/Library/AssetsV2";
+	let Ok(entries) = std::fs::read_dir(ROOT) else {
+		return Vec::new();
+	};
+
+	entries
+		.flatten()
+		.map(|entry| entry.path())
+		.filter(|path| {
+			path.is_dir()
+				&& path
+					.file_name()
+					.and_then(|name| name.to_str())
+					.is_some_and(|name| name.starts_with("com_apple_MobileAsset_Font"))
+		})
+		.collect()
 }
 
 /// 读一个字体文件里的所有 face。
@@ -716,6 +749,33 @@ mod tests {
 				dir.display()
 			);
 		}
+	}
+
+	/// 资产包里的字体必须被扫进来。
+	///
+	/// 苹方只存在于 `/System/Library/AssetsV2/com_apple_MobileAsset_Font*/`，
+	/// 只扫 `/System/Library/Fonts` 是列不出它的——用户在设置里根本选不到。
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn asset_bundle_fonts_are_collected_on_macos() {
+		let dirs = macos_asset_font_dirs();
+		if dirs.is_empty() {
+			// 干净系统 / CI 上可能没有资产包，跳过而不是误报
+			return;
+		}
+		for dir in &dirs {
+			assert!(
+				dir.starts_with("/System/Library/AssetsV2"),
+				"资产字体目录应当在 AssetsV2 下：{}",
+				dir.display()
+			);
+		}
+
+		let from_assets = all()
+			.iter()
+			.filter(|font| font.path.starts_with("/System/Library/AssetsV2"))
+			.count();
+		assert!(from_assets > 0, "资产包里的字体没有被扫描进字体表");
 	}
 
 	#[test]
