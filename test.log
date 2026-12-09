@@ -1,0 +1,287 @@
+[1m[92m   Compiling[0m daisy-core v0.3.21 (/Users/runner/work/Daisy/Daisy/crates/daisy-core)
+[1m[92m   Compiling[0m daisy-rdp v0.3.21 (/Users/runner/work/Daisy/Daisy/crates/daisy-rdp)
+[1m[92m   Compiling[0m daisy-app v0.3.21 (/Users/runner/work/Daisy/Daisy/crates/daisy-app)
+[1m[92m   Compiling[0m daisy-net v0.3.21 (/Users/runner/work/Daisy/Daisy/crates/daisy-net)
+[1m[92m   Compiling[0m daisy-term v0.3.21 (/Users/runner/work/Daisy/Daisy/crates/daisy-term)
+[1m[92m   Compiling[0m daisy-store v0.3.21 (/Users/runner/work/Daisy/Daisy/crates/daisy-store)
+[1m[92m   Compiling[0m daisy-ssh v0.3.21 (/Users/runner/work/Daisy/Daisy/crates/daisy-ssh)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 5m 05s
+[1m[92m     Running[0m unittests src/main.rs (target/debug/deps/daisy_app-03f65ac571670919)
+
+running 200 tests
+test design::tests::button_kinds_are_visually_distinct ... ok
+test connect::tests::probe_reasons_are_readable ... ok
+test design::tests::dark_text_contrast_meets_wcag_aa ... ok
+test connect::tests::unknown_errors_are_shortened ... ok
+test design::tests::light_text_contrast_meets_wcag_aa ... ok
+test design::tests::modes_differ ... ok
+test design::tests::separator_stroke_is_not_none ... ok
+test design::tests::style_keeps_native_controls_visible ... ok
+test font_catalog::tests::displayable_filter_drops_names_the_ui_cannot_render ... ok
+test font_catalog::tests::displayable_filter_keeps_cjk_when_the_ui_has_cjk_glyphs ... ok
+test design::tests::tokens_fall_back_to_dark ... ok
+test font_catalog::tests::family_name_prefers_windows_english ... ok
+test font_catalog::tests::font_extensions_are_recognised ... ok
+test font_catalog::tests::icon_fonts_without_unicode_cmap_are_rejected ... ok
+test font_catalog::tests::font_dirs_are_absolute ... ok
+test font_catalog::tests::regular_subfamilies_are_recognised ... ok
+test font_catalog::tests::asset_bundle_fonts_are_collected_on_macos ... ok
+test font_catalog::tests::egui_cannot_render_the_localized_names ... ok
+test fonts::tests::candidates_are_absolute_paths ... ok
+test fonts::tests::candidates_are_not_empty ... ok
+test fonts::tests::a_font_is_available_on_this_host ... ok
+test fonts::tests::monospace_candidates_are_absolute_paths ... ok
+test fonts::tests::monospace_candidates_follow_the_platform ... ok
+test fonts::tests::password_dots_are_narrower_than_full_width ... ok
+test font_catalog::tests::scan_finds_monospaced_fonts_on_this_host ... ok
+test fonts::tests::unknown_cjk_family_falls_back_to_the_platform_font ... ok
+test fonts::tests::cjk_probe_tells_chinese_fonts_from_latin_ones ... ok
+test pasteboard_files::tests::file_urls_round_trip ... ignored, 会改写用户系统剪贴板，默认不跑
+test placement::tests::centered_clamps_when_window_larger_than_monitor ... ok
+test placement::tests::centered_converts_retina_scale ... ok
+test placement::tests::centered_offsets_from_monitor_origin ... ok
+test placement::tests::centered_on_primary ... ok
+test placement::tests::contains_inside ... ok
+test placement::tests::contains_offscreen_secondary ... ok
+test placement::tests::contains_outside_and_edges ... ok
+test font_catalog::tests::real_catalog_hides_only_unrenderable_names ... ok
+test rdp_session::tests::cursor_slot_keeps_the_newest_shape ... ok
+test rdp_session::tests::paste_restores_ctrl_that_is_still_held ... ok
+test session_mgr::tests::active_follows_the_moved_tab ... ok
+test rdp_session::tests::cursor_slot_is_safe_under_concurrent_writes ... ok
+test session_mgr::tests::active_shifts_when_a_later_tab_moves_before_it ... ok
+test session_mgr::tests::active_shifts_when_an_earlier_tab_moves_behind_it ... ok
+test session_mgr::tests::active_untouched_when_move_happens_after_it ... ok
+test session_mgr::tests::active_untouched_when_move_happens_before_it ... ok
+test session_mgr::tests::badge_widens_the_tab_by_its_own_width ... ok
+test fonts::tests::y_offset_factor_centers_the_ink ... ok
+test session_mgr::tests::close_hit_area_does_not_cover_the_label ... ok
+test session_mgr::tests::clicking_close_button_closes ... ok
+test session_mgr::tests::drag_payload_only_after_pointer_moves ... ok
+test session_mgr::tests::clicking_tab_body_switches ... ok
+test session_mgr::tests::dragging_onto_own_edges_is_a_no_op ... ok
+test session_mgr::tests::moving_backward_uses_target_as_is ... ok
+test session_mgr::tests::moving_forward_shifts_insert_left ... ok
+test session_mgr::tests::out_of_range_is_rejected ... ok
+test session_mgr::tests::out_of_range_slot_appends ... ok
+test session_mgr::tests::relaunching_lands_in_the_same_slot ... ok
+test session_mgr::tests::remote_sessions_are_badged_and_local_ones_are_not ... ok
+test session_mgr::tests::scrollback_setting_reaches_new_and_open_tabs ... ok
+test sftp_session::tests::base_name_handles_trailing_slash_and_root ... ok
+test sftp_session::tests::human_size_switches_units ... ok
+test session_mgr::tests::closing_an_earlier_tab_keeps_the_same_session_selected ... ok
+test store::tests::group_round_trip ... ok
+test store::tests::known_host_round_trip ... ok
+test store::tests::open_at_creates_a_usable_store ... ok
+test store::tests::rdp_certificate_can_be_forgotten ... ok
+test session_mgr::tests::switching_tabs_takes_the_keyboard_back ... ok
+test terminal::tests::an_empty_selection_falls_back_to_the_clipboard ... ok
+test terminal::tests::arrow_keys_stay_in_the_terminal ... ok
+test terminal::appearance_tests::cell_metrics_lag_behind_set_fonts_by_one_frame ... ok
+test terminal::tests::cell_at_clamps_outside_the_grid ... ok
+test terminal::tests::cell_at_maps_pointer_to_grid ... ok
+test terminal::appearance_tests::switching_fonts_keeps_the_grid_contents ... ok
+test terminal::tests::backspace_repeat_survives_across_frames ... ok
+test terminal::tests::double_click_selects_the_word ... ok
+test terminal::tests::dragging_after_a_double_click_moves_by_character ... ok
+test terminal::tests::clicking_clears_the_selection ... FAILED
+test terminal::tests::dragging_back_after_a_double_click_shrinks_by_character ... ok
+test terminal::tests::ended_notice_differs_for_local_and_remote ... ok
+test terminal::tests::ended_notice_leaves_a_blank_line_above_it ... ok
+test terminal::tests::escape_does_not_drop_the_focus ... ok
+test terminal::tests::dragging_the_mouse_selects_text ... ok
+test terminal::tests::dragging_elsewhere_starts_a_fresh_selection ... ok
+test terminal::tests::focused_terminal_asks_for_ime ... ok
+test terminal::tests::holding_backspace_keeps_sending_del ... ok
+test terminal::tests::ime_commit_reaches_the_shell ... ok
+test terminal::tests::local_shell_output_requests_a_repaint ... ok
+test terminal::tests::paste_falls_back_to_the_clipboard_without_a_selection ... ok
+test terminal::tests::paste_prefers_the_selection_over_the_clipboard ... ok
+test terminal::tests::paste_without_selection_or_clipboard_yields_nothing ... ok
+test terminal::tests::pasting_the_selection_writes_it_to_the_link ... ok
+test terminal::tests::right_click_keeps_the_selection ... ok
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [freerdp_settings_client_monitors_check_primary_and_origin]: Monitor configuration virtual desktop width must be 200 <= 64 <= 32766
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [freerdp_settings_client_monitors_check_primary_and_origin]: Monitor configuration virtual desktop height must be 200 <= 64 <= 32766
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [freerdp_settings_check_client_after_preconnect]: Invalid or unsupported monitor configuration detected
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [freerdp_settings_check_client_after_preconnect]: Check if the configuration is valid.
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [freerdp_settings_check_client_after_preconnect]: If you suspect a bug create a new issue at https://github.com/FreeRDP/FreeRDP/issues/new
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [freerdp_settings_check_client_after_preconnect]: Provide at least the following log lines detailing your monitor configuration:
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [log_monitor_configuration]: [BEGIN] MonitorDefArray[1]
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [log_monitor]: [0] [primary] {0x0-64x64} [0] {17x17, orientation: ORIENTATION_LANDSCAPE [0], desktopScale: 100, deviceScale: 100}
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.settings] - [log_monitor_configuration]: [END] MonitorDefArray[1]
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.core] - [freerdp_connect_begin]: ERRCONNECT_PRE_CONNECT_FAILED [0x00020001]
+[09:42:45:786] [10490:0cf8c000] [ERROR][com.freerdp.core] - [freerdp_connect_begin]: freerdp_pre_connect failed: CLIENT_STATE_PRECONNECT_PASSED
+test terminal::tests::right_click_opens_the_context_menu ... ok
+test terminal::tests::shift_tab_stays_in_the_terminal ... ok
+test terminal::tests::tab_reaches_the_shell_and_keeps_the_focus ... ok
+test terminal::tests::tab_title_ignores_shell_osc_title ... ok
+test rdp_session::tests::disconnect_is_idempotent_and_joins ... ok
+test terminal::tests::wake_gate_passes_once_per_frame ... ok
+test terminal::tests::wheel_over_a_dialog_does_not_scroll_the_terminal_behind_it ... ok
+test tests::moving_host_keeps_password ... ok
+test tests::remembered_resolution_reaches_connection_params ... ok
+test tests::restored_window_size_scales_with_ui ... ok
+test views::host_form::tests::cert_applies_only_to_the_recorded_endpoint ... ok
+test views::host_form::tests::every_form_row_shares_the_same_two_columns ... ok
+test views::host_form::tests::fingerprint_breaks_on_byte_boundaries ... ok
+test views::host_form::tests::forgetting_clears_the_shown_fingerprint_once ... ok
+test views::host_form::tests::probe_target_strips_ipv6_brackets ... ok
+test views::host_form::tests::protocol_switch_carries_the_default_port ... ok
+test views::host_list::tests::empty_search_keeps_empty_groups ... ok
+test views::host_list::tests::groups_hosts_under_their_group ... ok
+test views::host_list::tests::nests_children_under_parent ... ok
+test views::host_list::tests::search_keeps_matching_hosts_and_hides_empty_groups ... ok
+test views::host_list::tests::search_keeps_parent_when_only_child_matches ... ok
+test views::host_list::tests::search_matches_address_too ... ok
+test views::host_list::tests::sorts_hosts_by_name_case_insensitively ... ok
+test views::host_list::tests::ungrouped_comes_last_and_only_when_non_empty ... ok
+test views::host_list::tests::unknown_group_id_falls_back_to_ungrouped ... ok
+test views::rdp_view::file_clipboard_tests::arm_only_when_nothing_transferable ... ok
+test views::rdp_view::file_clipboard_tests::clear_staging_removes_old_batches ... ok
+test views::rdp_view::file_clipboard_tests::clipboard_save_keeps_remote_name_per_batch ... ok
+test views::rdp_view::file_clipboard_tests::control_only_remote_text_is_not_synced ... ok
+test views::rdp_view::file_clipboard_tests::downloaded_files_dedupe_names ... ok
+test views::rdp_view::file_clipboard_tests::downloaded_name_strips_path_components ... ok
+test views::rdp_view::file_clipboard_tests::identical_content_reuses_the_original_name ... ok
+test views::rdp_view::file_clipboard_tests::stale_file_links_count_as_nothing ... ok
+test views::rdp_view::file_clipboard_tests::sweep_expired_keeps_fresh_and_drops_old ... ok
+test views::rdp_view::file_clipboard_tests::sweep_expired_leaves_non_timestamp_names_alone ... ok
+test views::rdp_view::file_clipboard_tests::text_branch_yields_to_files ... ok
+[09:42:46:428] [10490:0db9a000] [WARN][com.freerdp.core.nego] - [nego_enable_aad]: This build does not support AAD security, disabling.
+[09:42:46:436] [10490:0db9a000] [WARN][com.freerdp.core] - [freerdp_tcp_connect_timeout]: connect to localhost:1 failed with error: Connection refused [61]
+[09:42:46:436] [10490:0db9a000] [ERROR][com.freerdp.core] - [get_next_addrinfo]: ERRCONNECT_CONNECT_FAILED [0x00020006]
+[09:42:46:437] [10490:0db9a000] [ERROR][com.freerdp.core] - [freerdp_tcp_default_connect]: Couldn't get socket ip address
+[09:42:46:437] [10490:0db9a000] [ERROR][com.freerdp.core.transport] - [transport_connect_layer]: ConnectLayer 127.0.0.1:1 [15000ms] failed
+[09:42:46:437] [10490:0db9a000] [ERROR][com.freerdp.core.nego] - [nego_connect]: Failed to connect
+test views::rdp_view::tests::a_failed_connect_is_not_reported_as_a_disconnect ... ok
+test views::rdp_view::tests::actual_is_one_to_one_device_pixels ... ok
+test views::rdp_view::tests::both_ctrl_v_and_cmd_v_are_paste_shortcuts ... ok
+test views::rdp_view::tests::button_slots_are_distinct ... ok
+test views::rdp_view::tests::chord_presses_modifiers_then_releases_in_reverse ... ok
+test views::rdp_view::tests::command_modifier_suppresses_bare_key_forwarding ... ok
+test views::rdp_view::tests::copied_hint_stays_short ... ok
+test views::rdp_view::tests::ctrl_v_is_not_forwarded_but_ctrl_c_is ... ok
+test views::rdp_view::tests::cursor_rect_at_native_scale ... ok
+test views::rdp_view::tests::cursor_rect_follows_the_frame_scale ... ok
+test views::rdp_view::tests::cursor_rect_offsets_by_hotspot ... ok
+test views::rdp_view::tests::cursor_rect_rejects_degenerate_geometry ... ok
+test views::rdp_view::tests::cursor_rect_respects_letterbox_offset ... ok
+test views::rdp_view::tests::custom_at_100_percent_equals_actual_on_normal_display ... ok
+test views::rdp_view::tests::custom_factor_scales_relative_to_device_pixels ... ok
+test views::rdp_view::tests::degenerate_inputs_are_handled ... ok
+test views::rdp_view::tests::desktop_pos_clamps_outside ... ok
+test views::rdp_view::tests::desktop_pos_follows_the_scaled_rect ... ok
+test views::rdp_view::tests::desktop_pos_handles_upscaled_display ... ok
+test views::rdp_view::tests::desktop_pos_maps_center ... ok
+test views::rdp_view::tests::desktop_pos_maps_corners ... ok
+test views::rdp_view::tests::desktop_pos_rejects_degenerate_geometry ... ok
+test views::rdp_view::tests::desktop_pos_respects_letterbox_offset ... ok
+test terminal::tests::new_terminal_takes_the_keyboard_without_a_click ... ok
+test views::rdp_view::tests::display_ready_allows_follow_to_retry_after_early_failure ... ok
+test views::rdp_view::tests::drain_notches_accumulates_small_steps ... ok
+test views::rdp_view::tests::drain_notches_keeps_remainder_with_sign ... ok
+test views::rdp_view::tests::drain_notches_passes_whole_values_through ... ok
+test views::rdp_view::tests::fill_covers_every_edge ... ok
+test views::rdp_view::tests::fit_keeps_the_whole_desktop_visible ... ok
+test views::rdp_view::tests::fit_never_scrolls_and_fill_never_scrolls ... ok
+[09:42:46:697] [10490:0db9a000] [WARN][com.freerdp.core.nego] - [nego_enable_aad]: This build does not support AAD security, disabling.
+[09:42:46:699] [10490:0db9a000] [WARN][com.freerdp.core] - [freerdp_tcp_connect_timeout]: connect to localhost:1 failed with error: Connection refused [61]
+[09:42:46:699] [10490:0db9a000] [ERROR][com.freerdp.core] - [get_next_addrinfo]: ERRCONNECT_CONNECT_FAILED [0x00020006]
+[09:42:46:699] [10490:0db9a000] [ERROR][com.freerdp.core] - [freerdp_tcp_default_connect]: Couldn't get socket ip address
+[09:42:46:699] [10490:0db9a000] [ERROR][com.freerdp.core.transport] - [transport_connect_layer]: ConnectLayer 127.0.0.1:1 [15000ms] failed
+[09:42:46:699] [10490:0db9a000] [ERROR][com.freerdp.core.nego] - [nego_connect]: Failed to connect
+[09:42:46:702] [10490:0dfa6000] [WARN][com.freerdp.core.nego] - [nego_enable_aad]: This build does not support AAD security, disabling.
+[09:42:46:705] [10490:0dfa6000] [WARN][com.freerdp.core] - [freerdp_tcp_connect_timeout]: connect to localhost:1 failed with error: Connection refused [61]
+[09:42:46:705] [10490:0dfa6000] [ERROR][com.freerdp.core] - [get_next_addrinfo]: ERRCONNECT_CONNECT_FAILED [0x00020006]
+[09:42:46:705] [10490:0dfa6000] [ERROR][com.freerdp.core] - [freerdp_tcp_default_connect]: Couldn't get socket ip address
+[09:42:46:705] [10490:0dfa6000] [ERROR][com.freerdp.core.transport] - [transport_connect_layer]: ConnectLayer 127.0.0.1:1 [15000ms] failed
+[09:42:46:705] [10490:0dfa6000] [ERROR][com.freerdp.core.nego] - [nego_connect]: Failed to connect
+test views::rdp_view::tests::floating_popup_layer_hands_the_cursor_back ... ok
+test views::rdp_view::tests::follow_target_uses_logical_points_and_stays_even ... ok
+[09:42:46:851] [10490:0dfa6000] [WARN][com.freerdp.core.nego] - [nego_enable_aad]: This build does not support AAD security, disabling.
+[09:42:46:852] [10490:0dfa6000] [WARN][com.freerdp.core] - [freerdp_tcp_connect_timeout]: connect to localhost:1 failed with error: Connection refused [61]
+[09:42:46:852] [10490:0dfa6000] [ERROR][com.freerdp.core] - [get_next_addrinfo]: ERRCONNECT_CONNECT_FAILED [0x00020006]
+[09:42:46:852] [10490:0dfa6000] [ERROR][com.freerdp.core] - [freerdp_tcp_default_connect]: Couldn't get socket ip address
+[09:42:46:852] [10490:0dfa6000] [ERROR][com.freerdp.core.transport] - [transport_connect_layer]: ConnectLayer 127.0.0.1:1 [15000ms] failed
+[09:42:46:852] [10490:0dfa6000] [ERROR][com.freerdp.core.nego] - [nego_connect]: Failed to connect
+[09:42:46:886] [10490:0e1a3000] [WARN][com.freerdp.core.nego] - [nego_enable_aad]: This build does not support AAD security, disabling.
+[09:42:46:888] [10490:0e1a3000] [WARN][com.freerdp.core] - [freerdp_tcp_connect_timeout]: connect to localhost:1 failed with error: Connection refused [61]
+[09:42:46:888] [10490:0e1a3000] [ERROR][com.freerdp.core] - [get_next_addrinfo]: ERRCONNECT_CONNECT_FAILED [0x00020006]
+[09:42:46:888] [10490:0e1a3000] [ERROR][com.freerdp.core] - [freerdp_tcp_default_connect]: Couldn't get socket ip address
+[09:42:46:888] [10490:0e1a3000] [ERROR][com.freerdp.core.transport] - [transport_connect_layer]: ConnectLayer 127.0.0.1:1 [15000ms] failed
+[09:42:46:888] [10490:0e1a3000] [ERROR][com.freerdp.core.nego] - [nego_connect]: Failed to connect
+test views::rdp_view::tests::frozen_frame_keeps_the_local_cursor_visible ... ok
+test views::rdp_view::tests::key_names_cover_the_acceptance_script ... ok
+test views::rdp_view::tests::maps_both_sides_of_modifiers ... ok
+test views::rdp_view::tests::maps_letters_digits_and_navigation ... ok
+test views::rdp_view::tests::maps_primary_buttons_only ... ok
+test views::rdp_view::tests::maps_shift_derived_characters_to_physical_keys ... ok
+test views::rdp_view::tests::only_command_modifier_is_suppressed ... ok
+test views::rdp_view::tests::overscrolled_actual_and_custom_scroll ... ok
+test views::rdp_view::tests::parses_every_step_kind ... ok
+test views::rdp_view::tests::pointer_over_desktop_tracks_leaving_the_frame ... ok
+test views::rdp_view::tests::pointer_over_desktop_uses_the_image_rect_not_the_panel ... ok
+test views::rdp_view::tests::reason_body_drops_the_redundant_prefix ... ok
+test views::rdp_view::tests::rejects_bad_scripts ... ok
+test views::rdp_view::tests::resize_request_waits_for_display_channel ... ok
+test views::rdp_view::tests::resolution_settings_round_trip_through_the_toolbar ... ok
+test views::rdp_view::tests::scale_shrinks_the_requested_desktop ... ok
+test views::rdp_view::tests::skips_derived_events ... ok
+[09:42:46:932] [10490:0dfa6000] [WARN][com.freerdp.core.nego] - [nego_enable_aad]: This build does not support AAD security, disabling.
+[09:42:46:934] [10490:0dfa6000] [WARN][com.freerdp.core] - [freerdp_tcp_connect_timeout]: connect to localhost:1 failed with error: Connection refused [61]
+[09:42:46:934] [10490:0dfa6000] [ERROR][com.freerdp.core] - [get_next_addrinfo]: ERRCONNECT_CONNECT_FAILED [0x00020006]
+[09:42:46:934] [10490:0dfa6000] [ERROR][com.freerdp.core] - [freerdp_tcp_default_connect]: Couldn't get socket ip address
+[09:42:46:934] [10490:0dfa6000] [ERROR][com.freerdp.core.transport] - [transport_connect_layer]: ConnectLayer 127.0.0.1:1 [15000ms] failed
+[09:42:46:934] [10490:0dfa6000] [ERROR][com.freerdp.core.nego] - [nego_connect]: Failed to connect
+test views::rdp_view::tests::the_canvas_layer_still_takes_over_the_cursor ... ok
+test views::rdp_view::tests::typing_inserts_shift_only_where_needed ... ok
+test views::rdp_view::tests::want_ignores_duplicates_and_already_sent_sizes ... ok
+test views::rdp_view::tests::wheel_line_unit_counts_as_notches ... ok
+test views::rdp_view::tests::wheel_page_unit_is_multiplied ... ok
+test views::rdp_view::tests::wheel_point_unit_scales_by_step ... ok
+test views::settings::tests::font_rows_keep_their_height ... ok
+test views::sftp_view::tests::context_menus_are_not_too_narrow ... ok
+test views::sftp_view::tests::flatten_reports_visibility_as_true_for_all_rows ... ok
+test views::sftp_view::tests::home_name_strips_path ... ok
+test views::rdp_view::tests::disconnect_asks_first_then_reconnects_on_demand ... ok
+test views::sftp_view::tests::tree_flatten_skips_collapsed_children ... ok
+test views::sftp_view::tests::unique_path_appends_index_before_extension ... ok
+test views::sftp_view::tests::unique_remote_respects_existing_entries ... ok
+test views::toast::tests::alpha_fades_linearly ... ok
+test views::toast::tests::alpha_is_opaque_at_the_boundary ... ok
+test views::toast::tests::alpha_is_opaque_while_held ... ok
+test views::toast::tests::alpha_reaches_zero_after_fade ... ok
+test views::toast::tests::entry_expires_only_after_fade ... ok
+test views::toast::tests::state_reports_activity ... ok
+test views::sftp_view::tests::the_blank_area_never_covers_the_last_row ... ok
+test terminal::tests::exit_writes_the_notice_into_the_screen ... ok
+test terminal::tests::typing_works_right_after_the_tab_opens ... ok
+
+failures:
+
+---- terminal::tests::clicking_clears_the_selection stdout ----
+
+thread 'terminal::tests::clicking_clears_the_selection' (30381) panicked at crates/daisy-app/src/terminal.rs:1234:9:
+前置：应当有选区
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/panicking.rs:679:5
+   1: core::panicking::panic_fmt
+             at /rustc/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/core/src/panicking.rs:80:14
+   2: daisy_app::terminal::tests::clicking_clears_the_selection
+             at ./src/terminal.rs:1234:3
+   3: daisy_app::terminal::tests::clicking_clears_the_selection::{closure#0}
+             at ./src/terminal.rs:1228:36
+   4: <daisy_app::terminal::tests::clicking_clears_the_selection::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+             at /Users/runner/.rustup/toolchains/1.99.0-x86_64-apple-darwin/lib/rustlib/src/rust/library/core/src/ops/function.rs:250:5
+   5: <fn() -> core::result::Result<(), alloc::string::String> as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/core/src/ops/function.rs:250:5
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    terminal::tests::clicking_clears_the_selection
+
+test result: FAILED. 198 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 7.17s
+
+[1m[91merror[0m: test failed, to rerun pass `-p daisy-app --bin daisy-app`
