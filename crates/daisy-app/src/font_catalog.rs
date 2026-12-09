@@ -9,7 +9,14 @@
 //! 就 53MB。为了拿一个家族名把每个文件整读一遍，启动会卡好几秒。
 //!
 //! sfnt 的表目录在文件开头，`name` 与 `post` 两张表都只有几十到几百字节，
-//! 所以这里按「表目录 → 只 seek 读那两张表」走：373 个字体文件加起来读不到 1MB。
+//! 所以这里按「表目录 → 只 seek 读那几张表」走。判「这个字体能不能用」还要读
+//! `cmap`（几十 KB，比整份文件小两三个数量级），见 [`has_unicode_cmap`]。
+//!
+//! ## 扫哪些目录
+//!
+//! 各平台的目录集中在 [`font_dirs`]。两处容易走偏的地方写在
+//! [`windows_font_dirs`] 与 [`macos_asset_font_dirs`] 的注释里：Windows 不能
+//! 递归组件存储（`WinSxS` 全是副本），macOS 必须额外扫资产包（苹方在那里面）。
 //!
 //! ## 等宽怎么判
 //!
@@ -81,9 +88,30 @@ pub fn retain_displayable<'a>(
 fn scan_all() -> Vec<SystemFont> {
 	// family 作键去重：同一个家族在多个文件里出现时保留先扫到的
 	let mut found: BTreeMap<String, SystemFont> = BTreeMap::new();
+	// 被判定成图标/符号字体而丢掉的家族，只用来打日志
+	let mut skipped: Vec<String> = Vec::new();
 
 	for dir in font_dirs() {
-		collect(&dir, 2, &mut found);
+		collect(&dir, 2, &mut found, &mut skipped);
+	}
+
+	if !skipped.is_empty() {
+		// 一个 `.ttc` 里的装饰字面（Hoefler Text 的花体、 ornaments）也挂在正常
+		// 家族名下，它们的 face 没文字字形不代表整个家族没留下——只报「家族最终
+		// 不在表里」的那些，否则日志里会有一堆「跳过 Hoefler Text」的假警报
+		skipped.retain(|family| !found.contains_key(family));
+		skipped.sort_unstable();
+		skipped.dedup();
+	}
+
+	if !skipped.is_empty() {
+		// 这个名字列表故意留原文：Windows 上控制台读不了中文日志，
+		// 排查「某个字体怎么不见了」时能靠 `findstr /C:Marlett` 直接命中
+		tracing::info!(
+			"跳过 {} 个没有 Unicode cmap 的图标字体：{}",
+			skipped.len(),
+			skipped.join(", ")
+		);
 	}
 
 	let mut list: Vec<SystemFont> = found.into_values().collect();
@@ -102,7 +130,12 @@ fn scan_all() -> Vec<SystemFont> {
 }
 
 /// 递归收集目录里的字体。`depth` 是还能往下走几层。
-fn collect(dir: &Path, depth: usize, out: &mut BTreeMap<String, SystemFont>) {
+fn collect(
+	dir: &Path,
+	depth: usize,
+	out: &mut BTreeMap<String, SystemFont>,
+	skipped: &mut Vec<String>,
+) {
 	let Ok(entries) = std::fs::read_dir(dir) else {
 		return;
 	};
@@ -111,7 +144,7 @@ fn collect(dir: &Path, depth: usize, out: &mut BTreeMap<String, SystemFont>) {
 		let path = entry.path();
 		if path.is_dir() {
 			if depth > 0 {
-				collect(&path, depth - 1, out);
+				collect(&path, depth - 1, out, skipped);
 			}
 			continue;
 		}
@@ -125,12 +158,29 @@ fn collect(dir: &Path, depth: usize, out: &mut BTreeMap<String, SystemFont>) {
 			if face.family.starts_with('.') {
 				continue;
 			}
+			// 图标/符号字体：名字正常，但没有 Unicode cmap，选它整屏是方块
+			if !face.unicode_map {
+				if !skipped.contains(&face.family) {
+					skipped.push(face.family.clone());
+				}
+				continue;
+			}
 			// 同一家族常有多个字重（Regular/Bold/Italic）分布在几个文件里，
 			// 抢到名字就先登记者可能是个 Bold——**Regular 优先**
+			let regular = is_regular(&face.subfamily);
 			match out.get(&face.family) {
-				Some(existing) if existing.regular || !face.regular => {},
+				Some(existing) if existing.regular || !regular => {},
 				_ => {
-					out.insert(face.family.clone(), face);
+					out.insert(
+						face.family.clone(),
+						SystemFont {
+							family: face.family,
+							path: path.clone(),
+							index: face.index,
+							monospaced: face.monospaced,
+							regular,
+						},
+					);
 				},
 			}
 		}
@@ -154,13 +204,7 @@ fn font_dirs() -> Vec<PathBuf> {
 	let mut dirs = Vec::new();
 
 	if cfg!(target_os = "windows") {
-		let windir =
-			std::env::var_os("WINDIR").map_or_else(|| PathBuf::from("C:/Windows"), PathBuf::from);
-		dirs.push(windir.join("Fonts"));
-		// 当前用户装的字体（免管理员安装，Office 之类常放这里）
-		if let Some(appdata) = std::env::var_os("LOCALAPPDATA") {
-			dirs.push(PathBuf::from(appdata).join("Microsoft/Windows/Fonts"));
-		}
+		dirs.extend(windows_font_dirs());
 	} else if cfg!(target_os = "macos") {
 		dirs.push(PathBuf::from("/System/Library/Fonts"));
 		dirs.push(PathBuf::from("/System/Library/Fonts/Supplemental"));
@@ -181,6 +225,28 @@ fn font_dirs() -> Vec<PathBuf> {
 		}
 	}
 
+	dirs
+}
+
+/// Windows 的字体目录。
+///
+/// 只有两处：系统字体目录，和「当前用户」的字体目录（Windows 10 1809 起允许
+/// 免管理员安装字体，落在 `%LOCALAPPDATA%\Microsoft\Windows\Fonts`）。
+///
+/// **不扫别处**，两个理由都是实测出来的：
+/// - `C:\Windows\WinSxS` 里有大量字体文件的组件存储副本，扫它只会拿到成百上千
+///   个重复项（同一家族一堆文件），启动还要多花几秒；
+/// - 注册表 `HKLM\...\CurrentVersion\Fonts` 里存的是**裸文件名**（无一条带完整
+///   路径），也就是说系统里的字体确实都在 `C:\Windows\Fonts`，读注册表一无所获。
+///   `C:\ProgramData\Microsoft\Windows\Fonts` 与 Adobe 的共享字体目录在干净的
+///   Windows 上并不存在，不猜路径。
+fn windows_font_dirs() -> Vec<PathBuf> {
+	let windir =
+		std::env::var_os("WINDIR").map_or_else(|| PathBuf::from("C:/Windows"), PathBuf::from);
+	let mut dirs = vec![windir.join("Fonts")];
+	if let Some(appdata) = std::env::var_os("LOCALAPPDATA") {
+		dirs.push(PathBuf::from(appdata).join("Microsoft/Windows/Fonts"));
+	}
 	dirs
 }
 
@@ -214,8 +280,22 @@ fn macos_asset_font_dirs() -> Vec<PathBuf> {
 		.collect()
 }
 
+/// 一个 face 的解析结果（还没决定要不要收进字体表）。
+struct Face {
+	/// 家族名。
+	family: String,
+	/// 子家族名（Regular / Bold…）。
+	subfamily: String,
+	/// 作者声明的等宽（或实测）。
+	monospaced: bool,
+	/// 文件内的序号。
+	index: u32,
+	/// 有没有能渲染 Unicode 文本的 `cmap`（见 [`has_unicode_cmap`]）。
+	unicode_map: bool,
+}
+
 /// 读一个字体文件里的所有 face。
-fn read_faces(path: &Path) -> Vec<SystemFont> {
+fn read_faces(path: &Path) -> Vec<Face> {
 	let Ok(mut file) = File::open(path) else {
 		return Vec::new();
 	};
@@ -225,15 +305,8 @@ fn read_faces(path: &Path) -> Vec<SystemFont> {
 
 	let mut out = Vec::new();
 	for (index, offset) in offsets {
-		if let Some((family, subfamily, monospaced)) = read_face(&mut file, offset) {
-			let regular = is_regular(&subfamily);
-			out.push(SystemFont {
-				family,
-				path: path.to_path_buf(),
-				index,
-				monospaced,
-				regular,
-			});
+		if let Some(face) = read_face(&mut file, offset, index) {
+			out.push(face);
 		}
 	}
 	out
@@ -291,8 +364,8 @@ fn face_offsets(file: &mut File) -> Option<Vec<(u32, u64)>> {
 	Some(offsets)
 }
 
-/// 从一个 face 的表目录里取家族名、子家族名与等宽标记。
-fn read_face(file: &mut File, offset: u64) -> Option<(String, String, bool)> {
+/// 从一个 face 的表目录里取家族名、子家族名、等宽标记与「有无文字字形」。
+fn read_face(file: &mut File, offset: u64, index: u32) -> Option<Face> {
 	file.seek(SeekFrom::Start(offset)).ok()?;
 
 	let mut header = [0u8; 12];
@@ -327,16 +400,70 @@ fn read_face(file: &mut File, offset: u64) -> Option<(String, String, bool)> {
 	let family = name_string(&name_data, &[16, 1])?;
 	let subfamily = name_string(&name_data, &[17, 2]).unwrap_or_default();
 
+	// 没有 cmap 的字体渲染不出任何字符，留着只会让用户白选一次
+	let (cmap_offset, cmap_length) = tables.cmap?;
+	let cmap = read_table(file, cmap_offset, cmap_length, 2_000_000)?;
+	let unicode_map = has_unicode_cmap(&cmap);
+
 	// 先看 `post` 表声明的 `isFixedPitch`（表头偏移 12..16，Fixed 16.16）：
-	// 命中就不用再读别的表了
-	if tables.fixed_pitch(file) {
-		return Some((family, subfamily, true));
+	// 命中就不用再看前进宽度了
+	let monospaced = tables.fixed_pitch(file) || tables.metrics_agree(file, &cmap);
+
+	Some(Face {
+		family,
+		subfamily,
+		monospaced,
+		index,
+		unicode_map,
+	})
+}
+
+/// 这个 face 有没有能渲染 Unicode 文本的 `cmap`。
+///
+/// `C:\Windows\Fonts` 里混着一批**图标/符号字体**：Marlett（窗口按钮）、
+/// Wingdings（1/2/3）、Webdings、Symbol。它们的 `name` 表里有正常家族名、也有
+/// 完整字形，但 `cmap` 只声明了 Windows *符号* 编码 `(3,0)`（或 Mac `(1,0)`），
+/// 一个 Unicode 码位都没有——选它们当终端字体，整屏都是 `.notdef` 方块。
+///
+/// 判据就用这一条：**至少有一张能用的 Unicode 子表**。比按名字列黑名单可靠
+/// （新系统装了什么图标字体，名单是跟不上的），也**不会误伤只覆盖单一文种的
+/// 字体**——藏文、卡纳达文、缅甸文这些都有正常的 `(3,1)` 子表，本机实测
+/// 按「有没有拉丁字母」判会误杀 160 多个。
+fn has_unicode_cmap(cmap: &[u8]) -> bool {
+	if cmap.len() < 4 {
+		return false;
+	}
+	let count = u16::from_be_bytes([cmap[2], cmap[3]]) as usize;
+
+	for index in 0..count {
+		let record = 4 + index * 8;
+		let Some(head) = cmap.get(record..record + 8) else {
+			return false;
+		};
+		let platform = u16::from_be_bytes([head[0], head[1]]);
+		let encoding = u16::from_be_bytes([head[2], head[3]]);
+		// 与 [`cmap_glyph`] 认的编码保持一致；(3,0) 是符号编码，映射的是私用区
+		// 或 0xF0xx，与 Unicode 文本无关
+		if !matches!((platform, encoding), (3, 10) | (3, 1) | (0, _)) {
+			continue;
+		}
+		let offset = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+		let Some(sub) = cmap.get(offset..) else {
+			continue;
+		};
+		let Some(format) = sub
+			.first()
+			.zip(sub.get(1))
+			.map(|(a, b)| u16::from_be_bytes([*a, *b]))
+		else {
+			continue;
+		};
+		if matches!(format, 4 | 12) {
+			return true;
+		}
 	}
 
-	// 声明为 0 的不可全信——macOS 的 Monaco 明明等宽却标 0。
-	// 退一步实测几个字符的前进宽度，一致才算等宽。
-	let monospaced = tables.metrics_agree(file);
-	Some((family, subfamily, monospaced))
+	false
 }
 
 /// 一个 face 里我们关心的几张表的位置。
@@ -368,17 +495,13 @@ impl TableDir {
 	}
 
 	/// 实测：`M` / `i` / `W` / `.` 的前进宽度是否全相同。
-	fn metrics_agree(&self, file: &mut File) -> bool {
-		let (Some((cmap_at, cmap_len)), Some((hhea_at, hhea_len)), Some((hmtx_at, hmtx_len))) =
-			(self.cmap, self.hhea, self.hmtx)
-		else {
+	///
+	/// `cmap` 由调用方传入（判断「有没有文字字形」时已经读过一次），不重复读盘。
+	fn metrics_agree(&self, file: &mut File, cmap: &[u8]) -> bool {
+		let (Some((hhea_at, hhea_len)), Some((hmtx_at, hmtx_len))) = (self.hhea, self.hmtx) else {
 			return false;
 		};
 
-		// 几张表都不大：cmap 几十 KB，hmtx 与字形数成正比
-		let Some(cmap) = read_table(file, cmap_at, cmap_len, 2_000_000) else {
-			return false;
-		};
 		let Some(hhea) = read_table(file, hhea_at, hhea_len, 64) else {
 			return false;
 		};
@@ -403,7 +526,7 @@ impl TableDir {
 
 		let mut widths = [0u16; 4];
 		for (slot, ch) in widths.iter_mut().zip(['M', 'i', 'W', '.']) {
-			let Some(glyph) = cmap_glyph(&cmap, ch) else {
+			let Some(glyph) = cmap_glyph(cmap, ch) else {
 				return false;
 			};
 			let Some(width) = advance(glyph) else {
@@ -785,6 +908,96 @@ mod tests {
 		assert!(is_font_file(Path::new("a.otf")));
 		assert!(!is_font_file(Path::new("a.txt")));
 		assert!(!is_font_file(Path::new("a")));
+	}
+
+	/// 造一张 `cmap`（format 4，一个码位一段），指定平台/编码。
+	///
+	/// 用来喂 [`has_unicode_cmap`]，不依赖本机装了什么字体。`codes` 要升序。
+	fn cmap_with(platform: u16, encoding: u16, codes: &[u16]) -> Vec<u8> {
+		let seg_count = codes.len() + 1; // 末尾补一段 0xFFFF
+		let mut data = Vec::new();
+		// 表头 + 一条编码记录
+		data.extend_from_slice(&0u16.to_be_bytes()); // version
+		data.extend_from_slice(&1u16.to_be_bytes()); // numTables
+		data.extend_from_slice(&platform.to_be_bytes());
+		data.extend_from_slice(&encoding.to_be_bytes());
+		data.extend_from_slice(&12u32.to_be_bytes()); // 子表偏移
+
+		// format 4 子表：14 字节头 + endCode/startCode/idDelta/idRangeOffset 各 2*seg
+		data.extend_from_slice(&4u16.to_be_bytes());
+		data.extend_from_slice(&((16 + seg_count * 8) as u16).to_be_bytes()); // length
+		data.extend_from_slice(&0u16.to_be_bytes()); // language
+		data.extend_from_slice(&((seg_count * 2) as u16).to_be_bytes()); // segCountX2
+		data.extend_from_slice(&[0u8; 6]); // searchRange / entrySelector / rangeShift
+
+		let mut ends: Vec<u16> = codes.to_vec();
+		ends.push(0xFFFF);
+		for end in &ends {
+			data.extend_from_slice(&end.to_be_bytes());
+		}
+		data.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+		for start in &ends {
+			data.extend_from_slice(&start.to_be_bytes());
+		}
+		for (index, code) in codes.iter().enumerate() {
+			// idDelta = 字形编号 - 码位；字形编号取 1..=n，绕开 .notdef
+			let delta = index as i32 + 1 - i32::from(*code);
+			data.extend_from_slice(&(delta as i16).to_be_bytes());
+		}
+		data.extend_from_slice(&1i16.to_be_bytes()); // 0xFFFF 段的 idDelta
+		data.extend_from_slice(&vec![0u8; seg_count * 2]); // idRangeOffset 全 0
+		data
+	}
+
+	/// 图标字体不能混进字体表：选了整屏方块，比没有这个选项更糟。
+	#[test]
+	fn icon_fonts_without_unicode_cmap_are_rejected() {
+		// Windows 的 Marlett / Wingdings / Webdings / Symbol 只有符号编码
+		let symbol = cmap_with(3, 0, &[0xF020, 0xF021, 0xF022]);
+		assert!(!has_unicode_cmap(&symbol));
+		// 老式 Mac 编码同理
+		let mac = cmap_with(1, 0, &[0x41, 0x42]);
+		assert!(!has_unicode_cmap(&mac));
+		assert!(!has_unicode_cmap(&[]));
+
+		// 正常 Unicode 子表：(3,1) 与 (0,x) 都认
+		assert!(has_unicode_cmap(&cmap_with(
+			3,
+			1,
+			&[0x2E, 0x30, 0x4D, 0x69]
+		)));
+		assert!(has_unicode_cmap(&cmap_with(0, 4, &[0x4E00, 0x6C49])));
+		// 只覆盖单一文种的字体（藏文、卡纳达文…）是正经文字字体，不能丢
+		assert!(has_unicode_cmap(&cmap_with(3, 1, &[0xF40, 0xC95])));
+	}
+
+	/// 真字体表里不该再出现图标字体，常用字体也不能被误伤。
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn windows_icon_fonts_stay_out_of_the_list() {
+		let names: Vec<&str> = all().iter().map(|font| font.family.as_str()).collect();
+		for junk in ["Marlett", "Wingdings", "Webdings", "Symbol"] {
+			assert!(!names.contains(&junk), "图标字体不该出现在字体表里：{junk}");
+		}
+		for want in ["Consolas", "Courier New", "SimSun"] {
+			assert!(names.contains(&want), "常用字体被误过滤了：{want}");
+		}
+	}
+
+	/// Windows 的扫描范围要收敛：组件存储里全是副本，进去就是成百上千个重复项。
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn windows_dirs_stay_out_of_the_component_store() {
+		let dirs = windows_font_dirs();
+		assert_eq!(dirs.len(), 2, "只该扫系统目录与用户目录：{dirs:?}");
+		for dir in dirs {
+			let text = dir.to_string_lossy().to_lowercase();
+			assert!(
+				!text.contains("winsxs") && !text.contains("installer"),
+				"不该扫组件存储/安装缓存：{}",
+				dir.display()
+			);
+		}
 	}
 
 	/// 造一张最小的 `name` 表来验解析，不依赖本机字体。
