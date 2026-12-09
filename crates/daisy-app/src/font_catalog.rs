@@ -874,6 +874,27 @@ mod tests {
 		}
 	}
 
+	/// 数一个目录里有多少字体文件（按 [`collect`] 的深度规则走）。
+	///
+	/// 用来判断「资产目录里到底有没有东西」——只看目录在不在是不够的。
+	fn font_files_under(dir: &Path, depth: usize) -> usize {
+		let Ok(entries) = std::fs::read_dir(dir) else {
+			return 0;
+		};
+		let mut count = 0;
+		for entry in entries.flatten() {
+			let path = entry.path();
+			if path.is_dir() {
+				if depth > 0 {
+					count += font_files_under(&path, depth - 1);
+				}
+			} else if is_font_file(&path) {
+				count += 1;
+			}
+		}
+		count
+	}
+
 	/// 资产包里的字体必须被扫进来。
 	///
 	/// 苹方只存在于 `/System/Library/AssetsV2/com_apple_MobileAsset_Font*/`，
@@ -882,10 +903,6 @@ mod tests {
 	#[test]
 	fn asset_bundle_fonts_are_collected_on_macos() {
 		let dirs = macos_asset_font_dirs();
-		if dirs.is_empty() {
-			// 干净系统 / CI 上可能没有资产包，跳过而不是误报
-			return;
-		}
 		for dir in &dirs {
 			assert!(
 				dir.starts_with("/System/Library/AssetsV2"),
@@ -894,11 +911,23 @@ mod tests {
 			);
 		}
 
+		// **目录存在不等于字体在里面**：macOS 的资产字体按需下载，CI
+		// （macos-15-intel）上 `com_apple_MobileAsset_Font*` 常常是个空壳，
+		// 要等真正用到某语言才装。只按「目录在不在」就断言，等于把「我这台
+		// 装了苹方」当成所有 mac 的共性，CI 会一直红（就是这么红的）。
+		let files: usize = dirs.iter().map(|dir| font_files_under(dir, 2)).sum();
+		if files == 0 {
+			return;
+		}
+
 		let from_assets = all()
 			.iter()
 			.filter(|font| font.path.starts_with("/System/Library/AssetsV2"))
 			.count();
-		assert!(from_assets > 0, "资产包里的字体没有被扫描进字体表");
+		assert!(
+			from_assets > 0,
+			"资产目录里有 {files} 个字体文件，却没有一个被扫描进字体表"
+		);
 	}
 
 	#[test]
