@@ -936,6 +936,10 @@ impl DaisyApp {
 
 		// 配色与字号无关，随改随生效
 		self.sessions.set_palette(mode.terminal_palette());
+		// 回滚行数不改字体，也不受「字体要下一帧才生效」的时序影响：直接套到
+		// 已有标签页上，改小就当场把超出的旧行丢掉
+		self.sessions
+			.set_scrollback(self.config.terminal.scrollback_lines());
 		if remeasure {
 			self.appearance_pending = true;
 			ctx.request_repaint();

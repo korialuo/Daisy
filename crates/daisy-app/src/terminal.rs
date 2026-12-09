@@ -29,9 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use daisy_term::{
-	CellMetrics, DEFAULT_SCROLLBACK, Palette, SessionLink, TerminalRenderer, TerminalSession,
-};
+use daisy_term::{CellMetrics, Palette, SessionLink, TerminalRenderer, TerminalSession};
 
 use crate::error::Result;
 
@@ -190,11 +188,13 @@ pub struct TerminalView {
 
 impl TerminalView {
 	/// 启动一个本地 shell 会话。
-	pub fn local_shell(ctx: &egui::Context) -> Result<Self> {
+	///
+	/// `scrollback` 是回滚缓冲上限（行），由设置里的「回滚行数」决定。
+	pub fn local_shell(ctx: &egui::Context, scrollback: usize) -> Result<Self> {
 		let metrics = CellMetrics::measure(ctx, DEFAULT_FONT_SIZE);
 		let (cols, rows) = metrics.grid_size(egui::Vec2::new(900.0, 600.0));
 
-		let mut session = TerminalSession::local_shell(cols, rows)?;
+		let mut session = TerminalSession::local_shell_with_scrollback(cols, rows, scrollback)?;
 		// PTY 读取线程在会话建好之前就起来了，所以是「后装」回调
 		let wake_gate = install_waker(&mut session, ctx);
 
@@ -214,6 +214,21 @@ impl TerminalView {
 		})
 	}
 
+	/// 当前回滚缓冲上限（行）。
+	#[must_use]
+	pub fn scrollback(&self) -> usize {
+		self.session.scrollback()
+	}
+
+	/// 改回滚缓冲上限。已连接的会话立即生效（调小会丢掉超出的旧行）。
+	pub fn set_scrollback(&mut self, lines: usize) {
+		// 值没变就别碰网格：`update_history` 会动存储，白跑一趟不值
+		if self.scrollback() == lines {
+			return;
+		}
+		self.session.set_scrollback(lines);
+	}
+
 	/// 标签页标题。建视图时定下，之后不再变。
 	#[must_use]
 	pub fn title(&self) -> &str {
@@ -223,11 +238,16 @@ impl TerminalView {
 	/// 挂到一个既有的字节链路上（SSH 远端 shell 走这条）。
 	///
 	/// 网格、渲染、输入编码与本地终端完全共用——差别只在字节从哪来。
-	pub fn attach(ctx: &egui::Context, link: Box<dyn SessionLink>, title: &str) -> Result<Self> {
+	pub fn attach(
+		ctx: &egui::Context,
+		link: Box<dyn SessionLink>,
+		title: &str,
+		scrollback: usize,
+	) -> Result<Self> {
 		let metrics = CellMetrics::measure(ctx, DEFAULT_FONT_SIZE);
 		let (cols, rows) = metrics.grid_size(egui::Vec2::new(900.0, 600.0));
 
-		let mut session = TerminalSession::attach(link, cols, rows, DEFAULT_SCROLLBACK)?;
+		let mut session = TerminalSession::attach(link, cols, rows, scrollback)?;
 		// SSH 搬运任务同样先于视图跑起来，回调在这里补装
 		let wake_gate = install_waker(&mut session, ctx);
 
@@ -810,6 +830,9 @@ mod tests {
 
 	use super::*;
 
+	/// 测试里统一用的回滚行数：跟随库默认值，不另造数字。
+	const SCROLLBACK: usize = daisy_term::DEFAULT_SCROLLBACK;
+
 	/// 把快照拍平成文本，方便断言「屏幕上有这句话」。
 	fn screen_text(view: &TerminalView) -> String {
 		let snapshot = view.session.snapshot();
@@ -1060,7 +1083,7 @@ mod tests {
 		let mut warmup = ctx.run_ui(warmup_input, |_ui| {});
 		warmup.textures_delta.clear();
 
-		let mut view = TerminalView::local_shell(&ctx).expect("启动本地终端失败");
+		let mut view = TerminalView::local_shell(&ctx, SCROLLBACK).expect("启动本地终端失败");
 
 		let first_input = egui::RawInput {
 			screen_rect: test_screen(),
@@ -1253,7 +1276,8 @@ mod tests {
 		let link = RecordingLink {
 			written: Arc::clone(&written),
 		};
-		let mut view = TerminalView::attach(ctx, Box::new(link), "假链路").expect("挂载失败");
+		let mut view =
+			TerminalView::attach(ctx, Box::new(link), "假链路", SCROLLBACK).expect("挂载失败");
 
 		// 空跑三帧，让「焦点」和「焦点锁」都真正就位：
 		// 第 1 帧只登记 `request_focus`，第 2 帧才拿到焦点，
@@ -1319,7 +1343,8 @@ mod tests {
 		let link = RecordingLink {
 			written: Arc::clone(&written),
 		};
-		let mut view = TerminalView::attach(&ctx, Box::new(link), "假链路").expect("挂载失败");
+		let mut view =
+			TerminalView::attach(&ctx, Box::new(link), "假链路", SCROLLBACK).expect("挂载失败");
 
 		// 画面内容直接灌进网格（不经过链路），再选中前 4 个字符
 		view.session.inject(b"echo hi\r\n");
@@ -1569,7 +1594,8 @@ mod tests {
 		let link = RecordingLink {
 			written: Arc::new(std::sync::Mutex::new(Vec::new())),
 		};
-		let mut view = TerminalView::attach(&ctx, Box::new(link), "示例文档").expect("挂载失败");
+		let mut view =
+			TerminalView::attach(&ctx, Box::new(link), "示例文档", SCROLLBACK).expect("挂载失败");
 
 		// 远端把标题改成一段又长又带路径的字符串
 		view.session
@@ -1611,7 +1637,7 @@ mod tests {
 		// 首帧只为装载字体：`CellMetrics::measure` 需要它
 		empty_pass(&ctx);
 
-		let mut view = TerminalView::local_shell(&ctx).expect("启动本地终端失败");
+		let mut view = TerminalView::local_shell(&ctx, SCROLLBACK).expect("启动本地终端失败");
 
 		// PTY 的行规程会把输入回显回来——不依赖 shell 具体是什么
 		view.session.write(b"echo daisy-wake\n").expect("写入失败");
@@ -1694,7 +1720,7 @@ mod tests {
 			.textures_delta
 			.clear();
 
-		let mut view = TerminalView::local_shell(&ctx).expect("启动本地终端失败");
+		let mut view = TerminalView::local_shell(&ctx, SCROLLBACK).expect("启动本地终端失败");
 		view.session.write(b"exit 3\n").expect("写入失败");
 
 		let deadline = Instant::now() + Duration::from_secs(5);
@@ -1726,7 +1752,7 @@ mod tests {
 		let mut warmup = ctx.run_ui(egui::RawInput::default(), |_ui| {});
 		warmup.textures_delta.clear();
 
-		let mut view = TerminalView::local_shell(&ctx).expect("启动本地终端失败");
+		let mut view = TerminalView::local_shell(&ctx, SCROLLBACK).expect("启动本地终端失败");
 		assert!(
 			ctx.memory(|memory| memory.focused()).is_none(),
 			"开跑前不该有任何控件持有焦点"
@@ -1768,7 +1794,7 @@ mod tests {
 		let mut warmup = ctx.run_ui(egui::RawInput::default(), |_ui| {});
 		warmup.textures_delta.clear();
 
-		let mut view = TerminalView::local_shell(&ctx).expect("启动本地终端失败");
+		let mut view = TerminalView::local_shell(&ctx, SCROLLBACK).expect("启动本地终端失败");
 		// 第一帧：拿焦点
 		let mut first = ctx.run_ui(egui::RawInput::default(), |ui| view.ui(ui));
 		first.textures_delta.clear();
@@ -1964,8 +1990,8 @@ mod appearance_tests {
 		// 字体要跑过一帧才可用（`Context::fonts_mut` 在那之前会 panic）
 		frame(&ctx);
 
-		let mut view =
-			TerminalView::attach(&ctx, Box::new(SilentLink), "假链路").expect("挂载失败");
+		let mut view = TerminalView::attach(&ctx, Box::new(SilentLink), "假链路", SCROLLBACK)
+			.expect("挂载失败");
 		view.session.inject(b"Movies\t\tOrbStack");
 
 		let before = view.session.snapshot();
@@ -1986,6 +2012,9 @@ mod appearance_tests {
 		assert_eq!(before.cols, after.cols, "量单元格尺寸不该改网格列数");
 		assert_eq!(before.cells.len(), after.cells.len(), "格子内容不该被改动");
 	}
+
+	/// 测试里统一用的回滚行数：跟随库默认值，不另造数字。
+	const SCROLLBACK: usize = daisy_term::DEFAULT_SCROLLBACK;
 
 	/// 什么都不写的链路。
 	struct SilentLink;

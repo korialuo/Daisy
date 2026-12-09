@@ -22,7 +22,11 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use crate::error::Result;
 
 /// 默认回滚缓冲行数。
-pub const DEFAULT_SCROLLBACK: usize = 10_000;
+///
+/// 5000 行 ≈ 143 屏，够翻完一次完整的编译或部署日志；再往上主要是在买内存——
+/// 每行占 `列数 × 24` 字节，107 列的窗口下 5000 行约 13MB、10000 行约 26MB，
+/// 而且是**每个标签页各一份**。真正的长日志应该重定向到文件，不该靠回滚缓冲。
+pub const DEFAULT_SCROLLBACK: usize = 5_000;
 
 /// 终端回传给上层的事件。
 #[derive(Debug, Clone)]
@@ -301,6 +305,9 @@ pub struct TerminalGrid {
 	events: Arc<Mutex<Vec<TermEvent>>>,
 	cols: usize,
 	rows: usize,
+	/// 回滚缓冲上限（行）。与 alacritty 的 `max_scroll_limit` 同步维护——
+	/// 那边只暴露「当前存了多少行」，问不到「允许存多少行」。
+	scrollback: usize,
 }
 
 impl TerminalGrid {
@@ -326,6 +333,7 @@ impl TerminalGrid {
 			events,
 			cols,
 			rows,
+			scrollback,
 		})
 	}
 
@@ -418,6 +426,23 @@ impl TerminalGrid {
 			alternate_screen: content.mode.contains(TermMode::ALT_SCREEN),
 			selection,
 		}
+	}
+
+	/// 回滚缓冲上限（行）。
+	#[must_use]
+	pub fn scrollback(&self) -> usize {
+		self.scrollback
+	}
+
+	/// 改回滚缓冲上限，**对已经跑起来的会话立即生效**。
+	///
+	/// 调小时 alacritty 会把超出的旧行直接丢掉（`shrink_lines`），视口偏移也
+	/// 跟着夹回新上限内——这是有意的：用户把 10000 改成 2000，就是要现在少占
+	/// 那份内存，而不是等下次重开标签。
+	pub fn set_scrollback(&mut self, lines: usize) {
+		let lines = lines.max(1);
+		self.scrollback = lines;
+		self.term.grid_mut().update_history(lines);
 	}
 
 	/// 回滚指定的行数。正数向历史翻，负数回到底部。
@@ -847,6 +872,38 @@ mod tests {
 		term.scroll_to_bottom();
 		assert_eq!(term.display_offset(), 0, "回到底部后偏移应归零");
 		assert_eq!(row_text(&term.snapshot(), 0), "line6");
+	}
+
+	/// 回滚上限可以事后改：调小当场裁掉旧行，调大从这一刻起继续攒。
+	#[test]
+	fn scroll_limit_change_shrinks_and_caps_history() {
+		// 上限 100 的网格，先写 200 行把它填满
+		let mut term = TerminalGrid::new(20, 5, 100).expect("建网格失败");
+		assert_eq!(term.scrollback(), 100);
+		for index in 0..200 {
+			term.feed(format!("line{index}\r\n").as_bytes());
+		}
+		assert_eq!(term.history_size(), 100, "历史区应当被上限卡住");
+
+		// 调小到 40：超出的旧行当场丢掉，视口偏移也得夹回来
+		term.scroll(1000);
+		assert_eq!(term.display_offset(), 100);
+		term.set_scrollback(40);
+		assert_eq!(term.scrollback(), 40);
+		assert_eq!(term.history_size(), 40, "调小应当立刻裁掉旧行");
+		assert!(
+			term.display_offset() <= 40,
+			"视口偏移要跟着夹回新上限，实际 {}",
+			term.display_offset()
+		);
+
+		// 再调大：不会凭空变出历史，但之后能继续攒到新上限
+		term.set_scrollback(300);
+		assert_eq!(term.history_size(), 40, "调大不该凭空长出行来");
+		for index in 0..400 {
+			term.feed(format!("more{index}\r\n").as_bytes());
+		}
+		assert_eq!(term.history_size(), 300, "攒到新上限就停");
 	}
 
 	#[test]

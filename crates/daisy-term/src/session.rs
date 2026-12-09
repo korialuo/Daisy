@@ -97,7 +97,15 @@ impl TerminalSession {
 
 	/// 拉出一个执行本地 shell 的会话。
 	pub fn local_shell(cols: u16, rows: u16) -> Result<Self> {
-		Self::spawn(&PtyCommand::local_shell().size(cols, rows))
+		Self::local_shell_with_scrollback(cols, rows, DEFAULT_SCROLLBACK)
+	}
+
+	/// 拉出本地 shell，并指定回滚行数。
+	///
+	/// 回滚行数来自设置（`terminal.scrollback`）。无参版本保留着，是为了让
+	/// 测试与脚本不必关心这个参数。
+	pub fn local_shell_with_scrollback(cols: u16, rows: u16, scrollback: usize) -> Result<Self> {
+		Self::spawn_with_scrollback(&PtyCommand::local_shell().size(cols, rows), scrollback)
 	}
 
 	/// 注册「有新数据」的唤醒回调，转交给链路。
@@ -236,6 +244,17 @@ impl TerminalSession {
 	#[must_use]
 	pub fn mode(&self) -> TermMode {
 		self.grid.mode()
+	}
+
+	/// 回滚缓冲上限（行）。
+	#[must_use]
+	pub fn scrollback(&self) -> usize {
+		self.grid.scrollback()
+	}
+
+	/// 改回滚缓冲上限，对已连接的会话立即生效。
+	pub fn set_scrollback(&mut self, lines: usize) {
+		self.grid.set_scrollback(lines);
 	}
 
 	/// 回滚。

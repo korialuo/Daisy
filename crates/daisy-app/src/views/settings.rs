@@ -274,11 +274,20 @@ pub fn ui(ctx: &egui::Context, config: &mut AppConfig, log_dir: &Path) -> Settin
 				super::number_row(
 					ui,
 					CONTROL_WIDTH,
+					// 范围与校验共用同一份常量（见 `daisy_core::config::SCROLLBACK_RANGE`），
+					// 免得界面放得开、校验又拒掉
 					egui::DragValue::new(&mut config.terminal.scrollback)
-						.range(100..=1_000_000)
+						.range(
+							*daisy_core::config::SCROLLBACK_RANGE.start()
+								..=*daisy_core::config::SCROLLBACK_RANGE.end(),
+						)
 						.speed(50),
 				)
 			});
+			super::hint(
+				ui,
+				"能往回翻多少行。改小会立刻丢掉已有会话里超出的旧行；每行约占「列数 × 24 字节」，越大越吃内存。",
+			);
 
 			super::field_ui(ui, "光标", |ui| {
 				egui::ComboBox::from_id_salt("cursor_style")

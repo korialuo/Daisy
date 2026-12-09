@@ -132,6 +132,13 @@ pub enum Theme {
 	Dark,
 }
 
+/// 回滚行数的允许范围。
+///
+/// 下限 100：再低就连一屏历史都不够，「往上翻一屏找报错」这种最基本的用法
+/// 都做不到。上限 200_000：每行约占 `列数 × 24` 字节，20 万行 × 200 列已经是
+/// 1GB 量级；而 20 万行 ≈ 5700 屏，足够翻出任何编译/部署日志。
+pub const SCROLLBACK_RANGE: std::ops::RangeInclusive<u32> = 100..=200_000;
+
 /// 终端外观与行为偏好。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -152,9 +159,25 @@ pub struct TerminalConfig {
 	/// 配色方案名。
 	pub color_scheme: String,
 	/// 回滚缓冲行数。
+	///
+	/// 只影响**新开**的标签页与「设置里改完的当下」：改小会立刻把已有会话的
+	/// 旧行丢掉（用户要的就是这个），改大则从这一刻起重新开始积累。
 	pub scrollback: u32,
 	/// 光标形状：`block` / `bar` / `underline`。
 	pub cursor_style: String,
+}
+
+impl TerminalConfig {
+	/// 实际生效的回滚行数，已夹到 [`SCROLLBACK_RANGE`]。
+	///
+	/// 手改配置写个 `5000000` 进去**不会**让整份配置加载失败（那会把用户所有的
+	/// 设置一起退回默认值），而是夹到上限；写个 `0` 同理夹到下限。设置界面本身
+	/// 已经限好了范围，这里兜的是「有人直接编辑 config.toml」这条路。
+	#[must_use]
+	pub fn scrollback_lines(&self) -> usize {
+		self.scrollback
+			.clamp(*SCROLLBACK_RANGE.start(), *SCROLLBACK_RANGE.end()) as usize
+	}
 }
 
 impl Default for TerminalConfig {
@@ -164,7 +187,7 @@ impl Default for TerminalConfig {
 			cjk_font: None,
 			font_size: 14.0,
 			color_scheme: "daisy-dark".to_string(),
-			scrollback: 10_000,
+			scrollback: 5_000,
 			cursor_style: "block".to_string(),
 		}
 	}

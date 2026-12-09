@@ -134,6 +134,13 @@ impl TabContent {
 			view.measure_cells(ctx, font_size);
 		}
 	}
+
+	/// 改回滚缓冲上限。RDP 画面没有这个概念，跳过。
+	fn set_scrollback(&mut self, lines: usize) {
+		if let Self::Terminal(view) = self {
+			view.set_scrollback(lines);
+		}
+	}
 }
 
 /// 一个标签页。
@@ -208,6 +215,8 @@ pub struct SessionManager {
 	/// （先建标签页、后应用配置）就会让第一个标签页用旧配色。
 	palette: Palette,
 	font_size: f32,
+	/// 回滚缓冲上限（行）。来自设置，新标签页直接用，已有的立即套上。
+	scrollback: usize,
 	/// 右键菜单里点了「连接」，等应用层来取。
 	pending_relaunch: Option<Relaunch>,
 }
@@ -223,6 +232,7 @@ impl SessionManager {
 			// 默认深色；设置页改主题后由 `set_palette` 更新
 			palette: Palette::daisy_dark(),
 			font_size: 14.0,
+			scrollback: daisy_term::DEFAULT_SCROLLBACK,
 			pending_relaunch: None,
 		}
 	}
@@ -257,6 +267,19 @@ impl SessionManager {
 		}
 	}
 
+	/// 改回滚缓冲上限，**已连接的标签页立即生效**。
+	///
+	/// 与配色同理，不必等下次重开：alacritty 的 `update_history` 会当场裁掉或
+	/// 放宽这块内存。调小意味着旧行被丢弃，这是设置本身的意思。
+	pub fn set_scrollback(&mut self, lines: usize) {
+		self.scrollback = lines;
+		for tab in &mut self.tabs {
+			if let TabState::Live(content) = &mut tab.state {
+				content.set_scrollback(lines);
+			}
+		}
+	}
+
 	/// 把当前外观应用到一个新建的视图。
 	fn style_new_view(&self, ctx: &egui::Context, view: &mut TerminalView) {
 		view.apply_appearance(ctx, self.palette.clone(), self.font_size);
@@ -279,7 +302,7 @@ impl SessionManager {
 	}
 
 	fn spawn_local(&mut self, ctx: &egui::Context, slot: Option<usize>) {
-		match TerminalView::local_shell(ctx) {
+		match TerminalView::local_shell(ctx, self.scrollback) {
 			Ok(mut view) => {
 				tracing::info!("已打开本地终端标签页");
 				self.style_new_view(ctx, &mut view);
@@ -778,12 +801,13 @@ impl SessionManager {
 		// 调用期间不能再读 self 的字段
 		let palette = self.palette.clone();
 		let font_size = self.font_size;
+		let scrollback = self.scrollback;
 
 		let Some(tab) = self.tab_by_request(request_id) else {
 			return;
 		};
 
-		match TerminalView::attach(ctx, Box::new(conn.shell), &tab.title) {
+		match TerminalView::attach(ctx, Box::new(conn.shell), &tab.title, scrollback) {
 			Ok(mut view) => {
 				view.apply_appearance(ctx, palette, font_size);
 				tab.title = view.title().to_owned();
@@ -1245,6 +1269,35 @@ mod tests {
 				.size()
 				.x
 		})
+	}
+
+	/// 设置里的回滚行数要真的到得了标签页：新开的用它，已开的当场改。
+	#[test]
+	fn scrollback_setting_reaches_new_and_open_tabs() {
+		let ctx = egui::Context::default();
+		// 先空跑一帧建好字体表，`CellMetrics::measure` 要用
+		let mut warmup = ctx.run_ui(raw_input(Vec::new()), |_ui| {});
+		warmup.textures_delta.clear();
+
+		let mut sessions = SessionManager::new();
+		// 默认值跟库常量一致，免得两处各写一个数字
+		assert_eq!(sessions.scrollback, daisy_term::DEFAULT_SCROLLBACK);
+
+		sessions.set_scrollback(1234);
+		sessions.open_local(&ctx);
+		let opened = match &sessions.tabs[0].state {
+			TabState::Live(TabContent::Terminal(view)) => view.scrollback(),
+			_ => panic!("本地终端应当直接进入已连接状态"),
+		};
+		assert_eq!(opened, 1234, "新标签页应当用上配置里的回滚行数");
+
+		// 已经在跑的标签页也要跟着改（改小意味着丢掉旧行，这就是设置的本意）
+		sessions.set_scrollback(4321);
+		let live = match &sessions.tabs[0].state {
+			TabState::Live(TabContent::Terminal(view)) => view.scrollback(),
+			_ => panic!("标签页不该在此时断开"),
+		};
+		assert_eq!(live, 4321, "已连接的标签页应当立刻套上新值");
 	}
 
 	/// 徽标挤在标题左边：标签要按它变宽，且多出来的正好是「徽标 + 间隙」。
