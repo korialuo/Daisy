@@ -303,7 +303,7 @@ fn main() -> eframe::Result {
 			configure_style(&cc.egui_ctx);
 			// 中文字体必须在第一帧之前装好，否则界面会出现方块。
 			// 终端字体先按默认装；配置里若指定了别的，`apply_config` 会再换一次。
-			fonts::install_fonts(&cc.egui_ctx, None);
+			fonts::install_fonts(&cc.egui_ctx, None, None);
 			Ok(Box::new(DaisyApp::new(smoke_after, paths, logging)))
 		}),
 	);
@@ -531,9 +531,10 @@ struct DaisyApp {
 	applied_config: AppConfig,
 	/// 当前已经装进 egui 的终端字体（`None` = 内置默认）。
 	///
+	/// 存的是 `(西文, 中文回退)` 这一对：两个下拉任一改变都要重装字体。
 	/// 外层 `Option` 表示「还没记录过」：启动时 `run_native` 已经按默认装过一遍，
-	/// 所以初值是 `Some(None)`，免得首帧白重装一次 22MB 的中文字体。
-	terminal_font: Option<Option<String>>,
+	/// 所以初值是 `Some((None, None))`，免得首帧白重装一次 22MB 的中文字体。
+	terminal_font: Option<(Option<String>, Option<String>)>,
 	/// 系统像素密度基准。界面缩放是相对它的倍率。
 	scale_base: ScaleBase,
 	/// 主机缓存。每次增删改后从库里重读，保证与落库内容一致。
@@ -621,7 +622,7 @@ impl DaisyApp {
 			config: AppConfig::default(),
 			applied_config: AppConfig::default(),
 			// 启动时 `run_native` 已按内置默认装过一次字体
-			terminal_font: Some(None),
+			terminal_font: Some((None, None)),
 			// 真值在 bootstrap 里（要等 ctx）填；此处先给 1.0 占位
 			scale_base: ScaleBase::new(1.0),
 			hosts: Vec::new(),
@@ -922,13 +923,14 @@ impl DaisyApp {
 		//
 		// 所以这里只置标志，下一帧开头再量（那时新字体已经生效）。
 		let family = self.config.terminal.font_family.clone();
+		let cjk_family = self.config.terminal.cjk_font.clone();
 		let mut remeasure = false;
-		if self.terminal_font.as_ref() != Some(&family) {
-			let installed = fonts::install_fonts(ctx, family.as_deref());
+		if self.terminal_font.as_ref() != Some(&(family.clone(), cjk_family.clone())) {
+			let installed = fonts::install_fonts(ctx, family.as_deref(), cjk_family.as_deref());
 			if let Some(warning) = installed.warning {
 				self.toast_error(warning);
 			}
-			self.terminal_font = Some(family);
+			self.terminal_font = Some((family, cjk_family));
 			remeasure = true;
 		}
 

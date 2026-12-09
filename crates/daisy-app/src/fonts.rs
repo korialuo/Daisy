@@ -106,10 +106,16 @@ pub struct InstalledFonts {
 
 /// 安装中文字体，并按需把用户选的终端字体挂到等宽族首位。
 ///
-/// `mono_family` 是设置里选的家族名（见 [`crate::font_catalog`]）；
-/// `None` 表示用内置默认（egui 自带的 Hack + 中文回退）。
+/// `mono_family` 是设置里选的**西文**终端家族名（见 [`crate::font_catalog`]）；
+/// `cjk_family` 是**终端中文回退**的家族名，两者都为 `None` 时用内置默认
+/// （egui 自带的 Hack + 平台自带中文字体）。
 ///
-/// # 为什么正文族把它放在**首位**
+/// 中英分开选之所以成立，靠的是 egui 的族内**逐字形回退**：同一个
+/// `Monospace` 族里按顺序挑第一个有该字形的字体。再叠上终端自己的两条性质
+/// （单元格宽度只按西文的 `'M'` 量、宽字符逐格居中绘制），换中文字体
+/// 既不改列宽也不会让后面的字符错位。
+///
+/// # 为什么正文族把中文字体放在**首位**
 ///
 /// 放末尾当回退的话，拉丁字符仍由 egui 自带的细体渲染、中文走这个字体，
 /// 同一行里「Windows」和「测试机」是两种字重——看着像排版出错。
@@ -117,7 +123,11 @@ pub struct InstalledFonts {
 ///
 /// 等宽族例外：中文字体不是等宽的，放首位会让终端的字符列宽全乱，只能做回退。
 /// 若有专门的等宽中文字体（Windows 的 NSimSun），等宽族就挂它而不是这个。
-pub fn install_fonts(ctx: &egui::Context, mono_family: Option<&str>) -> InstalledFonts {
+pub fn install_fonts(
+	ctx: &egui::Context,
+	mono_family: Option<&str>,
+	cjk_family: Option<&str>,
+) -> InstalledFonts {
 	let loaded = load_first_available();
 
 	let mut fonts = egui::FontDefinitions::default();
@@ -130,6 +140,13 @@ pub fn install_fonts(ctx: &egui::Context, mono_family: Option<&str>) -> Installe
 		None => {
 			// 没有中文字体时界面本来就是方块，但**密码族仍要装**：
 			// 密码框的族名找不到会在 epaint 里 panic，比方块严重得多
+			//
+			// 「中文回退」在这条路上不生效：连平台自带的中文都找不到时，
+			// 终端也缺一份万一用户选的字体缺字要退回的底子。说一声，别让人
+			// 以为设置坏了。
+			if cjk_family.is_some() {
+				tracing::warn!("本机没有可用的中文字体，终端「中文回退」选择无法生效");
+			}
 			let warning = install_terminal_font(&mut fonts, mono_family);
 			ctx.set_fonts(fonts);
 			return InstalledFonts {
@@ -164,23 +181,28 @@ pub fn install_fonts(ctx: &egui::Context, mono_family: Option<&str>) -> Installe
 		.or_default()
 		.push(FONT_KEY.to_owned());
 
-	// 等宽族：优先挂专门的等宽中文（Windows 的 NSimSun）；没有就用同一份数据退回。
-	// **两个都不带改正**：终端是按格定位的，整体下移半个字高会顶到下一行。
-	let mono = match load_first_of(monospace_candidates()) {
-		Some((mono_path, mono_bytes, mono_index)) => {
-			tracing::info!("已加载终端等宽中文字体：{mono_path}");
-			font_data(mono_bytes, mono_index, 0.0)
-		},
-		None => font_data(bytes, index, 0.0),
-	};
-	fonts.font_data.insert(MONO_KEY.to_owned(), Arc::new(mono));
+	// 等宽族：用户选的终端中文 → 平台自带的等宽中文（Windows 的 NSimSun）
+	// → 界面那份中文。**都不带垂直改正**：终端是按格定位的，整体下移半个字高
+	// 会顶到下一行（宽字符尤其明显）。
+	let cjk = terminal_cjk(cjk_family, bytes, index);
+	fonts
+		.font_data
+		.insert(MONO_KEY.to_owned(), Arc::new(cjk.data));
 	fonts
 		.families
 		.entry(egui::FontFamily::Monospace)
 		.or_default()
 		.push(MONO_KEY.to_owned());
+	tracing::info!("终端中文回退：{}", cjk.label);
 
-	let warning = install_terminal_font(&mut fonts, mono_family);
+	let mut warning = install_terminal_font(&mut fonts, mono_family);
+	if let Some(cjk_warning) = cjk.warning {
+		// 两条提示只留一条：中文字体装不上比「西文不是等宽」更值得说
+		warning = Some(match warning {
+			Some(mono_warning) => format!("{cjk_warning}；{mono_warning}"),
+			None => cjk_warning,
+		});
+	}
 
 	ctx.set_fonts(fonts);
 	tracing::info!("已加载中文字体：{path}");
@@ -189,6 +211,96 @@ pub fn install_fonts(ctx: &egui::Context, mono_family: Option<&str>) -> Installe
 		warning,
 	}
 }
+
+/// 终端「中文回退」的来源。
+struct CjkSource {
+	/// 字体数据。终端一律 0 垂直改正（见调用处注释）。
+	data: egui::FontData,
+	/// 日志里怎么描述它。
+	label: String,
+	/// 要提示给用户的一句话（选的字体没有汉字、读不出来）。
+	warning: Option<String>,
+}
+
+/// 挑出终端中文回退用的那份字体。
+///
+/// 优先用户选的；选不到、读不出、或者**里面根本没有汉字**时退回平台默认。
+///
+/// 「没有汉字」必须拦下来：装一份没有中文字形的字体上去，等于把中文从
+/// 「平台字体」换成「谁都没有」，汉字当场变成方块——比不换糟得多。
+fn terminal_cjk(cjk_family: Option<&str>, fallback: &'static [u8], index: u32) -> CjkSource {
+	if let Some(family) = cjk_family {
+		let chosen = crate::font_catalog::find(family);
+		let warning = match chosen {
+			Some(font) => match std::fs::read(&font.path) {
+				Ok(bytes) => {
+					let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+					if has_cjk_glyph(leaked, font.index) {
+						return CjkSource {
+							data: font_data(leaked, font.index, 0.0),
+							label: format!(
+								"{family}（{}，{}）",
+								font.path.display(),
+								if font.monospaced {
+									"等宽"
+								} else {
+									"非等宽"
+								}
+							),
+							warning: None,
+						};
+					}
+					tracing::warn!("字体「{family}」没有中文字形，终端中文回退到系统默认");
+					Some(format!(
+						"「{family}」没有中文字形，终端中文已回退到系统默认字体"
+					))
+				},
+				Err(error) => {
+					tracing::warn!("读取中文字体「{family}」失败：{error}");
+					Some(format!("读取「{family}」失败，终端中文已回退到系统默认"))
+				},
+			},
+			None => Some(format!("找不到字体「{family}」，终端中文已回退到系统默认")),
+		};
+
+		let (data, label) = platform_cjk(fallback, index);
+		return CjkSource {
+			data,
+			label,
+			warning,
+		};
+	}
+
+	let (data, label) = platform_cjk(fallback, index);
+	CjkSource {
+		data,
+		label,
+		warning: None,
+	}
+}
+
+/// 平台自带的终端中文字体：有专门的等宽中文就用它，否则用界面那份。
+fn platform_cjk(fallback: &'static [u8], index: u32) -> (egui::FontData, String) {
+	match load_first_of(monospace_candidates()) {
+		Some((path, bytes, mono_index)) => (font_data(bytes, mono_index, 0.0), path),
+		None => (font_data(fallback, index, 0.0), "随界面中文字体".to_owned()),
+	}
+}
+
+/// 这份字体里有汉字吗。
+///
+/// 只看一个探针字：`'汉'` 在常用中文字体里都有，缺它的（拉丁专用字体、
+/// 图标字体、纯日文等宽字体）装进中文回退等于没生效。
+fn has_cjk_glyph(bytes: &[u8], index: u32) -> bool {
+	use ab_glyph::Font as _;
+
+	ab_glyph::FontRef::try_from_slice_and_index(bytes, index)
+		.map(|font| font.glyph_id(CJK_PROBE).0 != 0)
+		.unwrap_or(false)
+}
+
+/// 判断「这份字体有没有中文」用的探针字。
+const CJK_PROBE: char = '汉';
 
 /// 把用户选的终端字体挂到等宽族**首位**。
 ///
@@ -437,6 +549,59 @@ mod tests {
 
 		let (path, bytes, _) = loaded.expect("已确认有值");
 		assert!(!bytes.is_empty(), "字体文件不该为空：{path}");
+	}
+
+	/// 「有没有汉字」的判断必须真的分清中文字体和纯拉丁字体。
+	///
+	/// 这条守的是「选错字体就把中文变成方块」那条路：判定一旦永远为真，
+	/// 用户选了 Courier New 也会被当成中文回退装上去，屏幕上全是豆腐块。
+	#[test]
+	fn cjk_probe_tells_chinese_fonts_from_latin_ones() {
+		let Some((path, bytes, index)) = load_first_available() else {
+			return;
+		};
+		assert!(
+			has_cjk_glyph(bytes, index),
+			"平台候选中文字体应当有汉字：{path}"
+		);
+
+		// 挑一份**确定没有汉字**的：等宽西文字体在三个平台上都很稳定
+		let latin = crate::font_catalog::all()
+			.iter()
+			.find(|font| font.monospaced && !font.family.contains("CJK"))
+			.and_then(|font| std::fs::read(&font.path).ok().map(|bytes| (font, bytes)));
+		let Some((font, bytes)) = latin else {
+			return;
+		};
+		if has_cjk_glyph(&bytes, font.index) {
+			// 少数标了「等宽」的字体确实带汉字（Windows 的 NSimSun 就是），
+			// 那它本来就有中文，这条断言不成立，跳过比误报好
+			return;
+		}
+		assert!(
+			!has_cjk_glyph(&bytes, font.index),
+			"纯拉丁字体不该被判成有汉字：{}",
+			font.family
+		);
+	}
+
+	/// 选了一个不存在的字体名：给提示，并老老实实退回平台默认。
+	///
+	/// 退回这一半比提示更重要——退回失败等于把中文回退整条链拆了，
+	/// 汉字会直接变方块。
+	#[test]
+	fn unknown_cjk_family_falls_back_to_the_platform_font() {
+		let Some((_path, bytes, index)) = load_first_available() else {
+			return;
+		};
+
+		let source = terminal_cjk(Some("这个字体一定不存在"), bytes, index);
+		assert!(source.warning.is_some(), "选不到字体时必须提示用户");
+		assert_eq!(
+			source.label,
+			platform_cjk(bytes, index).1,
+			"退回的应当是平台默认那份"
+		);
 	}
 
 	/// 算出来的改正量必须真的把墨迹挪到行框中间。

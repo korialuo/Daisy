@@ -1935,12 +1935,12 @@ mod appearance_tests {
 		let ctx = egui::Context::default();
 
 		// 先切到比例字体，跑一帧让它生效
-		crate::fonts::install_fonts(&ctx, Some("Helvetica"));
+		crate::fonts::install_fonts(&ctx, Some("Helvetica"), None);
 		frame(&ctx);
 		let wide = CellMetrics::measure(&ctx, 14.0).width;
 
 		// 换回内置默认，**同一帧内**量：还是 Helvetica 的宽度
-		crate::fonts::install_fonts(&ctx, None);
+		crate::fonts::install_fonts(&ctx, None, None);
 		let immediate = CellMetrics::measure(&ctx, 14.0).width;
 		assert!(
 			(immediate - wide).abs() < 0.01,
@@ -1960,7 +1960,7 @@ mod appearance_tests {
 	#[test]
 	fn switching_fonts_keeps_the_grid_contents() {
 		let ctx = egui::Context::default();
-		crate::fonts::install_fonts(&ctx, None);
+		crate::fonts::install_fonts(&ctx, None, None);
 		// 字体要跑过一帧才可用（`Context::fonts_mut` 在那之前会 panic）
 		frame(&ctx);
 
@@ -1972,7 +1972,7 @@ mod appearance_tests {
 		let width_before = view.renderer.metrics().width;
 
 		// 换成比例字体，走「下一帧才量」的路径
-		crate::fonts::install_fonts(&ctx, Some("Helvetica"));
+		crate::fonts::install_fonts(&ctx, Some("Helvetica"), None);
 		frame(&ctx);
 		view.measure_cells(&ctx, 14.0);
 

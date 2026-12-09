@@ -17,6 +17,12 @@ const CONTROL_WIDTH: f32 = 240.0;
 /// 终端字体下拉里「不指定」那一项的文案。
 const DEFAULT_FONT_LABEL: &str = "默认（Hack）";
 
+/// 「中文回退」下拉里表示不指定、跟随系统的那一项。
+///
+/// 与 [`DEFAULT_FONT_LABEL`] 分开命名：西文那一项落到 egui 自带的 Hack，
+/// 中文这一项落到平台自带中文字体，两个「默认」不是同一件事。
+const CJK_FOLLOW_SYSTEM_LABEL: &str = "跟随系统";
+
 /// 配置里存的字体名在当前界面字体下显示不出来时的替代文案。
 ///
 /// 这类名字只可能是阿拉伯文 / 天城文等本地化家族名（现在已经从列表里过滤掉了），
@@ -113,6 +119,50 @@ fn font_row(ui: &mut egui::Ui, label: &str, monospaced: bool, selected: bool) ->
 	response.on_hover_text(label).clicked()
 }
 
+/// 一个字体下拉：首项是「不指定」，其余是本机已安装字体（等宽在前）。
+///
+/// 西文字体与中文回退两个下拉共用这一份实现，差别只在绑定的字段与 id。
+fn font_combo(
+	ui: &mut egui::Ui,
+	id_salt: &str,
+	fallback_label: &str,
+	fonts: &'static [&'static crate::font_catalog::SystemFont],
+	body: &egui::FontId,
+	current: &mut Option<String>,
+) {
+	// 历史配置里可能存着名字显示不了的家族名（过滤前列表里还选得到），
+	// 照原样显示的话选中框里也是方块，换成可读的占位文案。
+	let shown = current.clone().unwrap_or_else(|| fallback_label.to_owned());
+	let shown = if ui.ctx().fonts_mut(|fonts| fonts.has_glyphs(body, &shown)) {
+		shown
+	} else {
+		UNKNOWN_FONT_LABEL.to_owned()
+	};
+
+	egui::ComboBox::from_id_salt(id_salt)
+		.width(CONTROL_WIDTH)
+		// 高度交给 ComboBox 自己：在 `show_ui` 里 `set_max_height`
+		// 会跟它的滚动区打架，行被压扁、文字叠在一起
+		.height(FONT_MENU_HEIGHT)
+		.selected_text(shown)
+		.show_ui(ui, |ui| {
+			ui.set_min_width(CONTROL_WIDTH);
+			ui.spacing_mut().item_spacing.y = 2.0;
+
+			if font_row(ui, fallback_label, true, current.is_none()) {
+				*current = None;
+				ui.close();
+			}
+			for font in fonts {
+				let selected = current.as_deref() == Some(font.family.as_str());
+				if font_row(ui, font.family.as_str(), font.monospaced, selected) {
+					*current = Some(font.family.clone());
+					ui.close();
+				}
+			}
+		});
+}
+
 /// 设置窗口本帧的结局。
 pub enum SettingsOutcome {
 	/// 仍在编辑。
@@ -173,54 +223,41 @@ pub fn ui(ctx: &egui::Context, config: &mut AppConfig, log_dir: &Path) -> Settin
 
 			super::section(ui, "终端");
 
-			super::field_ui(ui, "字体", |ui| {
+			super::field_ui(ui, "西文字体", |ui| {
 				// 在弹层外面算：`show_ui` 的闭包只在下拉展开时执行，放里面的话
 				// 不点开就永远不计算。`visible_fonts` 内部有缓存，每帧只是取一次 OnceLock。
 				let body = egui::TextStyle::Body.resolve(ui.style());
 				let fonts = visible_fonts(ui.ctx(), &body);
-
-				let selected = config
-					.terminal
-					.font_family
-					.clone()
-					.unwrap_or_else(|| DEFAULT_FONT_LABEL.to_string());
-				// 历史配置里可能存着名字显示不了的家族名（过滤前列表里还选得到），
-				// 照原样显示的话选中框里也是方块，换成可读的占位文案。
-				let selected = if ui
-					.ctx()
-					.fonts_mut(|fonts| fonts.has_glyphs(&body, &selected))
-				{
-					selected
-				} else {
-					UNKNOWN_FONT_LABEL.to_string()
-				};
-
-				egui::ComboBox::from_id_salt("terminal_font")
-					.width(CONTROL_WIDTH)
-					// 高度交给 ComboBox 自己：在 `show_ui` 里 `set_max_height`
-					// 会跟它的滚动区打架，行被压扁、文字叠在一起
-					.height(FONT_MENU_HEIGHT)
-					.selected_text(selected)
-					.show_ui(ui, |ui| {
-						ui.set_min_width(CONTROL_WIDTH);
-						ui.spacing_mut().item_spacing.y = 2.0;
-
-						if font_row(ui, DEFAULT_FONT_LABEL, true, config.terminal.font_family.is_none())
-						{
-							config.terminal.font_family = None;
-							ui.close();
-						}
-						for font in fonts {
-							let selected =
-								config.terminal.font_family.as_deref() == Some(font.family.as_str());
-							if font_row(ui, font.family.as_str(), font.monospaced, selected) {
-								config.terminal.font_family = Some(font.family.clone());
-								ui.close();
-							}
-						}
-					});
+				font_combo(
+					ui,
+					"terminal_font",
+					DEFAULT_FONT_LABEL,
+					fonts,
+					&body,
+					&mut config.terminal.font_family,
+				);
 			});
-			super::hint(ui, "本机已安装的字体，等宽在前；对所有终端生效。");
+			super::hint(ui, "本机已安装的字体，等宽在前；管终端里的西文字形。");
+
+			// 中英分开选：egui 的字体族是有序回退链，逐个字形挑第一个有该字的
+			// 字体，所以「西文一个、中文另一个」不需要额外机制。终端这边更宽松——
+			// 列宽只按西文的 `'M'` 量，宽字符又是逐格居中绘制。
+			super::field_ui(ui, "中文回退", |ui| {
+				let body = egui::TextStyle::Body.resolve(ui.style());
+				let fonts = visible_fonts(ui.ctx(), &body);
+				font_combo(
+					ui,
+					"terminal_cjk_font",
+					CJK_FOLLOW_SYSTEM_LABEL,
+					fonts,
+					&body,
+					&mut config.terminal.cjk_font,
+				);
+			});
+			super::hint(
+				ui,
+				"只影响终端里的中文字形，界面字体不变；选到没有汉字的字体（如纯拉丁字体）会提示并回退。",
+			);
 
 			super::field(ui, "字号", |ui| {
 				super::number_row(
@@ -313,7 +350,7 @@ mod tests {
 	#[test]
 	fn font_rows_keep_their_height() {
 		let ctx = egui::Context::default();
-		crate::fonts::install_fonts(&ctx, None);
+		crate::fonts::install_fonts(&ctx, None, None);
 
 		let mut rows: Vec<(f32, f32)> = Vec::new();
 		let mut output = ctx.run_ui(

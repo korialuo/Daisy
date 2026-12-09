@@ -767,7 +767,7 @@ mod tests {
 		let ctx = egui::Context::default();
 		// 密码框用的是 `fonts::PASSWORD_FAMILY` 这个自有字体族——不装字体的话
 		// epaint 会直接 panic（族名找不到），和真实启动路径一样先装上
-		crate::fonts::install_fonts(&ctx, None);
+		crate::fonts::install_fonts(&ctx, None, None);
 		let mut state = HostFormState::new_host();
 		// RDP 才会出现的「剪贴板」那一行也要被覆盖到
 		state.host.protocol = Protocol::Rdp;

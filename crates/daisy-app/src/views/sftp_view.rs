@@ -1087,7 +1087,7 @@ mod tests {
 	#[test]
 	fn the_blank_area_never_covers_the_last_row() {
 		let ctx = egui::Context::default();
-		crate::fonts::install_fonts(&ctx, None);
+		crate::fonts::install_fonts(&ctx, None, None);
 		let mut state = SftpState::stub(vec![
 			file("example.com.key", 1_700),
 			file("example.com_bundle.pem", 6_900),
@@ -1146,7 +1146,7 @@ mod tests {
 	#[test]
 	fn context_menus_are_not_too_narrow() {
 		let ctx = egui::Context::default();
-		crate::fonts::install_fonts(&ctx, None);
+		crate::fonts::install_fonts(&ctx, None, None);
 		let mut actions: Vec<Action> = Vec::new();
 		let mut width = 0.0;
 

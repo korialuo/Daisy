@@ -136,8 +136,17 @@ pub enum Theme {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
-	/// 等宽字体族。`None` 表示用系统默认等宽字体。
+	/// 等宽字体族（西文字形用它）。`None` 表示用系统默认等宽字体。
 	pub font_family: Option<String>,
+	/// 终端里**中文字形**的回退字体族。
+	///
+	/// 与 [`Self::font_family`] 分开是为了让中英各选一款：egui 的字体族是
+	/// 有序回退链，逐个字形挑第一个有该字的字体，所以「西文一个、中文一个」
+	/// 天然可行。终端这边更宽松——单元格宽度只按西文的 `'M'` 量，宽字符
+	/// 又是逐格居中绘制，换中文字体不改列宽、也不会让后面的字符错位。
+	///
+	/// `None` 表示跟随系统（现状），不选就与旧版本行为完全一致。
+	pub cjk_font: Option<String>,
 	/// 字号（逻辑点）。
 	pub font_size: f32,
 	/// 配色方案名。
@@ -152,6 +161,7 @@ impl Default for TerminalConfig {
 	fn default() -> Self {
 		Self {
 			font_family: None,
+			cjk_font: None,
 			font_size: 14.0,
 			color_scheme: "daisy-dark".to_string(),
 			scrollback: 10_000,
@@ -396,6 +406,7 @@ mod tests {
 			ui_scale: 1.25,
 			terminal: TerminalConfig {
 				font_family: Some("JetBrains Mono".to_string()),
+				cjk_font: Some("思源黑体".to_string()),
 				font_size: 16.0,
 				scrollback: 5000,
 				..TerminalConfig::default()
