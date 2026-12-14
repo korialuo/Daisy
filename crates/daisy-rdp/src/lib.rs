@@ -40,7 +40,7 @@ pub use clipboard::{Clipboard, LocalFile, RemoteFile, RemoteFileMeta};
 pub use cursor::{CursorBitmap, CursorSprite, decode};
 pub use display::DisplayControl;
 pub use error::{RdpError, Result};
-pub use freerdp::{ConnectionParams, FrameBuffer, RdpClient};
+pub use freerdp::{ConnectionParams, FrameBuffer, NetStats, RdpClient};
 pub use input::{InputEvent, Key, PointerButton, Scancode, WHEEL_DELTA, WheelAxis};
 pub use render::{RgbaFrame, to_rgba};
 pub use target::{DEFAULT_RDP_PORT, RdpTarget};

@@ -1752,6 +1752,18 @@ impl eframe::App for DaisyApp {
 						tokens.text_muted,
 					);
 
+					// 链路读数只在**当前标签页是一条已连上的 RDP 会话**时出现。
+					// 终端没有带宽测量这回事，占着状态栏只会是两条恒定的破折号。
+					//
+					// RTT 刻意不显示：客户端角色下 Windows 主机不发 RTT 测量
+					// 请求，那个读数恒为 0，摆出来比不摆更误导（见 `LinkStats`）。
+					if let Some(link) = self.sessions.active_link_stats() {
+						ui.add_space(design::GAP_MD);
+						let mut text = format!("带宽 {}", link.bandwidth_text());
+						text.push_str(&format!(" · {}", link.fps_text()));
+						design::caption(ui, text, tokens.text_muted);
+					}
+
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						design::caption(
 							ui,

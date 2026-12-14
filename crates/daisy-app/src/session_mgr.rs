@@ -760,6 +760,19 @@ impl SessionManager {
 		action
 	}
 
+	/// 当前标签页的链路读数（带宽 / 帧率）。
+	///
+	/// 只有**激活的 RDP 标签页且已连上**才有读数：终端没有带宽测量这回事，
+	/// 连接中/已断开也不该显示上一会话的数字。状态栏据此决定要不要多画
+	/// 那一小段——终端标签页上的状态栏保持原样。
+	#[must_use]
+	pub fn active_link_stats(&self) -> Option<crate::views::rdp_view::LinkStats> {
+		match self.tabs.get(self.active).map(|tab| &tab.state) {
+			Some(TabState::Live(TabContent::Rdp(view))) => view.link_stats(),
+			_ => None,
+		}
+	}
+
 	/// 连接成功的收尾：建视图、记主机密钥。
 	fn on_connected(
 		&mut self,
@@ -1298,6 +1311,22 @@ mod tests {
 			_ => panic!("标签页不该在此时断开"),
 		};
 		assert_eq!(live, 4321, "已连接的标签页应当立刻套上新值");
+	}
+
+	/// 终端标签页没有链路读数——状态栏不该为它多画一段「带宽 — · — fps」。
+	///
+	/// 这里钉的是「只认 RDP」这条判据：带宽测量是 RDP 协议的事，
+	/// 本地 PTY / SSH 终端既没有这个样本，也不该借用上一条 RDP 会话的数字。
+	#[test]
+	fn terminal_tabs_have_no_link_stats() {
+		let ctx = egui::Context::default();
+		let mut warmup = ctx.run_ui(raw_input(Vec::new()), |_ui| {});
+		warmup.textures_delta.clear();
+
+		let mut sessions = SessionManager::new();
+		assert_eq!(sessions.active_link_stats(), None, "一个标签页都没有时为空");
+		sessions.open_local(&ctx);
+		assert_eq!(sessions.active_link_stats(), None, "本地终端不该有链路读数");
 	}
 
 	/// 徽标挤在标题左边：标签要按它变宽，且多出来的正好是「徽标 + 间隙」。

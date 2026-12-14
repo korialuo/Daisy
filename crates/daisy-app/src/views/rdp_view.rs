@@ -50,6 +50,13 @@ const SMOKE_DETACH_ENV: &str = "DAISY_SMOKE_RDP_DETACH";
 /// 帧到达发生在 RDP 线程，UI 不主动重绘就收不到——按约 60fps 轮询。
 const REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
+/// 帧率统计窗口。
+///
+/// 取 1 秒：短了读数抖（RDP 的帧本来就一阵一阵地来），长了「拖窗口时掉帧」
+/// 这种短时现象看不见。窗口结束时把帧数除以真实经过时长，所以窗口偶尔被
+/// 拖长（切走标签页时不重绘）也不会算出离谱的数。
+const FPS_WINDOW: Duration = Duration::from_millis(1000);
+
 /// 滚轮 `Point` 单位下，一格对应的逻辑像素。
 ///
 /// 触控板给的是连续像素位移，没有"格"的概念，只能取个步进值近似。
@@ -561,6 +568,104 @@ pub enum RdpAction {
 	},
 }
 
+/// 一条 RDP 会话的链路读数，供底部状态栏显示。
+///
+/// 两项都是**实测**而非估算：带宽来自服务端发起的测量窗口（`autodetect`），
+/// 帧率来自本机真正画上屏的帧数。RTT 暂不做——Windows 主机在会话期内
+/// 持续测带宽，但**不发 RTT 测量请求**，客户端角色下那个读数恒为 0，
+/// 显示出来只会让人以为链路是 0ms。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkStats {
+	/// 实测带宽（kbps）。`None` 表示服务端还没发过测量窗口（非 Windows 主机
+	/// 或刚连上）。
+	pub bandwidth_kbps: Option<u64>,
+	/// 最近一个统计窗口的帧率（帧/秒）。`None` 表示还没攒够一个窗口。
+	pub fps: Option<f32>,
+}
+
+impl LinkStats {
+	/// 带宽文案：`1.2 Mbps` / `860 kbps` / `—`。
+	///
+	/// 大于 1000 kbps 换成 Mbps 是照 mstsc 的读法——「12000 kbps」要在
+	/// 状态栏数位数，`12.0 Mbps` 一眼就有量级感。
+	#[must_use]
+	pub fn bandwidth_text(&self) -> String {
+		match self.bandwidth_kbps {
+			Some(kbps) if kbps >= 1000 => format!("{:.1} Mbps", kbps as f64 / 1000.0),
+			Some(kbps) => format!("{kbps} kbps"),
+			None => "—".to_string(),
+		}
+	}
+
+	/// 帧率文案：`30 fps` / `—`。
+	///
+	/// 桌面静止时 RDP 一帧都不发，读数会落到 0——这是事实，照实显示
+	/// （mstsc 的状态栏也会掉到 0）。
+	#[must_use]
+	pub fn fps_text(&self) -> String {
+		match self.fps {
+			Some(fps) => format!("{:.0} fps", fps.max(0.0)),
+			None => "—".to_string(),
+		}
+	}
+}
+
+/// 帧率统计器：按固定窗口把「帧数 ÷ 真实经过时长」折成帧率。
+///
+/// 单拎成一个类型是为了能直接测——[`RdpView::new`] 会真起一条会话线程，
+/// 单测里造不出来。窗口偶尔被拖长（切走标签页时不重绘）也没关系：除的是
+/// 真实经过时长，不是窗口标称长度。
+#[derive(Debug)]
+struct FpsMeter {
+	/// 当前窗口的起点。
+	window_at: std::time::Instant,
+	/// 本窗口内已记的帧数。
+	frames: u32,
+	/// 上一个窗口算出的帧率。`None` 表示还没攒够一个完整窗口。
+	rate: Option<f32>,
+}
+
+impl FpsMeter {
+	/// 从此刻开始统计。
+	fn new() -> Self {
+		Self {
+			window_at: std::time::Instant::now(),
+			frames: 0,
+			rate: None,
+		}
+	}
+
+	/// 丢掉已有样本（重连 / 断开时用）。
+	fn reset(&mut self) {
+		*self = Self::new();
+	}
+
+	/// 记一帧，窗口到点就结算。
+	///
+	/// 结算用**本窗口已经过去的那些帧**（不含当前这帧）：这样「每秒整 2 帧」
+	/// 一定算出 2.0，而不是 2.25 之类的抖动。当前这帧落到新窗口里。
+	fn record(&mut self, now: std::time::Instant) {
+		let elapsed = now.duration_since(self.window_at);
+		if elapsed >= FPS_WINDOW {
+			self.rate = Some(self.frames as f32 / elapsed.as_secs_f32());
+			self.frames = 0;
+			self.window_at = now;
+		}
+		self.frames = self.frames.saturating_add(1);
+	}
+
+	/// 当前帧率（帧/秒）。
+	///
+	/// 窗口过去一整拍还没有任何新帧，就是 0——桌面静止时 RDP 一帧都不发，
+	/// 报上一帧的读数会让人以为画面在动（mstsc 的状态栏同样掉到 0）。
+	fn rate(&self) -> Option<f32> {
+		if self.frames == 0 && self.window_at.elapsed() >= FPS_WINDOW {
+			return Some(0.0);
+		}
+		self.rate
+	}
+}
+
 /// 一条 RDP 会话的视图。
 pub struct RdpView {
 	/// 标签标题。
@@ -695,6 +800,8 @@ pub struct RdpView {
 	dpi: u32,
 	/// 上次已落库的 DPI 值——变化检测的基准（与 `reported_resolution` 同理）。
 	reported_dpi: u32,
+	/// 帧率统计器（窗口累计，见 [`FpsMeter`]）。
+	fps: FpsMeter,
 	/// 上一帧画面可用区域的逻辑尺寸——「跟随窗口」按它算目标分辨率。
 	///
 	/// 存上一帧是因为工具栏画在画面之前，那一帧还量不到这次的高度。
@@ -1086,6 +1193,7 @@ impl RdpView {
 			reported_resolution: resolution,
 			dpi,
 			reported_dpi: dpi,
+			fps: FpsMeter::new(),
 			avail: egui::Vec2::ZERO,
 			detached: false,
 			detached_id: egui::ViewportId::from_hash_of((
@@ -1122,6 +1230,27 @@ impl RdpView {
 	/// 才得走应用层。
 	pub fn reconnect_now(&mut self) {
 		self.reconnect();
+	}
+
+	/// 链路读数（带宽 / 帧率）。没连上返回 `None`——断开后状态栏不该再挂着
+	/// 上一会话的数字。
+	#[must_use]
+	pub fn link_stats(&self) -> Option<LinkStats> {
+		if !matches!(self.state, ViewState::Live) {
+			return None;
+		}
+		Some(LinkStats {
+			bandwidth_kbps: self.session.bandwidth_kbps(),
+			fps: self.fps.rate(),
+		})
+	}
+
+	/// 记一帧「真的画上屏了」。
+	///
+	/// 统计的是**界面收到的帧**而不是服务端发的帧：两者之间隔着容量 1 的
+	/// 帧通道（满了丢旧的）和 16ms 的推帧节流，用户看到的流畅度由前者决定。
+	fn count_frame(&mut self, now: std::time::Instant) {
+		self.fps.record(now);
 	}
 
 	/// 断开会话。返回错误文案（正常关闭时为 `None`）。
@@ -1469,6 +1598,9 @@ impl RdpView {
 		self.wheel_accum = egui::Vec2::ZERO;
 		self.remote_buttons = [false; BUTTON_SLOTS];
 		self.first_frame_at = None;
+		// 帧率统计跟着重来：不清零的话首个窗口会把上一条会话的帧数
+		// 也算进新会话的读数里
+		self.fps.reset();
 		self.frame_size = [self.params.width, self.params.height];
 		self.resolution = Resolution::from_settings(settings, self.frame_size.into());
 		self.reported_resolution = settings;
@@ -1813,12 +1945,15 @@ impl RdpView {
 
 		// 取走最新一帧并立刻上传，不保留像素副本（1080p 一帧 8 MB）
 		if let Some((seq, frame)) = self.session.take_frame() {
+			let now = std::time::Instant::now();
 			self.upload(ctx, seq, &frame);
+			// 帧率按「被画上屏的帧」算，所以记账点在取到帧之后、
+			// 而不是在服务的推帧处
+			self.count_frame(now);
 			if matches!(self.state, ViewState::Connecting) {
 				self.state = ViewState::Live;
 			}
-			self.first_frame_at
-				.get_or_insert_with(std::time::Instant::now);
+			self.first_frame_at.get_or_insert(now);
 		}
 
 		// 光标：形状变了才来，来了就上传成纹理
@@ -3741,6 +3876,87 @@ fn button_slot(button: RdpPointerButton) -> usize {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	// ---- 状态栏的链路读数 ----
+
+	/// 带宽按量级换单位：过 1000 kbps 用 Mbps，否则留 kbps。
+	///
+	/// 状态栏宽度就那一点，`12000 kbps` 要数位数才知道多快。
+	#[test]
+	fn bandwidth_switches_unit_at_one_mbps() {
+		let text = |kbps| {
+			LinkStats {
+				bandwidth_kbps: Some(kbps),
+				fps: None,
+			}
+			.bandwidth_text()
+		};
+		assert_eq!(text(1), "1 kbps");
+		assert_eq!(text(999), "999 kbps");
+		assert_eq!(text(1000), "1.0 Mbps");
+		assert_eq!(text(1234), "1.2 Mbps");
+		assert_eq!(text(12000), "12.0 Mbps");
+	}
+
+	/// 没有样本时显示破折号，而不是 0。
+	///
+	/// 「0 kbps」会被读成「链路断了」；真实含义是「服务端还没测量」——
+	/// xrdp 一类主机全程不测，这个状态是常态。
+	#[test]
+	fn missing_samples_show_a_dash() {
+		let link = LinkStats {
+			bandwidth_kbps: None,
+			fps: None,
+		};
+		assert_eq!(link.bandwidth_text(), "—");
+		assert_eq!(link.fps_text(), "—");
+	}
+
+	/// 帧率取整显示；桌面静止时为 0（RDP 一帧都不发），照实说。
+	#[test]
+	fn fps_rounds_to_whole_frames() {
+		let text = |fps| {
+			LinkStats {
+				bandwidth_kbps: None,
+				fps: Some(fps),
+			}
+			.fps_text()
+		};
+		assert_eq!(text(29.6), "30 fps");
+		assert_eq!(text(0.0), "0 fps");
+	}
+
+	/// 帧率窗口内的帧数按真实经过时长折算。
+	///
+	/// 窗口被拖长（切走标签页时不重绘）时不能把帧数直接当帧率：
+	/// 8 帧 / 4 秒是 2 fps，不是 8 fps。
+	#[test]
+	fn fps_divides_by_real_elapsed_time() {
+		let now = std::time::Instant::now();
+		let mut meter = FpsMeter::new();
+		meter.window_at = now - Duration::from_secs(4);
+		meter.frames = 8;
+		meter.record(now);
+		let fps = meter.rate().expect("结算后应当有读数");
+		assert!((fps - 2.0).abs() < 0.01, "期望 2 fps，实际 {fps}");
+		assert_eq!(meter.frames, 1, "触发结算的那一帧要落进新窗口");
+	}
+
+	/// 桌面静止（一整拍没有新帧）时报 0，而不是沿用上一次的读数。
+	#[test]
+	fn idle_desktop_reads_zero_fps() {
+		let mut meter = FpsMeter::new();
+		meter.window_at = std::time::Instant::now() - Duration::from_secs(2);
+		assert_eq!(meter.rate(), Some(0.0));
+	}
+
+	/// 窗口没走满之前不给读数——1 帧 ÷ 16ms 会算出 60 fps 的假象。
+	#[test]
+	fn fps_stays_empty_until_the_window_closes() {
+		let mut meter = FpsMeter::new();
+		meter.record(std::time::Instant::now());
+		assert_eq!(meter.rate(), None);
+	}
 
 	// ---- 无人值守输入脚本（冒烟钩子） ----
 

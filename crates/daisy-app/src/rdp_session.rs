@@ -25,7 +25,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 
-use daisy_rdp::{ConnectionParams, CursorSprite, InputEvent, RdpClient, RgbaFrame, to_rgba};
+use daisy_rdp::{
+	ConnectionParams, CursorSprite, InputEvent, NetStats, RdpClient, RgbaFrame, to_rgba,
+};
 
 /// 事件泵单次等待时长（毫秒）。
 ///
@@ -232,6 +234,12 @@ pub struct RdpSession {
 	///
 	/// 用原子而不是通道：位置每帧都可能变，而界面本来就每帧画一次，
 	/// 走通道会多一次无谓的排队与同步。
+	/// 链路读数（带宽）。会话线程连上之后把客户端那份填进来，界面每帧读一次。
+	///
+	/// 用 `OnceLock` 而不是「spawn 时就建」：`NetStats` 由 `RdpClient` 持有
+	/// （回调要能从 `autodetect->context` 里找到它），所以只能拿它的 `Arc`，
+	/// 不能由界面这边代建一份——两份的话回调写的和界面读的不是同一个。
+	net: Arc<std::sync::OnceLock<Arc<NetStats>>>,
 	/// 线程句柄。`Drop` 时 join，确保 FreeRDP 上下文在正确的线程里释放。
 	join: Option<JoinHandle<()>>,
 }
@@ -290,12 +298,16 @@ impl RdpSession {
 			});
 		}
 		// u64::MAX 表示「还没收到过坐标」
+		let net = Arc::new(std::sync::OnceLock::new());
 
 		let join = std::thread::Builder::new()
 			.name("daisy-rdp-session".to_string())
 			.spawn({
-				let cursors = Arc::clone(&cursors);
-				let clipboard = Arc::clone(&clipboard);
+				let shared = Shared {
+					cursors: Arc::clone(&cursors),
+					clipboard: Arc::clone(&clipboard),
+					net: Arc::clone(&net),
+				};
 				move || {
 					run(
 						params,
@@ -303,13 +315,12 @@ impl RdpSession {
 						command_rx,
 						status_tx,
 						frame_tx,
-						&cursors,
-						&clipboard,
+						&shared,
 					);
 					// 会话线程退出（连接失败/断开/关闭）：唤醒所有挂在
 					// 延迟渲染 read_chunk 上的 COM/AppKit 线程，绝不留
 					// 永久阻塞——否则关窗口又变成「未响应」。
-					clipboard.invalidate_remote_content();
+					shared.clipboard.invalidate_remote_content();
 				}
 			})
 			.expect("创建 RDP 会话线程失败");
@@ -320,8 +331,16 @@ impl RdpSession {
 			frames: frame_rx,
 			cursors,
 			clipboard,
+			net,
 			join: Some(join),
 		}
+	}
+
+	/// 实测带宽（kbps）。`None` 表示还没连上，或服务端尚未发过测量窗口。
+	///
+	/// 每帧读一次都是原子加载，没有锁；界面据此画状态栏。
+	pub fn bandwidth_kbps(&self) -> Option<u64> {
+		self.net.get().and_then(|stats| stats.kbps())
 	}
 
 	/// 取走全部已到达的状态事件（后到的覆盖先到的）。
@@ -583,6 +602,19 @@ impl Drop for RdpSession {
 	}
 }
 
+/// 会话线程与界面共享的几份状态：线程写、界面每帧读。
+///
+/// 都是 `Arc` 而不是「线程里自己建一份」——回调必须和界面读写同一个对象，
+/// 否则界面看到的永远是空槽。
+struct Shared {
+	/// 光标位图槽（形状是状态，不能丢）。
+	cursors: Arc<CursorSlot>,
+	/// 剪贴板通道。
+	clipboard: Arc<daisy_rdp::Clipboard>,
+	/// 链路读数（带宽）。由会话线程连上后填一次。
+	net: Arc<std::sync::OnceLock<Arc<NetStats>>>,
+}
+
 /// 线程主体：连接、泵事件、把帧与状态送回 UI。
 fn run(
 	params: ConnectionParams,
@@ -590,8 +622,7 @@ fn run(
 	commands: Receiver<Command>,
 	statuses: Sender<RdpStatus>,
 	frames: SyncSender<(u64, RgbaFrame)>,
-	cursors: &CursorSlot,
-	clipboard: &std::sync::Arc<daisy_rdp::Clipboard>,
+	shared: &Shared,
 ) {
 	let mut client = match RdpClient::new() {
 		Ok(client) => client,
@@ -600,9 +631,12 @@ fn run(
 			return;
 		},
 	};
+	// 把客户端手里的那份读数交给界面：带宽回调写在 `NetStats` 里，
+	// 界面每帧读同一个对象，两边才是同一份数
+	let _ = shared.net.set(client.net_stats());
 	// 剪贴板用界面那份（Arc 共享）而不是 client 自建的——
 	// 否则界面写进去的内容到不了真正装着回调的那一个上。
-	client.use_clipboard(Arc::clone(clipboard));
+	client.use_clipboard(Arc::clone(&shared.clipboard));
 	// 启用剪贴板：必须在 connect **之前**调——通道要挂进 FreeRDP 的
 	// LoadChannels 钩子，连接过程中它才有机会装（详见 enable_clipboard 的文档）。
 	client.enable_clipboard();
@@ -890,7 +924,7 @@ fn run(
 			&& seq != last_cursor_seq
 		{
 			last_cursor_seq = seq;
-			cursors.put(seq, cursor);
+			shared.cursors.put(seq, cursor);
 		}
 
 		// **先比序号再取帧**：`latest_frame()` 会把整块帧缓冲克隆一份

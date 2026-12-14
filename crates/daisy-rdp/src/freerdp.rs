@@ -35,6 +35,7 @@
 use std::mem;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cursor::{CursorBitmap, CursorSprite, decode};
 use crate::display::physical_mm;
@@ -149,6 +150,8 @@ struct ClientExt {
 	display: *const crate::display::DisplayControl,
 	/// 证书指纹校验（S8-65）。`new()` 里就填好，回调随连接发生。
 	certificate: *const crate::certificate::CertificateGuard,
+	/// 链路读数（带宽）。`new()` 里就填好——带宽测量从连接握手阶段就开始。
+	net: *const NetStats,
 }
 
 /// 取context 扩展内存的可写引用。
@@ -348,6 +351,8 @@ pub struct RdpClient {
 	display_bound: std::sync::atomic::AtomicBool,
 	/// 证书指纹校验（S8-65）。连接前写入期望值，连接后取观察结果。
 	certificate: Arc<crate::certificate::CertificateGuard>,
+	/// 链路实测读数（带宽）。与界面共享一份：收包线程写、界面每帧读。
+	net: Arc<NetStats>,
 }
 
 // `*mut freerdp` 跨线程移动需要显式声明 Send。
@@ -401,30 +406,121 @@ fn parse_switch(value: Option<&str>) -> bool {
 /// 任何「连接前」的调用都太晚——必须由应用层在 `main` 开头设好
 /// `WLOG_APPENDER` / `WLOG_FILEAPPENDER_OUTPUT_FILE_PATH`。
 ///
-/// 只开这一个 tag：整个 FreeRDP 的 DEBUG 里画面/键盘每秒几百条，
-/// 会把真正有用的剪贴板报文淹掉。
+/// 一条会话的链路实测读数：服务端带宽测量窗口的累计 `(总字节, 总毫秒)`。
+///
+/// Windows 会持续发起测量窗口（`BW_START` → 数据 → `BW_STOP`），每个窗口只
+/// 有几毫秒、一两千字节，单独算出来抖得厉害；累加后才稳定。用原子量是为了
+/// 让回调不加锁——它跑在收包线程里。
+///
+/// **必须按会话各持一份**（而不是一个进程级静态量）：两个 RDP 标签页同时
+/// 开着时，`connect` 里的清零会把对方的样本一起抹掉，读数还会互相串。
+#[derive(Debug, Default)]
+pub struct NetStats {
+	/// 累计字节数。
+	bytes: AtomicU64,
+	/// 累计毫秒数（测量窗口的时长之和）。
+	millis: AtomicU64,
+}
+
+impl NetStats {
+	/// 记一个测量窗口。
+	fn add_window(&self, bytes: u32, millis: u32) {
+		if millis == 0 || bytes == 0 {
+			return;
+		}
+		self.bytes.fetch_add(u64::from(bytes), Ordering::Relaxed);
+		self.millis.fetch_add(u64::from(millis), Ordering::Relaxed);
+	}
+
+	/// 清空累计量。新会话开始前调，避免上个会话的样本串进来。
+	pub fn reset(&self) {
+		self.bytes.store(0, Ordering::Relaxed);
+		self.millis.store(0, Ordering::Relaxed);
+	}
+
+	/// 累计平均带宽（kbps）。`None` 表示还没有任何样本。
+	///
+	/// 是**实测值**（服务端发起窗口、我们统计窗口内收到的字节），
+	/// 比任何估算都准；缺点是只在服务端主动测量时才有样本
+	/// （Windows 主机在会话期内一直在测，xrdp 一类则完全不测）。
+	pub fn kbps(&self) -> Option<u64> {
+		let millis = self.millis.load(Ordering::Relaxed);
+		if millis == 0 {
+			return None;
+		}
+		Some(self.bytes.load(Ordering::Relaxed) * 8 / millis)
+	}
+}
+
+/// 服务端测完一个带宽窗口后的**纯观察**回调。
+///
+/// FreeRDP 在 `autodetect_recv_bandwidth_measure_stop` 里先把 `Bandwidth
+/// Measure Results` 发回服务端，**再**调这个回调——所以覆盖它不影响协议，
+/// 只是旁听。默认值是空指针（日志里 `IFCALLRET(...) == nullptr`）。
+///
+/// 回调只拿到 `rdpAutoDetect*`，累加目标从它的 `context` 扩展内存里取
+/// （[`ClientExt::net`]）——这样两个会话各记各的。
+unsafe extern "C" fn on_bandwidth_measure_result(
+	autodetect: *mut ffi::rdpAutoDetect,
+	_: ffi::RDP_TRANSPORT_TYPE,
+	_: ffi::UINT16,
+	_: ffi::UINT16,
+	time_delta: ffi::UINT32,
+	byte_count: ffi::UINT32,
+) -> ffi::BOOL {
+	if time_delta > 0 && byte_count > 0 && !autodetect.is_null() {
+		// SAFETY: 回调由 FreeRDP 在 context 存活期间调用；context 是我们
+		// 自己创建的、扩展内存已按 ClientExt 预留，其中 `net` 指向
+		// `RdpClient` 持有的 Arc（生命周期覆盖整个实例）。
+		unsafe {
+			let context = (*autodetect).context;
+			if !context.is_null() {
+				let net = ext_slot(context).net;
+				if !net.is_null() {
+					(*net).add_window(byte_count, time_delta);
+				}
+			}
+		}
+	}
+	1
+}
+
+/// 协议日志要打开的 `(tag, 级别)` 对。
+///
+/// 只开需要的几个：整个 FreeRDP 的 DEBUG 里画面/键盘每秒几百条，会把真正
+/// 有用的报文淹掉。剪贴板用 DEBUG（逐条报文）；autodetect 用 TRACE——RTT 与
+/// 带宽测量的报文都在那一级，是判断「服务端到底测没测」的唯一依据。
+const PROTOCOL_LOG_TAGS: &[(&std::ffi::CStr, &std::ffi::CStr)] = &[
+	(CLIPRDR_CLIENT_LOG_TAG, c"DEBUG"),
+	(c"com.freerdp.core.autodetect", c"TRACE"),
+];
+
 fn enable_freerdp_protocol_log() {
 	if !protocol_log_enabled() {
 		return;
 	}
 	// SAFETY: WLog_Get 按名字取/建 logger，返回的句柄由 FreeRDP 自己持有，
 	// 这里只设级别，不接管生命周期。
-	unsafe {
-		let log = ffi::WLog_Get(CLIPRDR_CLIENT_LOG_TAG.as_ptr());
-		if log.is_null() {
-			tracing::warn!("[剪贴板] 取 FreeRDP cliprdr logger 失败");
-			return;
-		}
-		// DEBUG 才含逐条报文；INFO 只有收发摘要
-		if ffi::WLog_SetStringLogLevel(log, c"DEBUG".as_ptr()) != 0 {
-			tracing::info!(
-				"[剪贴板] 已打开 FreeRDP 剪贴板协议日志（DEBUG，tag={}）",
-				CLIPRDR_CLIENT_LOG_TAG.to_string_lossy()
-			);
-		} else {
-			tracing::warn!("[剪贴板] 打开 FreeRDP 协议日志失败");
+	for (tag, level) in PROTOCOL_LOG_TAGS {
+		unsafe {
+			let log = ffi::WLog_Get(tag.as_ptr());
+			if log.is_null() {
+				tracing::warn!("取 FreeRDP logger 失败：{}", tag.to_string_lossy());
+				continue;
+			}
+			if ffi::WLog_SetStringLogLevel(log, level.as_ptr()) == 0 {
+				tracing::warn!("打开 FreeRDP 协议日志失败：{}", tag.to_string_lossy());
+			}
 		}
 	}
+	tracing::info!(
+		"已打开 FreeRDP 协议日志：{}",
+		PROTOCOL_LOG_TAGS
+			.iter()
+			.map(|(tag, level)| format!("{}={}", tag.to_string_lossy(), level.to_string_lossy()))
+			.collect::<Vec<_>>()
+			.join(", ")
+	);
 }
 
 /// Windows 上先初始化 WinSock——**这是 FreeRDP 库的使用者义务**。
@@ -485,6 +581,7 @@ impl RdpClient {
 		// 注意这里存的是「指向 Arc 内部数据的裸指针」——Arc 本体由 RdpClient
 		// 持有，生命周期覆盖整个实例，因此回调期间指针始终有效。
 		let certificate = Arc::new(crate::certificate::CertificateGuard::new());
+		let net = Arc::new(NetStats::default());
 		let ext = ClientExt {
 			state: Arc::as_ptr(&state),
 			// 剪贴板 / 动态分辨率都要等对应的 `enable_*` 才建好（`connect` 之前），
@@ -493,6 +590,7 @@ impl RdpClient {
 			display: std::ptr::null(),
 			// 证书校验必须**连接之前**就位：握手一开始就会问
 			certificate: Arc::as_ptr(&certificate),
+			net: Arc::as_ptr(&net),
 		};
 		let context_size = mem::size_of::<ffi::rdpContext>() + mem::size_of::<ClientExt>();
 
@@ -529,8 +627,18 @@ impl RdpClient {
 			display: None,
 			display_bound: std::sync::atomic::AtomicBool::new(false),
 			certificate,
+			net,
 			connect_params: None,
 		})
+	}
+
+	/// 与界面共享的链路读数句柄。
+	///
+	/// 界面线程持着它每帧读 `kbps`，收包线程在带宽回调里累加——都走原子量，
+	/// 不需要锁。
+	#[must_use]
+	pub fn net_stats(&self) -> Arc<NetStats> {
+		Arc::clone(&self.net)
 	}
 
 	/// 连接前告知「这台机器以前记录的证书指纹」。
@@ -556,10 +664,18 @@ impl RdpClient {
 	/// `params.password` 只在写入 settings 期间短暂存在，函数返回后
 	/// 本地 CString 立即释放（密码不复用）。
 	pub fn connect(&mut self, params: &ConnectionParams) -> Result<()> {
-		// GCC 的缩放**恒 100**：非 100 会让服务端丢弃之后所有 disp 布局
-		// （连分辨率变更一起），而它自己又不会让会话真按该比例渲染。
-		// `gcc.c:1511` 证明这个字段确实编进了 Client Core Data —— 服务端
-		// 收到但不兑现（2026-11-15 用 200% 实测：图标仍 100%）。
+		// GCC 的缩放**恒 100**：服务端收到但不兑现——不会让会话真按该比例
+		// 渲染。`gcc.c:1511` 证明这个字段确实编进了 Client Core Data，且
+		// `gcc_write_client_core_data` 尾部是**无条件**写入，不存在「没发出去」。
+		//
+		// 2026-12-12 在 Win10 19044 上三组实测（注销后全新登录，读
+		// `HKCU\Control Panel\Desktop\WindowMetrics\AppliedDPI`）：发 100 → 96；
+		// disp 与 GCC 齐发 150 → 仍 96；再把物理尺寸按缩放自洽 → 仍 96。
+		// 同一轮还验证了 **150 不影响 disp 布局**：1280×800 → 1024×768 →
+		// 1280×800 来回都成功。原先「非 100 会让服务端丢弃所有 disp 布局」
+		// 是 Server 2019 上观察到的，Win10 复现不出来——**该平台差异未复验，
+		// 保守起见仍填 100**。
+		//
 		// 会话内放大由客户端兑现（请求更小的桌面 + 本机放大）。
 		const GCC_SCALE: u32 = 100;
 		// 存一份给 `enable_clipboard` 用（它必须在 connect 之前调用）
@@ -651,6 +767,15 @@ impl RdpClient {
 				settings,
 				ffi::FreeRDP_Settings_Keys_Bool::FreeRDP_SoftwareGdi,
 				1,
+			) != 0
+			// 网络特征检测：Daisy 没调 `freerdp_settings_set_default_order_support`，
+			// 这一项默认是 FALSE，等于把整个 connect-time autodetect 阶段跳过——
+			// 服务端不会测 RTT/带宽，`autodetect` 里的读数恒为 0。
+			// 打开后客户端会在连接时发一次 RTT 请求（多几百字节），换取链路质量读数。
+			&& ffi::freerdp_settings_set_bool(
+				settings,
+				ffi::FreeRDP_Settings_Keys_Bool::FreeRDP_NetworkAutoDetect,
+				1,
 			) != 0 && ffi::freerdp_settings_set_bool(
 				settings,
 				ffi::FreeRDP_Settings_Keys_Bool::FreeRDP_Authentication,
@@ -675,6 +800,23 @@ impl RdpClient {
 		}
 
 		// SAFETY: instance 有效，settings 已写入。
+		// 挂带宽观察回调：必须在 autodetect 收到第一个 PDU 之前，所以紧贴在
+		// `freerdp_connect` 前面。先清零累计量，避免上一会话的样本串进来。
+		// SAFETY: instance/context 有效，autodetect 由 FreeRDP 持有。
+		{
+			self.net.reset();
+			unsafe {
+				let context = (*self.instance).context;
+				if !context.is_null() {
+					let autodetect = (*context).autodetect;
+					if !autodetect.is_null() {
+						(*autodetect).ClientBandwidthMeasureResult =
+							Some(on_bandwidth_measure_result);
+					}
+				}
+			}
+		}
+
 		let connected = unsafe { ffi::freerdp_connect(self.instance) };
 		if connected == 0 {
 			// 证书被拒时 FreeRDP 只会报一句泛泛的连接错误码，真正的原因在我们这边：
@@ -996,6 +1138,51 @@ impl RdpClient {
 		let ok = unsafe { display.try_bind(&mut *self.instance) };
 		self.display_bound
 			.store(ok, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// 服务端带宽测量窗口的累计结果，换算成 kbps。
+	///
+	/// `None` 表示还没收到任何窗口。这是**实测**带宽（服务端发起窗口、我们
+	/// 统计窗口内收到的字节），比任何估算都准；缺点是只在服务端主动测量时
+	/// 才有样本（Windows 主机在会话期内一直在测）。
+	#[must_use]
+	pub fn bandwidth_kbps(&self) -> Option<u64> {
+		self.net.kbps()
+	}
+
+	/// 网络特征检测（autodetect）的当前读数。
+	///
+	/// 返回 `(平均 RTT 毫秒, 最低 RTT 毫秒, 有效带宽 kbps)`。
+	///
+	/// RTT 来自 FreeRDP 自己的 `RTT Measure Request` 往返
+	/// （`autodetect.c::recv_rtt_measure_response`）。**实测 Windows 主机在
+	/// continuous 阶段只发带宽测量、不发 RTT 请求**，所以这两个值通常是 0；
+	/// 带宽则来自服务端持续发起的测量窗口（见 `on_bandwidth_measure_result`），
+	/// 它是实测值，`netCharBandwidth` 那个字段在 3.32.1 里没有任何写入点。
+	///
+	/// 会话线程调（与 `pump` 同线程）。
+	#[must_use]
+	pub fn autodetect_stats(&self) -> Option<(u32, u32, u32)> {
+		if self.instance.is_null() {
+			return None;
+		}
+		// SAFETY: instance 有效；context 与 autodetect 由 FreeRDP 自己持有，
+		// 生命周期覆盖会话。只读 UINT32。
+		unsafe {
+			let context = (*self.instance).context;
+			if context.is_null() {
+				return None;
+			}
+			let autodetect = (*context).autodetect;
+			if autodetect.is_null() {
+				return None;
+			}
+			Some((
+				(*autodetect).netCharAverageRTT,
+				(*autodetect).netCharBaseRTT,
+				u32::try_from(self.bandwidth_kbps().unwrap_or(0)).unwrap_or(u32::MAX),
+			))
+		}
 	}
 
 	/// 请求远端切换桌面分辨率（S8-64）。
@@ -1886,6 +2073,42 @@ mod tests {
 		for on in ["1", "on", "true", "yes", "DEBUG"] {
 			assert!(parse_switch(Some(on)), "{on:?} 应该算开");
 		}
+	}
+
+	/// 零窗口不参与统计，且累计量按窗口数算平均。
+	///
+	/// 服务端偶尔会发一个 `time_delta = 0` 的窗口（时钟精度不够），
+	/// 记进去就是除零；几个字节的小窗口也不能单独当带宽用。
+	#[test]
+	fn bandwidth_accumulates_windows_and_ignores_empty_ones() {
+		let net = NetStats::default();
+		assert_eq!(net.kbps(), None, "还没有样本时应当返回 None");
+
+		net.add_window(1000, 10); // 1000 字节 / 10 ms = 800 kbps
+		assert_eq!(net.kbps(), Some(800));
+
+		net.add_window(0, 10);
+		net.add_window(1000, 0);
+		assert_eq!(net.kbps(), Some(800), "空窗口不该改变读数");
+
+		net.add_window(1000, 10); // 合计 2000 字节 / 20 ms
+		assert_eq!(net.kbps(), Some(800));
+
+		net.reset();
+		assert_eq!(net.kbps(), None, "reset 之后回到「没有样本」");
+	}
+
+	/// 每份 `NetStats` 各记各的。
+	///
+	/// 早先这两项是进程级静态量，两个 RDP 标签页会互相清零、读数串号；
+	/// 这条用例钉住「按会话隔离」这个性质。
+	#[test]
+	fn bandwidth_counters_are_per_session() {
+		let first = NetStats::default();
+		let second = NetStats::default();
+		first.add_window(1000, 10);
+		assert_eq!(first.kbps(), Some(800));
+		assert_eq!(second.kbps(), None);
 	}
 
 	/// 手写常量必须对得上头文件里的宏。
