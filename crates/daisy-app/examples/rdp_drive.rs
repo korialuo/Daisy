@@ -319,10 +319,21 @@ fn main() {
 	// 自己建一份剪贴板再注入：`arm()` 与 `last_server_message()` 只在
 	// `Clipboard` 上有，而这条诊断信息是判断「远端到底动静了没有」的唯一依据。
 	let clipboard = std::sync::Arc::new(daisy_rdp::Clipboard::new());
+	// 协议日志：example 不走 main.rs 的初始化，得自己把 WLog 指到控制台，
+	// 否则 tag 级别虽已设置，但没有 appender，一个字也不会输出。
+	if daisy_rdp::freerdp::protocol_log_enabled() {
+		// SAFETY: 单线程的启动阶段，没有任何线程会同时读环境变量。
+		unsafe {
+			std::env::set_var("WLOG_APPENDER", "CONSOLE");
+			std::env::set_var("WLOG_LEVEL", "TRACE");
+		}
+	}
 	let mut client = RdpClient::new().expect("初始化 FreeRDP 失败");
 	client.trust_certificate(None);
 	client.use_clipboard(clipboard.clone());
 	client.enable_clipboard();
+	// 动态分辨率：验证 disp 布局是否被服务端接受，需要先打开这个开关
+	client.enable_display();
 	match client.connect(&params) {
 		Ok(()) => println!("已连接"),
 		Err(error) => {
@@ -368,6 +379,33 @@ fn main() {
 					} else if c.is_ascii() {
 						type_char(&client, c);
 					}
+				}
+			},
+			"netstat" => {
+				// 每 5 秒读一次 autodetect，共 6 次（30 秒），看值是否随会话变化
+				for round in 0..6 {
+					let (rtt, base, bw) = client.autodetect_stats().unwrap_or((0, 0, 0));
+					println!("    [{round}] RTT avg={rtt}ms base={base}ms bandwidth={bw}kbps");
+					let deadline = Instant::now() + Duration::from_millis(5000);
+					while Instant::now() < deadline {
+						let _ = client.pump(100);
+					}
+				}
+			},
+			"resize" => {
+				// 形如 `resize:1024x768`：改远端桌面尺寸，用于验证 disp 布局是否生效
+				let spec = arg.trim();
+				let (w, h) = spec.split_once(['x', 'X']).unwrap_or((spec, "768"));
+				let width: u32 = w.trim().parse().unwrap_or(1024);
+				let height: u32 = h.trim().parse().unwrap_or(768);
+				match client.resize_desktop(width, height) {
+					Ok(()) => println!("    已请求 {width}×{height}"),
+					Err(error) => println!("    改分辨率失败：{error}"),
+				}
+				// 给服务端时间重排并出首帧
+				let deadline = Instant::now() + Duration::from_millis(2500);
+				while Instant::now() < deadline {
+					let _ = client.pump(100);
 				}
 			},
 			"shot" => {
