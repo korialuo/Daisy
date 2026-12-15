@@ -62,6 +62,7 @@ mod sftp_session;
 mod store;
 mod terminal;
 mod theme;
+mod update;
 mod views;
 
 use connect::ProbeOutcome;
@@ -73,7 +74,7 @@ use views::host_list::{HostListAction, HostListState};
 use views::proxy_form::{ProxyFormInput, ProxyFormOutcome, ProxyFormState};
 use views::proxy_list::{ProxyListAction, ProxyListState};
 use views::rdp_view::RdpAction;
-use views::settings::{self, SettingsOutcome};
+use views::settings::{self, SettingsOutcome, UpdateView};
 use views::toast::ToastState;
 
 /// 烟雾测试时长所在的环境变量名。
@@ -240,6 +241,10 @@ fn main() -> eframe::Result {
 	// 我们自己的回调日志只能证明「回调有没有被调用」。
 	// 数据目录先解析：FreeRDP 的日志要落到应用日志目录里
 	let paths = resolve_paths();
+	// 自我更新：清掉上次替换留下的旧 exe；若是更新器拉起的新进程，先等旧进程退出
+	// （这样新实例开库时旧实例已经收尾，不会两个实例抢同一个数据库）
+	update::cleanup_previous();
+	update::wait_for_previous_from_env();
 	let freerdp_log = configure_freerdp_logging(&paths.log_dir());
 	let logging = match Logging::init(&paths, DEFAULT_LOG_LEVEL) {
 		Ok(logging) => Some(logging),
@@ -601,6 +606,19 @@ struct DaisyApp {
 	/// 关闭看门狗是否已经启动。同时也是「正在关闭」标志：为真时 `ui()`
 	/// 直接返回，不再渲染远程桌面。
 	close_watchdog_started: bool,
+	/// 自我更新器（后台线程 + 通道）。
+	updater: update::Updater,
+	/// 更新流程当前阶段，界面据此画状态栏和设置页。
+	update_phase: update::Phase,
+	/// 这轮更新操作是不是用户主动点的。
+	///
+	/// 主动操作失败要弹提示；启动后的自动检查失败保持安静——国内网络访问
+	/// GitHub 不通是常态，不该每次启动都糊一条红字。
+	update_interactive: bool,
+	/// 文件已替换完，下一帧请求正常关窗，把位置让给新进程。
+	update_relaunch: bool,
+	/// 启动后延迟自动检查的时刻；`None` 表示已经检查过（或不再需要查）。
+	update_auto_at: Option<Instant>,
 	/// 日志句柄。持有写盘守卫与级别热替换句柄。
 	///
 	/// **必须声明在结构体最后**：Rust 的字段 drop 顺序＝声明顺序，而关闭
@@ -613,6 +631,7 @@ struct DaisyApp {
 
 impl DaisyApp {
 	fn new(smoke_after: Option<Duration>, paths: AppPaths, logging: Option<Logging>) -> Self {
+		let updater = update::Updater::new(paths.base().to_path_buf());
 		Self {
 			smoke_deadline: smoke_after.map(|after| Instant::now() + after),
 			store: None,
@@ -654,6 +673,11 @@ impl DaisyApp {
 			smoke_fonts: smoke_font_switches(),
 			appearance_pending: false,
 			close_watchdog_started: false,
+			updater,
+			update_phase: update::Phase::Idle,
+			update_interactive: false,
+			update_relaunch: false,
+			update_auto_at: None,
 		}
 	}
 
@@ -785,6 +809,18 @@ impl DaisyApp {
 					_ => tracing::warn!("无法识别的 DAISY_SMOKE_OPEN：{what}"),
 				}
 			}
+		}
+
+		// 自我更新：启动几秒后才查（缓存 12 小时内不联网）。
+		// 无人值守（有烟雾截止时间）时不查——测试不需要网络，也不该被
+		// GitHub 的响应时间影响截图时机。
+		if self.smoke_deadline.is_none() {
+			self.update_auto_at = Some(Instant::now() + update::AUTO_CHECK_DELAY);
+		}
+		// 无人值守验证钩子：启动即检查一次更新（与设置页「检查更新」同一条路）
+		if std::env::var("DAISY_SMOKE_UPDATE").is_ok() {
+			tracing::info!("更新检查钩子：立即检查");
+			self.check_update();
 		}
 	}
 
@@ -1034,6 +1070,137 @@ impl DaisyApp {
 	/// 弹一条错误提示（红色描边，比普通提示醒目）。
 	fn toast_error(&mut self, message: impl Into<String>) {
 		self.toasts.error(message);
+	}
+
+	// ---- 自我更新 ----
+
+	/// 设置页「关于」要显示的更新状态（只读借用当前阶段）。
+	///
+	/// 做成不拿 `self` 的关联函数：调用处还要 `&mut self.config`，
+	/// 只借 `update_phase` 这一个字段才不会撞借用检查。
+	fn update_view(phase: &update::Phase) -> UpdateView<'_> {
+		match phase {
+			update::Phase::Idle => UpdateView::Idle,
+			update::Phase::Checking => UpdateView::Checking,
+			update::Phase::UpToDate => UpdateView::UpToDate,
+			update::Phase::Available(release) => UpdateView::Available {
+				version: &release.version,
+				notes: &release.notes,
+			},
+			update::Phase::Downloading {
+				version,
+				done,
+				total,
+			} => UpdateView::Downloading {
+				version,
+				done: *done,
+				total: *total,
+			},
+			update::Phase::Ready(release) => UpdateView::Ready {
+				version: &release.version,
+			},
+			update::Phase::Installing => UpdateView::Installing,
+			update::Phase::Failed(message) => UpdateView::Failed { message },
+		}
+	}
+
+	/// 查一次最新版本（用户点的；自动检查走 [`Self::poll_updates`]）。
+	fn check_update(&mut self) {
+		self.update_interactive = true;
+		self.update_phase = update::Phase::Checking;
+		self.updater.check();
+	}
+
+	/// 开始下载已发现的新版本。
+	fn download_update(&mut self) {
+		let update::Phase::Available(release) = &self.update_phase else {
+			return;
+		};
+		self.update_interactive = true;
+		self.update_phase = update::Phase::Downloading {
+			version: release.version.clone(),
+			done: 0,
+			total: release.asset.size,
+		};
+		self.updater.download();
+	}
+
+	/// 用下好的包替换程序并重启。
+	fn install_update(&mut self) {
+		self.update_interactive = true;
+		self.update_phase = update::Phase::Installing;
+		self.updater.install();
+	}
+
+	/// 每帧：自动检查计时、收更新事件、需要时请求关窗让新进程接管。
+	fn poll_updates(&mut self, ctx: &egui::Context) {
+		if let Some(at) = self.update_auto_at {
+			if Instant::now() >= at {
+				self.update_auto_at = None;
+				if update::cache_is_fresh(self.paths.base(), update::now_secs()) {
+					tracing::info!("[更新] 缓存未过期，跳过自动检查");
+				} else {
+					tracing::info!("[更新] 自动检查最新版本");
+					self.updater.check();
+				}
+			} else {
+				ctx.request_repaint_after(Duration::from_millis(200));
+			}
+		}
+
+		for event in self.updater.drain() {
+			match event {
+				update::Event::Checking => self.update_phase = update::Phase::Checking,
+				update::Event::UpToDate => self.update_phase = update::Phase::UpToDate,
+				update::Event::Available(release) => {
+					self.update_phase = update::Phase::Available(release);
+				},
+				update::Event::Progress { done, total } => {
+					let version = match &self.update_phase {
+						update::Phase::Downloading { version, .. } => version.clone(),
+						_ => String::new(),
+					};
+					self.update_phase = update::Phase::Downloading {
+						version,
+						done,
+						total,
+					};
+				},
+				update::Event::Ready(release) => {
+					self.toast(format!("新版本 v{} 已就绪，重启后生效", release.version));
+					self.update_phase = update::Phase::Ready(release);
+				},
+				update::Event::Installing => self.update_phase = update::Phase::Installing,
+				update::Event::Installed => {
+					tracing::info!("[更新] 安装完成，请求关闭旧窗口");
+					self.update_relaunch = true;
+				},
+				update::Event::Failed(message) => {
+					let interactive = self.update_interactive;
+					self.update_phase = update::Phase::Failed(message.clone());
+					if interactive {
+						self.toast_error(format!("更新失败：{message}"));
+					}
+				},
+			}
+		}
+
+		if self.update_relaunch {
+			self.update_relaunch = false;
+			self.toast("正在重启以完成更新…");
+			// 走正常关窗流程：各会话收尾后进程退出，更新器拉起的壳再开新版本
+			ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+		}
+
+		// 无人值守验证：`DAISY_SMOKE_UPDATE=full` 时自动走完「发现 → 下载 → 替换」
+		// （点按钮没法脚本化，只能让应用自己点）
+		if std::env::var("DAISY_SMOKE_UPDATE").ok().as_deref() == Some("full") {
+			match self.update_phase {
+				update::Phase::Available(_) => self.download_update(),
+				update::Phase::Ready(_) => self.install_update(),
+				_ => {},
+			}
+		}
 	}
 
 	/// 处理侧边栏（主机页）动作。
@@ -1598,6 +1765,8 @@ impl eframe::App for DaisyApp {
 				std::process::exit(0);
 			});
 		}
+		// 自我更新：排队 / 收事件 / 必要时关窗重启。与绘制无关，放 logic 里
+		self.poll_updates(ctx);
 		// 淡出要靠连续重绘驱动——事件循环睡着了提示会卡在最后一帧
 		if self.toasts.is_active() {
 			ctx.request_repaint_after(Duration::from_millis(50));
@@ -1774,6 +1943,36 @@ impl eframe::App for DaisyApp {
 						// 设置不是高频操作，放进状态栏比占着侧边栏顶格好
 						if design::ghost_button(ui, "设置").clicked() {
 							self.settings_open = true;
+						}
+						// 更新入口：只在「发现新版本 / 下载中 / 已就绪 / 正在安装」
+						// 时才出现，平时状态栏保持原样
+						ui.add_space(design::GAP_XS);
+						let update_prompt = match &self.update_phase {
+							update::Phase::Available(release) => {
+								Some((true, format!("更新到 v{}", release.version)))
+							},
+							update::Phase::Ready(release) => {
+								Some((true, format!("重启更新 v{}", release.version)))
+							},
+							update::Phase::Downloading { done, total, .. } => Some((
+								false,
+								format!("下载更新 {}", update::progress_text(*done, *total)),
+							)),
+							update::Phase::Installing => Some((false, "正在安装更新…".to_string())),
+							_ => None,
+						};
+						if let Some((clickable, label)) = update_prompt {
+							if clickable {
+								if design::ghost_button(ui, &label).clicked() {
+									if matches!(self.update_phase, update::Phase::Ready(_)) {
+										self.install_update();
+									} else {
+										self.download_update();
+									}
+								}
+							} else {
+								design::caption(ui, label, tokens.text_muted);
+							}
 						}
 					});
 				});
@@ -2103,7 +2302,13 @@ impl eframe::App for DaisyApp {
 
 		// ---- 设置窗口 ----
 		if self.settings_open {
-			match settings::ui(ui.ctx(), &mut self.config, &self.paths.log_dir()) {
+			let update_view = Self::update_view(&self.update_phase);
+			match settings::ui(
+				ui.ctx(),
+				&mut self.config,
+				&self.paths.log_dir(),
+				&update_view,
+			) {
 				SettingsOutcome::Open => {},
 				SettingsOutcome::Closed => self.settings_open = false,
 				SettingsOutcome::OpenLogDir => {
@@ -2111,6 +2316,9 @@ impl eframe::App for DaisyApp {
 						self.toast_error(error.to_string());
 					}
 				},
+				SettingsOutcome::CheckUpdate => self.check_update(),
+				SettingsOutcome::DownloadUpdate => self.download_update(),
+				SettingsOutcome::InstallUpdate => self.install_update(),
 			}
 		}
 

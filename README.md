@@ -35,6 +35,7 @@
 | RDP：分辨率动态调整（跟随窗口 / 固定档，按主机记忆） | ✅ |
 | RDP：内容放大倍数（100%–500%，独立于分辨率，按主机记忆） | ✅ |
 | RDP：状态栏链路读数（实测带宽 + 实际帧率；RTT 恒为 0，不显示） | ✅ |
+| 自动更新：启动后后台检查 GitHub Release，设置页 / 状态栏一键下载、校验 sha256、替换并重启 | ✅ |
 | Windows 适配 | ✅ 已在真实 Windows 10 上构建运行（x64，静态链接 `+crt-static`） |
 
 ## 构建
@@ -156,6 +157,8 @@ Windows 用 DPAPI（真随机的密钥，绑定当前 Windows 用户）。这条
 | `DAISY_SMOKE_RDP_DETACH` | 出图后自动把画面独立到单独窗口，用于核对弹窗与全屏 |
 | `DAISY_SMOKE_RDP_KEY` | 会话出图后注入输入：`win+r` 发按键、`move:x,y` 把指针移到指定桌面坐标（用于验证光标位置） |
 | `DAISY_SMOKE_OPEN` | 启动即打开某个窗口：`settings` / `new-host` / `new-proxy` / `edit-host:<名称>`。用于无人值守核对窗口布局 |
+| `DAISY_SMOKE_UPDATE` | 启动即检查一次更新；取 `full` 时自动走完「发现 → 下载 → 替换 → 重启」 |
+| `DAISY_UPDATE_API` | 覆盖更新检查地址（指向本地假 release 服务，端到端验证自动更新用） |
 | `DAISY_SEED_PASSWORD` | `seed_host` 示例读口令用（口令不进命令行，避免被 `ps` 看到） |
 
 还有一批只用于验收的钩子（RDP 分辨率 / DPI / 缩放 / 粘贴 / 确认，SFTP 自动下载，

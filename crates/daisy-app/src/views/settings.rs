@@ -174,12 +174,64 @@ pub enum SettingsOutcome {
 	/// 做成动作而不是直接 `Command::spawn`：视图不碰外部程序，
 	/// 失败提示也归应用层统一弹。
 	OpenLogDir,
+	/// 请求检查更新。
+	CheckUpdate,
+	/// 请求下载已发现的新版本。
+	DownloadUpdate,
+	/// 请求用已下载好的新版本替换并重启。
+	InstallUpdate,
+}
+
+/// 设置页「关于」里显示的更新状态（视图层只读）。
+///
+/// 与 `update::Phase` 分开：视图不依赖更新器的内部类型，只认这几种展示形态。
+pub enum UpdateView<'a> {
+	Idle,
+	Checking,
+	UpToDate,
+	Available {
+		version: &'a str,
+		notes: &'a str,
+	},
+	Downloading {
+		version: &'a str,
+		done: u64,
+		total: u64,
+	},
+	Ready {
+		version: &'a str,
+	},
+	Installing,
+	Failed {
+		message: &'a str,
+	},
+}
+
+/// 发布说明节选：最多 400 字，超出截断加省略号。
+fn release_notes_excerpt(notes: &str) -> String {
+	const MAX: usize = 400;
+	let trimmed = notes.trim();
+	if trimmed.chars().count() <= MAX {
+		trimmed.to_string()
+	} else {
+		let mut out: String = trimmed.chars().take(MAX).collect();
+		out.push('…');
+		out
+	}
 }
 
 /// 画设置窗口。
-pub fn ui(ctx: &egui::Context, config: &mut AppConfig, log_dir: &Path) -> SettingsOutcome {
+pub fn ui(
+	ctx: &egui::Context,
+	config: &mut AppConfig,
+	log_dir: &Path,
+	update: &UpdateView<'_>,
+) -> SettingsOutcome {
 	let mut open = true;
 	let mut open_log_dir = false;
+	let mut check_update = false;
+	let mut download_update = false;
+	let mut install_update = false;
 	super::dialog(ctx, "设置", [420.0, 745.0], &mut open, |ui| {
 		egui::ScrollArea::vertical().show(ui, |ui| {
 			ui.spacing_mut().item_spacing.y = super::ROW_GAP;
@@ -325,11 +377,101 @@ pub fn ui(ctx: &egui::Context, config: &mut AppConfig, log_dir: &Path) -> Settin
 			});
 			super::hint(ui, "每日滚动，保留最近 7 天。");
 			super::hint(ui, &log_dir.display().to_string());
+
+			super::section(ui, "关于");
+
+			super::field_ui(ui, "版本", |ui| {
+				ui.label(format!("v{}", daisy_core::APP_VERSION));
+			});
+
+			// 更新状态 + 对应操作：同一时刻只给一个主操作，
+			// 其余阶段显示进度文字或只读说明
+			match update {
+				UpdateView::Idle => {
+					super::field_ui(ui, "更新", |ui| {
+						check_update = ui.button("检查更新").clicked();
+					});
+					super::hint(
+						ui,
+						"通过 GitHub Release 检查并安装新版本；启动后也会在后台自动检查一次。",
+					);
+				},
+				UpdateView::Checking => {
+					super::field_ui(ui, "更新", |ui| {
+						ui.spinner();
+						ui.label("正在检查…");
+					});
+				},
+				UpdateView::UpToDate => {
+					super::field_ui(ui, "更新", |ui| {
+						check_update = ui.button("重新检查").clicked();
+						ui.label("已是最新版本");
+					});
+				},
+				UpdateView::Available { version, notes } => {
+					super::field_ui(ui, "更新", |ui| {
+						download_update = ui.button("下载更新").clicked();
+						ui.label(format!("发现新版本 v{version}"));
+					});
+					if !notes.is_empty() {
+						super::hint(ui, &release_notes_excerpt(notes));
+					}
+					super::hint(
+						ui,
+						"下载完成后按 release 提供的 sha256 校验；装不装、何时重启由你决定。",
+					);
+				},
+				UpdateView::Downloading {
+					version,
+					done,
+					total,
+				} => {
+					super::field_ui(ui, "更新", |ui| {
+						ui.spinner();
+						ui.label(format!(
+							"正在下载 v{version}… {}",
+							crate::update::progress_text(*done, *total)
+						));
+					});
+				},
+				UpdateView::Ready { version } => {
+					super::field_ui(ui, "更新", |ui| {
+						install_update = ui.button("重启并更新").clicked();
+						ui.label(format!("v{version} 已下载并校验"));
+					});
+					super::hint(
+						ui,
+						"会关闭当前窗口并重新打开新版本；进行中的终端 / RDP 会话会被断开。",
+					);
+				},
+				UpdateView::Installing => {
+					super::field_ui(ui, "更新", |ui| {
+						ui.spinner();
+						ui.label("正在替换程序文件…");
+					});
+				},
+				UpdateView::Failed { message } => {
+					super::field_ui(ui, "更新", |ui| {
+						check_update = ui.button("重新检查").clicked();
+						ui.label("更新失败");
+					});
+					super::hint(ui, message);
+				},
+			}
 		});
 	});
 
 	if open_log_dir {
 		return SettingsOutcome::OpenLogDir;
+	}
+	if check_update {
+		return SettingsOutcome::CheckUpdate;
+	}
+	if download_update {
+		return SettingsOutcome::DownloadUpdate;
+	}
+	if install_update {
+		return SettingsOutcome::InstallUpdate;
 	}
 	if open {
 		SettingsOutcome::Open

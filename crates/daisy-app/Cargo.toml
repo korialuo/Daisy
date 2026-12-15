@@ -29,6 +29,15 @@ tracing.workspace = true
 zeroize.workspace = true
 arboard = "3.6.1"
 
+# 自我更新（update.rs）：GitHub Release 的 HTTPS 读取与下载，以及 Windows
+# 侧解 zip。TLS 走系统栈（macOS Security.framework / Windows SChannel），
+# 不引 OpenSSL——Windows 的 `+crt-static` 构建不该被它拖下水；也不用
+# ureq 默认的 rustls（那会带进 aws-lc-rs，Windows 要 NASM）。
+ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+serde_json.workspace = true
+sha2.workspace = true
+
 # RDP 文件剪贴板（S10）：NSPasteboard 的文件 URL 读写。
 # 只用 msg_send/sel/class 这几个运行时原语，不引入庞大的生成绑定
 # （objc2-app-kit 的 feature 会拖进整套 AppKit 绑定）。
