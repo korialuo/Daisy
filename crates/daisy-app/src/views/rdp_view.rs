@@ -47,8 +47,12 @@ const SMOKE_DETACH_ENV: &str = "DAISY_SMOKE_RDP_DETACH";
 
 /// 画面刷新时请求重绘的间隔。
 ///
-/// 帧到达发生在 RDP 线程，UI 不主动重绘就收不到——按约 60fps 轮询。
-const REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+/// 帧到达发生在 RDP 线程，UI 不主动重绘就收不到；本地绘制的远端光标也
+/// 跟着这个节拍走。间隔跟随显示器刷新率（60Hz ≈ 16.7ms、120Hz ≈ 8.3ms），
+/// 高刷屏不再被硬编码的 60fps 限死。
+fn repaint_interval() -> Duration {
+	crate::display_refresh::frame_interval()
+}
 
 /// 帧率统计窗口。
 ///
@@ -1304,7 +1308,7 @@ impl RdpView {
 					self.acknowledge_end(reason, ever_live);
 				}
 				// 告知框等着人点，必须持续重绘
-				ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+				ui.ctx().request_repaint_after(repaint_interval());
 			}
 		} else if matches!(self.state, ViewState::Connecting) {
 			ui.vertical_centered(|ui| {
@@ -1315,7 +1319,7 @@ impl RdpView {
 			});
 			// 连接结果由会话线程送来，不续帧就只能等用户碰鼠标
 			// （Spinner 自己也会要帧，但不该指望控件内部实现）
-			ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+			ui.ctx().request_repaint_after(repaint_interval());
 		} else {
 			self.scale_toolbar(ui);
 			self.resolution_toolbar(ui);
@@ -1336,7 +1340,7 @@ impl RdpView {
 				self.paint_frame(ui, true);
 			}
 			// 帧在别的线程到达，不续帧就看不到更新
-			ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+			ui.ctx().request_repaint_after(repaint_interval());
 		}
 
 		// **本机光标的最后一句话由这里说**：egui 的 `set_cursor_icon`
@@ -1414,7 +1418,7 @@ impl RdpView {
 			if self.hide_local_cursor {
 				ui.ctx().set_cursor_icon(egui::CursorIcon::None);
 			}
-			ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+			ui.ctx().request_repaint_after(repaint_interval());
 		});
 
 		if closed {
@@ -2846,6 +2850,8 @@ impl RdpView {
 						ui.painter()
 							.image(texture, rect, full_uv(), egui::Color32::WHITE);
 						if interactive {
+							// 必须先更新本帧指针坐标再画光标，否则光标永远慢一帧
+							self.track_pointer(ui, &response, rect);
 							self.draw_cursor(ui, rect);
 							self.input(ui, &response, rect);
 						}
@@ -2859,6 +2865,8 @@ impl RdpView {
 				ui.painter()
 					.image(texture, image_rect, full_uv(), egui::Color32::WHITE);
 				if interactive {
+					// 同上：本帧最新指针先写进 last_pointer，再画
+					self.track_pointer(ui, &response, image_rect);
 					self.draw_cursor(ui, image_rect);
 					self.input(ui, &response, image_rect);
 				}
@@ -2932,14 +2940,12 @@ impl RdpView {
 		self.hide_local_cursor = true;
 	}
 
-	/// 把 egui 的键鼠事件翻译成 [`InputEvent`] 发给会话线程。
-	fn input(&mut self, ui: &egui::Ui, response: &egui::Response, image_rect: egui::Rect) {
-		// 点一下就把键盘焦点拿过来，之后按键才归远端
-		if response.clicked() || response.drag_started() {
-			response.request_focus();
-		}
-
-		// ---- 指针移动（不需要焦点：鼠标划过就该动）----
+	/// 追踪本帧指针位置：更新 [`Self::last_pointer`] 并转发 `PointerMove`。
+	///
+	/// 必须在 `draw_cursor` 之前调用：远端光标是本地按 `last_pointer` 画的，
+	/// 放到后面的 `input()` 里更新会让光标永远落后一帧（快速移动时发涩）。
+	fn track_pointer(&mut self, ui: &egui::Ui, response: &egui::Response, image_rect: egui::Rect) {
+		// 不需要焦点：鼠标划过就该动
 		if (response.hovered() || response.is_pointer_button_down_on())
 			&& let Some(pos) = ui.ctx().pointer_latest_pos()
 			&& let Some(coord) = desktop_pos(image_rect, self.frame_size, pos)
@@ -2950,6 +2956,14 @@ impl RdpView {
 				x: coord.0,
 				y: coord.1,
 			});
+		}
+	}
+
+	/// 把 egui 的键鼠事件翻译成 [`InputEvent`] 发给会话线程。
+	fn input(&mut self, ui: &egui::Ui, response: &egui::Response, image_rect: egui::Rect) {
+		// 点一下就把键盘焦点拿过来，之后按键才归远端
+		if response.clicked() || response.drag_started() {
+			response.request_focus();
 		}
 
 		// **剪贴板快捷键不受焦点门控约束。**
@@ -5049,6 +5063,114 @@ mod tests {
 			output.platform_output.cursor_icon,
 			egui::CursorIcon::None,
 			"指针在画面上（弹层之外）时远端光标照常接管"
+		);
+	}
+
+	/// 本地绘制的远端光标必须贴着**本帧**指针位置，不能慢一帧。
+	///
+	/// 旧顺序是 `draw_cursor` 在前、`input` 在后：光标用的是上一帧的
+	/// `last_pointer`，快速移动时肉眼可见拖滞。
+	#[test]
+	fn cursor_is_painted_at_the_current_pointer_without_a_frame_lag() {
+		fn find_mesh_bounds(
+			shape: &egui::epaint::Shape,
+			texture: egui::TextureId,
+		) -> Option<egui::Rect> {
+			use egui::epaint::Shape;
+			match shape {
+				Shape::Mesh(mesh) if mesh.texture_id == texture => {
+					let mut rect = egui::Rect::NOTHING;
+					for vertex in &mesh.vertices {
+						rect.extend_with(vertex.pos);
+					}
+					Some(rect)
+				},
+				Shape::Vec(shapes) => shapes
+					.iter()
+					.filter_map(|shape| find_mesh_bounds(shape, texture))
+					.reduce(|a, b| a.union(b)),
+				_ => None,
+			}
+		}
+
+		let ctx = egui::Context::default();
+		let mut params = ConnectionParams::new("127.0.0.1", "daisy", "x");
+		params.port = 1;
+		let mut view = RdpView::new(
+			"光标".to_string(),
+			params,
+			None,
+			daisy_core::model::DisplaySettings::default(),
+			None,
+		);
+
+		let image = egui::ColorImage::new([64, 64], vec![egui::Color32::RED; 64 * 64]);
+		view.texture = Some(ctx.load_texture(
+			"daisy-test-frame",
+			image.clone(),
+			egui::TextureOptions::NEAREST,
+		));
+		let cursor_texture =
+			ctx.load_texture("daisy-test-cursor", image, egui::TextureOptions::NEAREST);
+		let cursor_id = cursor_texture.id();
+		view.cursor_texture = Some(cursor_texture);
+		view.frame_size = [64, 64];
+		view.cursor_px = [16, 16];
+		view.cursor_hotspot = [0, 0];
+		// 上一帧留下的旧坐标：本帧指针在屏幕正中，若光标仍按旧坐标画就会偏掉
+		view.last_pointer = Some((4, 4));
+
+		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+		// 第一帧指针在旧位置（画面内），把布局状态建立起来
+		let old_pointer = egui::pos2(300.0, 300.0);
+		let mut first_input = egui::RawInput {
+			screen_rect: Some(screen),
+			focused: true,
+			..Default::default()
+		};
+		first_input
+			.events
+			.push(egui::Event::PointerMoved(old_pointer));
+		let mut first = ctx.run_ui(first_input.clone(), |ui| {
+			view.paint_frame(ui, true);
+		});
+		first.textures_delta.clear();
+		// 第一帧只负责初始化布局/指针状态，再喂一帧相同的指针位置让它落进 last_pointer
+		let mut settle = ctx.run_ui(first_input, |ui| {
+			view.paint_frame(ui, true);
+		});
+		settle.textures_delta.clear();
+		assert!(
+			view.last_pointer != Some((4, 4)),
+			"指针进入画面后 last_pointer 应更新"
+		);
+		let remembered = view.last_pointer;
+
+		// 第二帧指针换到新位置：同一帧里画出来的光标必须已经在新位置
+		let pointer = egui::pos2(500.0, 400.0);
+		let mut second_input = egui::RawInput {
+			screen_rect: Some(screen),
+			focused: true,
+			..Default::default()
+		};
+		second_input.events.push(egui::Event::PointerMoved(pointer));
+		let mut second = ctx.run_ui(second_input, |ui| {
+			view.paint_frame(ui, true);
+		});
+		second.textures_delta.clear();
+		assert_ne!(view.last_pointer, remembered, "第二帧应更新成新的桌面坐标");
+
+		let bounds = second
+			.shapes
+			.iter()
+			.filter_map(|clipped| find_mesh_bounds(&clipped.shape, cursor_id))
+			.reduce(|a, b| a.union(b))
+			.expect("本帧应画出远端光标");
+		// 桌面坐标按整像素取整（1 个桌面像素 = 600/64 ≈ 9.4 逻辑点），
+		// 所以允许一个桌面像素的量化误差；旧顺序会偏出两百多点。
+		assert!(
+			(bounds.min.x - pointer.x).abs() < 10.0 && (bounds.min.y - pointer.y).abs() < 10.0,
+			"光标热点应贴在本帧指针位置 {pointer:?}，实际矩形 {bounds:?}"
 		);
 	}
 

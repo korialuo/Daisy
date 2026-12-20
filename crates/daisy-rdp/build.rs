@@ -347,8 +347,13 @@ fn generate_bindings(manifest: &Path, prefix: &Path, out_dir: &Path) {
 		.allowlist_function("gdi_free")
 		.allowlist_function("gdi_resize")
 		.allowlist_function("gdi_resize_ex")
-		// 线程等待
+		// 线程等待 + 输入唤醒事件（WinPR 的跨平台事件句柄，
+		// 可以和 FreeRDP 自己的事件句柄一起交给 WaitForMultipleObjects）
 		.allowlist_function("WaitForMultipleObjects")
+		.allowlist_function("CreateEventA")
+		.allowlist_function("SetEvent")
+		.allowlist_function("ResetEvent")
+		.allowlist_function("CloseHandle")
 		// S8-63 排查：打开 FreeRDP 自己的 cliprdr 协议日志。
 		// Daisy 的回调日志只能证明「回调有没有被调用」，
 		// 而回调不触发时分不清「服务端没发」与「发了被 FreeRDP 丢弃」。

@@ -51,6 +51,7 @@ mod deferred_clipboard_mac;
 #[cfg(target_os = "windows")]
 mod deferred_clipboard_win;
 mod design;
+mod display_refresh;
 mod error;
 mod font_catalog;
 mod fonts;
@@ -270,6 +271,9 @@ fn main() -> eframe::Result {
 	);
 	tracing::info!("日志目录：{}", paths.log_dir().display());
 	tracing::info!("FreeRDP 日志：{}", freerdp_log.display());
+	// 探测并缓存主显示器刷新率：RDP 的推帧/重绘节奏跟着它走，
+	// 也顺手在启动日志里留下这个值，真机排查「为什么还是 60fps」时直接可查。
+	let _ = display_refresh::frame_interval();
 
 	// 窗口按**上次退出时的尺寸**打开。配置读不到或坏了就用默认尺寸——
 	// 一个手改坏的 config.toml 不该让窗口根本开不出来。

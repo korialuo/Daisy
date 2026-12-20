@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 
 use daisy_rdp::{
-	ConnectionParams, CursorSprite, InputEvent, NetStats, RdpClient, RgbaFrame, to_rgba,
+	ConnectionParams, CursorSprite, InputEvent, InputWaker, NetStats, RdpClient, RgbaFrame, to_rgba,
 };
 
 /// 事件泵单次等待时长（毫秒）。
@@ -34,15 +34,17 @@ use daisy_rdp::{
 /// 小一点让断开指令响应更及时，代价是空转时多几次系统调用。
 const PUMP_WAIT_MS: u32 = 30;
 
-/// 两次推帧之间的最小间隔（约 60fps）。
+/// 两次推帧之间的最小间隔：跟着显示器刷新率走（60Hz ≈ 16.7ms、120Hz ≈ 8.3ms）。
 ///
 /// 拖动窗口时服务端会连发多个 UPDATE PDU，`EndPaint` 每个 PDU 结束都触发
 /// 一次——立刻推就等于把「这一批里的中间状态」画给用户（窗口已到新位置、
 /// 旧位置还留着残影）。合并到一拍之后再推，中间态就没人看见。
-const FRAME_MIN_INTERVAL_MS: u32 = 16;
-/// [`FRAME_MIN_INTERVAL_MS`] 的 `Duration` 形式。
-const FRAME_MIN_INTERVAL: std::time::Duration =
-	std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS as u64);
+///
+/// 写死 16ms 会在高刷屏上把远端画面压到 60fps；改由 [`crate::display_refresh`]
+/// 按实际刷新率换算，60Hz 屏行为不变。
+fn frame_min_interval() -> std::time::Duration {
+	crate::display_refresh::frame_interval()
+}
 
 /// 一次粘贴要送进远端剪贴板的内容。
 enum PasteContent {
@@ -240,6 +242,9 @@ pub struct RdpSession {
 	/// （回调要能从 `autodetect->context` 里找到它），所以只能拿它的 `Arc`，
 	/// 不能由界面这边代建一份——两份的话回调写的和界面读的不是同一个。
 	net: Arc<std::sync::OnceLock<Arc<NetStats>>>,
+	/// 输入唤醒事件：每次往 `commands` 里塞东西后置位，叫醒阻塞在
+	/// `pump_with_wake` 里的会话线程，输入不必再等 30ms 超时。
+	wake: Option<Arc<InputWaker>>,
 	/// 线程句柄。`Drop` 时 join，确保 FreeRDP 上下文在正确的线程里释放。
 	join: Option<JoinHandle<()>>,
 }
@@ -299,6 +304,15 @@ impl RdpSession {
 		}
 		// u64::MAX 表示「还没收到过坐标」
 		let net = Arc::new(std::sync::OnceLock::new());
+		// 输入唤醒事件：建不出来不影响会话，只退回旧的定时等待
+		let wake = match InputWaker::new() {
+			Ok(waker) => Some(Arc::new(waker)),
+			Err(error) => {
+				tracing::warn!("[RDP] 输入唤醒事件创建失败，退回定时泵：{error}");
+				None
+			},
+		};
+		let wake_for_thread = wake.clone();
 
 		let join = std::thread::Builder::new()
 			.name("daisy-rdp-session".to_string())
@@ -316,6 +330,7 @@ impl RdpSession {
 						status_tx,
 						frame_tx,
 						&shared,
+						wake_for_thread,
 					);
 					// 会话线程退出（连接失败/断开/关闭）：唤醒所有挂在
 					// 延迟渲染 read_chunk 上的 COM/AppKit 线程，绝不留
@@ -332,6 +347,7 @@ impl RdpSession {
 			cursors,
 			clipboard,
 			net,
+			wake,
 			join: Some(join),
 		}
 	}
@@ -456,7 +472,7 @@ impl RdpSession {
 	/// **不阻塞**：交给会话线程发。失败经 [`RdpStatus::ResizeFailed`] 回来。
 	pub fn resize(&self, width: u32, height: u32) {
 		// 通道断了也只是这条指令没人收，界面不需要为此做特殊处理
-		let _ = self.commands.send(Command::Resize { width, height });
+		let _ = self.dispatch(Command::Resize { width, height });
 	}
 
 	/// 服务端有没有主动广播过剪贴板变化（远端 → 本地方向是否可用）。
@@ -491,14 +507,10 @@ impl RdpSession {
 	///
 	/// 走同一条命令是为了保证顺序——见 [`Command::Paste`]。
 	pub fn paste(&self, text: String) {
-		if self
-			.commands
-			.send(Command::Paste {
-				content: PasteContent::Text(text),
-				announce: true,
-			})
-			.is_err()
-		{
+		if !self.dispatch(Command::Paste {
+			content: PasteContent::Text(text),
+			announce: true,
+		}) {
 			tracing::debug!("RDP 会话线程已退出，粘贴被丢弃");
 		}
 	}
@@ -507,21 +519,17 @@ impl RdpSession {
 	///
 	/// 用户在 Daisy 窗口里按 Cmd+V 时走这条——**文件不能当文本处理**。
 	pub fn paste_files(&self, files: Vec<daisy_rdp::LocalFile>, announce: bool) {
-		if self
-			.commands
-			.send(Command::Paste {
-				content: PasteContent::Files(files),
-				announce,
-			})
-			.is_err()
-		{
+		if !self.dispatch(Command::Paste {
+			content: PasteContent::Files(files),
+			announce,
+		}) {
 			tracing::debug!("RDP 会话线程已退出，文件粘贴被丢弃");
 		}
 	}
 
 	/// 请求断开。线程收尾后 `Drop` 里 join。
 	pub fn disconnect(&self) {
-		let _ = self.commands.send(Command::Disconnect);
+		let _ = self.dispatch(Command::Disconnect);
 	}
 
 	/// 注入一次键鼠输入。
@@ -530,10 +538,23 @@ impl RdpSession {
 	/// 等回执会把 UI 拖死。失败由会话线程记日志，会话结束则由状态通道
 	/// 统一告诉界面。
 	pub fn send_input(&self, event: InputEvent) {
-		if self.commands.send(Command::Input(event)).is_err() {
+		if !self.dispatch(Command::Input(event)) {
 			// 线程已经退出：界面可能还慢一帧才发现，属正常竞态
 			tracing::debug!("RDP 会话线程已退出，输入事件被丢弃");
 		}
+	}
+
+	/// 把指令送进会话线程并立刻叫醒它（唤醒事件置位）。
+	///
+	/// 返回 `false` 表示会话线程已退出。**唤醒必须在入队之后**：否则线程
+	/// 可能在指令入队前就被叫醒、空等一轮再错过这次通知（自动复位事件只有
+	/// 一次信号）。
+	fn dispatch(&self, command: Command) -> bool {
+		let sent = self.commands.send(command).is_ok();
+		if sent && let Some(wake) = &self.wake {
+			wake.wake();
+		}
+		sent
 	}
 }
 
@@ -623,6 +644,7 @@ fn run(
 	statuses: Sender<RdpStatus>,
 	frames: SyncSender<(u64, RgbaFrame)>,
 	shared: &Shared,
+	wake: Option<Arc<InputWaker>>,
 ) {
 	let mut client = match RdpClient::new() {
 		Ok(client) => client,
@@ -684,7 +706,7 @@ fn run(
 	// 压着待推的帧（帧合并，见主循环里的说明）
 	let mut pending_frame: Option<(u64, RgbaFrame)> = None;
 	// 上一次真正把帧交给界面的时刻
-	let mut last_push_at = std::time::Instant::now() - FRAME_MIN_INTERVAL;
+	let mut last_push_at = std::time::Instant::now() - frame_min_interval();
 	let mut last_cursor_seq = u64::MAX; // 与任何真实序号都不同，保证首次必推
 	// disp 通道是否已经连上（只回报一次）。
 	let mut display_ready = false;
@@ -888,13 +910,16 @@ fn run(
 			break;
 		}
 
-		// 帧要等一拍再推，见下面的「帧合并」；没有待推帧时按正常节奏等
+		// 帧要等一拍再推，见下面的「帧合并」；没有待推帧时按正常节奏等。
+		// 两者都会被输入唤醒事件提前打断（见 pump_with_wake）。
 		let pump_wait = if pending_frame.is_some() {
-			FRAME_MIN_INTERVAL_MS
+			u32::try_from(frame_min_interval().as_millis())
+				.unwrap_or(8)
+				.max(1)
 		} else {
 			PUMP_WAIT_MS
 		};
-		match client.pump(pump_wait) {
+		match client.pump_with_wake(pump_wait, wake.as_deref()) {
 			Ok(true) => {},
 			Ok(false) => {
 				let _ = statuses.send(RdpStatus::Ended("会话已结束".to_string()));
@@ -962,7 +987,7 @@ fn run(
 		// 距离上一次推帧够久了才把压着的那一帧交出去（上限约 60fps）。
 		// 没有这条，界面会被中间态刷得发抖；有这条，最坏只是迟到 16ms。
 		if let Some((seq, rgba)) = pending_frame.take() {
-			if last_push_at.elapsed() >= FRAME_MIN_INTERVAL {
+			if last_push_at.elapsed() >= frame_min_interval() {
 				if frames.try_send((seq, rgba)).is_err() {
 					tracing::debug!("画面帧被丢弃（UI 侧尚未取走上一帧）");
 				}

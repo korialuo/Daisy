@@ -562,6 +562,76 @@ fn ensure_winsock() -> Result<()> {
 	Ok(())
 }
 
+/// 输入唤醒事件：给会话线程的 `pump` 一个「有输入到了」的可等待句柄。
+///
+/// 会话线程平时阻塞在 `WaitForMultipleObjects` 上只等 FreeRDP 的网络句柄，
+/// UI 把输入塞进命令队列时它并不知情——只能等 30ms 超时或下一包网络数据，
+/// 鼠标移动因此被压成一簇一簇的。这里用 WinPR 的跨平台事件（macOS 是
+/// pipe/eventfd、Windows 是内核事件），把它和 FreeRDP 的句柄一起等：
+/// UI 侧入队后 `wake()`，会话线程立刻醒来消费队列。
+///
+/// 手动复位（manual reset = 1）：等方在 pump 里看到它后显式 `reset()`。
+/// WinPR 在 Unix 上**没有实现自动复位事件**（`CreateEventA` 会直接报
+/// `auto-reset events not yet implemented` 并建出个手动复位事件），所以
+/// 不能依赖自动复位——统一手动复位，两个平台行为一致。
+pub struct InputWaker {
+	handle: ffi::HANDLE,
+}
+
+// 事件句柄本身可跨线程安全使用（SetEvent 与 WaitFor* 并发是 Win32/WinPR 的契约）。
+unsafe impl Send for InputWaker {}
+unsafe impl Sync for InputWaker {}
+
+impl InputWaker {
+	/// 创建一个未触发（未唤醒）的手动复位事件。
+	///
+	/// 失败时调用方应按「没有唤醒」降级（退化为旧的定时等待），不要因此
+	/// 拒绝建立会话。
+	pub fn new() -> Result<Self> {
+		// SAFETY: 无名称、默认安全属性；manualReset=1、初始无信号。
+		let handle = unsafe { ffi::CreateEventA(ptr::null_mut(), 1, 0, ptr::null()) };
+		if handle.is_null() {
+			return Err(RdpError::Platform("创建输入唤醒事件失败".to_string()));
+		}
+		Ok(Self { handle })
+	}
+
+	/// 唤醒正在等待的会话线程（可在任意线程调用）。
+	pub fn wake(&self) {
+		// SAFETY: handle 由 Self 持有且有效。
+		unsafe {
+			ffi::SetEvent(self.handle);
+		}
+	}
+
+	/// 复位事件（只由等待方在消费掉唤醒信号后调用）。
+	///
+	/// 复位必须发生在外层 drain 命令队列之前：从「等返回」到「复位」之间
+	/// 新来的 `wake()` 虽然会被这次复位吞掉信号，但它的指令已经在队列里，
+	/// 紧接着的 drain 会一并消费，不会丢。
+	fn reset(&self) {
+		// SAFETY: handle 由 Self 持有且有效。
+		unsafe {
+			ffi::ResetEvent(self.handle);
+		}
+	}
+
+	/// 原始句柄，供 `pump_with_wake` 拼进等待集合。
+	fn raw(&self) -> ffi::HANDLE {
+		self.handle
+	}
+}
+
+impl Drop for InputWaker {
+	fn drop(&mut self) {
+		// SAFETY: handle 由 Self 独占持有；释放前不会再有等待者使用它——
+		// 会话线程持有自己的 Arc，最后一个持有者析构时等待早已结束。
+		unsafe {
+			ffi::CloseHandle(self.handle);
+		}
+	}
+}
+
 impl RdpClient {
 	/// 创建实例与 context。
 	///
@@ -1046,6 +1116,15 @@ impl RdpClient {
 	/// 阻塞最多 `wait_ms` 毫秒。返回 `true` 表示事件循环仍在运行，
 	/// `false` 表示会话已结束或出错。
 	pub fn pump(&self, wait_ms: u32) -> Result<bool> {
+		self.pump_with_wake(wait_ms, None)
+	}
+
+	/// 同 [`Self::pump`]，但额外等待一个输入唤醒事件：一旦 `wake` 触发就
+	/// 立刻返回（不等满 `wait_ms`），好让上层马上处理命令队列。
+	///
+	/// 这是修「鼠标移动发涩」的关键：会话线程原先阻塞在 FreeRDP 的网络句柄上，
+	/// UI 入队的 PointerMove 最多要等 `wait_ms`（30ms）才被发出。
+	pub fn pump_with_wake(&self, wait_ms: u32, wake: Option<&InputWaker>) -> Result<bool> {
 		// SAFETY: context 有效。
 		let context = unsafe { (*self.instance).context };
 		if context.is_null() {
@@ -1055,9 +1134,11 @@ impl RdpClient {
 		}
 
 		let mut handles = [ptr::null_mut::<std::ffi::c_void>(); MAXIMUM_WAIT_OBJECTS];
-		// SAFETY: handles 缓冲有效，count 为上限。
-		let count = unsafe {
-			ffi::freerdp_get_event_handles(context, handles.as_mut_ptr(), handles.len() as u32)
+		// 留一格给唤醒事件；Win32 的等待上限是 64 个句柄。
+		let max_freerdp = MAXIMUM_WAIT_OBJECTS - 1;
+		// SAFETY: handles 缓冲至少留了一格，max_freerdp 是可用容量。
+		let mut count = unsafe {
+			ffi::freerdp_get_event_handles(context, handles.as_mut_ptr(), max_freerdp as u32)
 		};
 
 		if count == 0 {
@@ -1065,6 +1146,13 @@ impl RdpClient {
 				reason: "无事件句柄".to_string(),
 			});
 		}
+
+		let wake_index = wake.map(|waker| {
+			let index = count;
+			handles[count as usize] = waker.raw();
+			count += 1;
+			index
+		});
 
 		// **一次叫醒把已就绪的数据榨干**，而不是处理一轮就回上层。
 		//
@@ -1090,6 +1178,15 @@ impl RdpClient {
 				return Err(RdpError::Disconnected {
 					reason: "等待事件失败".to_string(),
 				});
+			}
+			// 唤醒事件就绪：立刻回上层去 drain 输入队列，这一拍不处理网络。
+			// （若同时有 FreeRDP 句柄就绪，它的下标更小、wait_result 会先返回它，
+			// 那一轮照常处理网络，下一轮 0 等待再取走唤醒事件。）
+			if wake_index == Some(wait_result) {
+				if let Some(waker) = wake {
+					waker.reset();
+				}
+				break;
 			}
 			// WAIT_TIMEOUT = 0x102：这一拍没数据。第一拍超时也要检查一次
 			// （句柄集合可能漏报），之后就没什么可做的了。
@@ -2360,6 +2457,26 @@ mod tests {
 			)
 		};
 		assert_eq!(rc, 0, "PEM 载荷必须拒绝");
+	}
+
+	/// 输入唤醒事件：初始无信号、wake 后立刻唤醒等待、reset 后回到无信号。
+	#[test]
+	fn input_waker_wakes_wait_and_resets() {
+		let waker = InputWaker::new().expect("创建唤醒事件失败");
+		let handle = waker.raw();
+		// SAFETY: handle 有效且只等它一个。
+		let initial = unsafe { ffi::WaitForMultipleObjects(1, &handle, 0, 0) };
+		assert_eq!(initial, WAIT_TIMEOUT, "刚创建时不应有信号");
+
+		waker.wake();
+		// SAFETY: 同上，超时给足 1 秒避免慢机器误报。
+		let woken = unsafe { ffi::WaitForMultipleObjects(1, &handle, 0, 1000) };
+		assert_eq!(woken, 0, "wake 后等待应立即返回");
+
+		waker.reset();
+		// SAFETY: 同上。
+		let after = unsafe { ffi::WaitForMultipleObjects(1, &handle, 0, 0) };
+		assert_eq!(after, WAIT_TIMEOUT, "手动复位后应回到无信号");
 	}
 
 	/// 空指纹同理：不能因为「都为空」就判定一致。
