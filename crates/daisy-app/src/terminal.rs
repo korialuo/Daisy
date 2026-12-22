@@ -2182,6 +2182,47 @@ mod appearance_tests {
 		assert_eq!(before.cells.len(), after.cells.len(), "格子内容不该被改动");
 	}
 
+	#[test]
+	fn zmodem_progress_and_finish_feed_status_and_toasts() {
+		let ctx = egui::Context::default();
+		crate::fonts::install_fonts(&ctx, None, None);
+		frame(&ctx);
+		let mut view = TerminalView::attach(&ctx, Box::new(SilentLink), "假链路", SCROLLBACK)
+			.expect("挂载失败");
+
+		view.handle_control(LinkControlEvent::ZmodemProgress {
+			direction: ZmodemDirection::Receive,
+			name: "a.bin".to_string(),
+			transferred: 512,
+			total: Some(1024),
+		});
+		assert!(view.zmodem_active);
+		let status = view.zmodem_status.clone().expect("应有进度浮层");
+		assert!(
+			status.contains("a.bin") && status.contains("50%"),
+			"进度文案应包含文件名与百分比：{status}"
+		);
+
+		view.handle_control(LinkControlEvent::ZmodemFinished {
+			ok: true,
+			message: "ZMODEM 已接收 a.bin（1.0 KB）".to_string(),
+		});
+		assert!(!view.zmodem_active);
+		assert!(view.zmodem_status.is_none(), "结束后应收起浮层");
+		assert_eq!(
+			view.take_info_notice().as_deref(),
+			Some("ZMODEM 已接收 a.bin（1.0 KB）")
+		);
+		assert!(view.take_notice().is_none(), "成功不应走红色错误提示");
+
+		view.handle_control(LinkControlEvent::ZmodemFinished {
+			ok: false,
+			message: "ZMODEM 接收已取消".to_string(),
+		});
+		assert_eq!(view.take_notice().as_deref(), Some("ZMODEM 接收已取消"));
+		assert!(view.take_info_notice().is_none());
+	}
+
 	/// 测试里统一用的回滚行数：跟随库默认值，不另造数字。
 	const SCROLLBACK: usize = daisy_term::DEFAULT_SCROLLBACK;
 }
