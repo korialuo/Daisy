@@ -56,9 +56,6 @@ cargo build --release -p daisy-app
 工作区有多个 crate，`cargo build/run` 要带 `-p daisy-app`，否则 cargo 会报
 「could not determine which binary to run」。
 
-开发环境（工具链版本、target 清单、代理配置）的完整记录见
-[docs/DEVENV.md](docs/DEVENV.md)。
-
 ## 运行
 
 ```bash
@@ -79,8 +76,7 @@ Windows 侧没有安装包：`dist\Daisy-windows-x64\daisy.exe` 双击就能运�
 
 ### Windows（最低 Windows 10 x64）
 
-前置比 macOS 多几样（MSVC + CMake + vcpkg + Perl + NASM + LLVM），
-一页纸列全了：[docs/DEVENV-WINDOWS.md](docs/DEVENV-WINDOWS.md)。
+前置比 macOS 多几样（MSVC + CMake + vcpkg + Perl + NASM + LLVM）。
 
 ```powershell
 pwsh -File scripts\build-freerdp.ps1 -Clean   # 首次：FreeRDP 静态库（vcpkg 提供 OpenSSL/zlib）
@@ -92,7 +88,6 @@ pwsh -File scripts\build-windows.ps1          # → dist\Daisy-windows-x64\{dais
 双击即可运行。
 
 构建时**用 cmd 而不是 PowerShell**：PS 5.1 会把 cargo 的 stderr 当 ErrorRecord 中止。
-装机清单、验证命令与其它已知坑见 [docs/DEVENV-WINDOWS.md](docs/DEVENV-WINDOWS.md)。
 
 ## 质量门禁
 
@@ -123,7 +118,7 @@ GitHub Actions（`.github/workflows/ci.yml`）跑的就是上面这套：
 
 失败时会把完整日志推到 `ci-logs` 分支：公开仓库的 job 日志要授权才能下载，
 这个分支任何人都能直接看。注意 CI 只验证「能编译、测试通过」，
-**RDP / SSH 的真实链路仍需在真机上验**（见 `docs/ACCEPTANCE-*.md`）。
+**RDP / SSH 的真实链路仍需在真机上验**。
 
 ## 数据与日志
 
@@ -192,23 +187,6 @@ DAISY_DATA_DIR=/tmp/daisy-demo DAISY_SMOKE_MS=8000 cargo run -p daisy-app
 - **打包未做公证**：`scripts/build-macos.sh` 只做 ad-hoc 签名，本机与内部测试可用；
   对外分发需要 Developer ID 证书与公证流程。
 
-## 项目文档
-
-| 文档 | 内容 |
-| --- | --- |
-| [docs/DEVENV.md](docs/DEVENV.md) | macOS 开发环境记录（工具链版本、target 清单、代理配置） |
-| [docs/DEVENV-WINDOWS.md](docs/DEVENV-WINDOWS.md) | Windows 开发环境（工具清单、VS2019/2022 组件、验证命令、已知坑） |
-| [docs/SFTP.md](docs/SFTP.md) | 文件管理的交互约定与路径处理 |
-| [docs/UI-POLISH.md](docs/UI-POLISH.md) | 界面细节清单（间距、字重、浮层位置） |
-| [docs/PLATFORM-WINDOWS.md](docs/PLATFORM-WINDOWS.md) | Windows 平台适配记录 |
-
-验收记录（`docs/ACCEPTANCE-*.md`）保留了各阶段真机验证的原始日志与结论。
-
-> **关于文档里的地址**：凡是出现的主机地址都取自文档保留段——IPv4 用
-> `192.0.2.0/24`、`198.51.100.0/24`（RFC 5737）、IPv6 用 `2001:db8::/32`（RFC 3849），
-> 域名用 `example.com`，主机名与用户名是 `win-dev`、`dba` 这类代称。
-> 它们只用来描述拓扑关系，不对应任何真实机器；照抄不保证能连上。
-
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。
@@ -226,6 +204,5 @@ crates/
   daisy-app/      egui 界面、会话管理、视图（终端 / RDP / SFTP / 设置）
 assets/icons/     应用图标（由 scripts/make-icon.py 生成）
 scripts/          构建、打包、质量门禁、图标生成、dmg 布局
-docs/             开发环境、平台适配与验收记录
 vendor/           FreeRDP 源码与静态库（由 scripts/fetch-freerdp.sh 拉取，不入库）
 ```
