@@ -570,7 +570,7 @@ impl SessionManager {
 					)
 				};
 
-				let hit = tab_widget(ui, badge, &label, selected, index);
+				let hit = tab_widget(ui, badge, &label, selected, connected, index);
 
 				if hit.open_clicked {
 					to_select = Some(index);
@@ -923,8 +923,12 @@ fn plan_move(len: usize, active: usize, from: usize, to: usize) -> Option<(usize
 	Some((insert_at, new_active))
 }
 
-/// 标签的左内边距（文字起点）。
+/// 标签的左内边距（状态圆点起点）。
 const TAB_PAD_LEFT: f32 = 12.0;
+/// 最左侧的连接状态圆点直径。
+const TAB_STATUS_DOT: f32 = 6.0;
+/// 状态圆点与类型徽标/标题之间的间隙。
+const TAB_STATUS_GAP: f32 = 6.0;
 /// 类型徽标（`SSH` / `RDP` / `本地`）与标题之间的间隙。
 const TAB_BADGE_GAP: f32 = 6.0;
 /// 文字末尾到 × 图形的间隙。
@@ -966,8 +970,15 @@ struct TabHit {
 ///
 /// 改成自己管：`click_and_drag` 让 egui 等指针真的移动了再判定拖动，
 /// 拖动开始时把索引塞进拖拽载荷，落点由调用方画插入指示线。
-fn tab_widget(ui: &mut egui::Ui, badge: &str, label: &str, selected: bool, index: usize) -> TabHit {
-	let (rect, close_rect) = tab_item(ui, badge, label, selected);
+fn tab_widget(
+	ui: &mut egui::Ui,
+	badge: &str,
+	label: &str,
+	selected: bool,
+	connected: bool,
+	index: usize,
+) -> TabHit {
+	let (rect, close_rect) = tab_item(ui, badge, label, selected, connected);
 
 	let response = ui.interact(
 		rect,
@@ -1010,6 +1021,7 @@ fn tab_item(
 	badge: &str,
 	label: &str,
 	selected: bool,
+	connected: bool,
 ) -> (egui::Rect, egui::Rect) {
 	let tokens = design::tokens(ui.ctx());
 	let pointer = ui.ctx().pointer_interact_pos();
@@ -1022,12 +1034,18 @@ fn tab_item(
 	let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
 	let text_width = galley.size().x;
 
-	// 类型徽标：比标题小一号、更灰，读起来像标注而不是标题的一部分。
-	// 空徽标连间隙都不占，否则本地终端会凭空多出 6pt 左内边距。
+	// 类型徽标：比标题小一号，但用和主机列表一致的协议色（RDP 强调色 / SSH 成功色），
+	// 比原来的 text_faint 更亮、容易辨认；空徽标连间隙都不占，否则本地终端会凭空
+	// 多出 6pt 左内边距。
+	let badge_color = match badge {
+		"RDP" => tokens.accent_text,
+		"SSH" => tokens.success_text,
+		_ => tokens.text_faint,
+	};
 	let badge_galley = ui.painter().layout_no_wrap(
 		badge.to_owned(),
 		egui::FontId::proportional(design::FONT_XS),
-		tokens.text_faint,
+		badge_color,
 	);
 	let badge_width = if badge.is_empty() {
 		0.0
@@ -1035,10 +1053,13 @@ fn tab_item(
 		badge_galley.size().x + TAB_BADGE_GAP
 	};
 
+	let status_slot = TAB_STATUS_DOT + TAB_STATUS_GAP;
+	let content_left = TAB_PAD_LEFT + status_slot;
+
 	// 关闭键的位置**始终预留**：只在悬停时才展开宽度的话，
 	// 鼠标扫过整排标签时它们会左右跳动。
 	let width =
-		TAB_PAD_LEFT + badge_width + text_width + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH + TAB_PAD_RIGHT;
+		content_left + badge_width + text_width + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH + TAB_PAD_RIGHT;
 	let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
 
 	// 悬停用几何判定（指针在不在矩形里）：交互控件注册在拖拽源之后，
@@ -1050,14 +1071,14 @@ fn tab_item(
 	}
 
 	// 徽标与标题同一个基线：各自按自己的行框高度上移一半，墨迹才对得齐
-	let badge_pos = egui::pos2(rect.left() + TAB_PAD_LEFT, rect.center().y);
+	let badge_pos = egui::pos2(rect.left() + content_left, rect.center().y);
 	painter.galley(
 		badge_pos - egui::vec2(0.0, badge_galley.size().y * 0.5),
 		badge_galley.clone(),
-		tokens.text_faint,
+		badge_color,
 	);
 
-	let text_pos = egui::pos2(rect.left() + TAB_PAD_LEFT + badge_width, rect.center().y);
+	let text_pos = egui::pos2(rect.left() + content_left + badge_width, rect.center().y);
 	painter.galley(
 		text_pos - egui::vec2(0.0, galley.size().y * 0.5),
 		galley.clone(),
@@ -1070,9 +1091,24 @@ fn tab_item(
 	let ink = galley.mesh_bounds;
 	let ink_center_y = text_pos.y - galley.size().y * 0.5 + ink.center().y;
 
+	// 最左侧的连接状态圆点：连接中/已连接为绿色，断开/失败为红色。
+	let dot_center = egui::pos2(
+		rect.left() + TAB_PAD_LEFT + TAB_STATUS_DOT * 0.5,
+		ink_center_y,
+	);
+	painter.circle_filled(
+		dot_center,
+		TAB_STATUS_DOT * 0.5,
+		if connected {
+			tokens.success
+		} else {
+			tokens.danger
+		},
+	);
+
 	let close_center = egui::pos2(
 		rect.left()
-			+ TAB_PAD_LEFT
+			+ content_left
 			+ badge_width
 			+ text_width
 			+ TAB_CLOSE_GAP
@@ -1152,7 +1188,7 @@ mod tests {
 		let mut close = false;
 		let mut output = ctx.run_ui(raw_input(events), |ui| {
 			egui::Panel::top("tabs").show(ui, |ui| {
-				let hit = tab_widget(ui, "本地", "本地终端", false, 0);
+				let hit = tab_widget(ui, "本地", "本地终端", false, true, 0);
 				rect = hit.response.rect;
 				open = hit.open_clicked;
 				close = hit.close_clicked;
@@ -1243,8 +1279,8 @@ mod tests {
 	#[test]
 	fn close_hit_area_does_not_cover_the_label() {
 		let text = 60.0_f32;
-		// 标题起点在徽标之后，徽标宽度是「文字宽度 + 间隙」——这里取 24 当代表
-		let text_start = TAB_PAD_LEFT + 24.0;
+		// 标题起点在状态圆点 + 徽标之后，徽标宽度是「文字宽度 + 间隙」——这里取 24 当代表
+		let text_start = TAB_PAD_LEFT + TAB_STATUS_DOT + TAB_STATUS_GAP + 24.0;
 		let text_end = text_start + text;
 		let center = text_end + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH * 0.5;
 		let width = text_end + TAB_CLOSE_GAP + TAB_CLOSE_GLYPH + TAB_PAD_RIGHT;
@@ -1272,7 +1308,7 @@ mod tests {
 		let mut rect = egui::Rect::ZERO;
 		let mut output = ctx.run_ui(raw_input(Vec::new()), |ui| {
 			egui::Panel::top("tabs").show(ui, |ui| {
-				let hit = tab_widget(ui, badge, label, false, 0);
+				let hit = tab_widget(ui, badge, label, false, true, 0);
 				rect = hit.response.rect;
 			});
 		});
