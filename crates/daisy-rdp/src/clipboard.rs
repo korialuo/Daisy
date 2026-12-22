@@ -147,6 +147,13 @@ const CB_STREAM_FILECLIP_ENABLED: u32 = 0x0004;
 /// 所以锁来了不会拿不到东西。
 const CB_CAN_LOCK_CLIPDATA: u32 = 0x0010;
 
+/// `CB_FILECLIP_NO_FILE_PATHS`：宣告「文件剪贴板直接用文件流，不依赖文件路径」。
+///
+/// 不宣告这一位时，Windows rdpclip 复制 `.zip` 等压缩包只会广播
+/// `Preferred DropEffect`（没有 `FileGroupDescriptorW` / `FileContents`），
+/// 客户端完全收不到文件；宣告后才会稳定走文件流格式。
+const CB_FILECLIP_NO_FILE_PATHS: u32 = 0x0008;
+
 /// 文件内容的注册格式 ID。服务端按**名字**匹配注册格式，
 /// ID 值只要求自洽——MS-RDPECLIP 规范自己的示例就用 0xC0DE/0xC0DF。
 const FORMAT_FILE_GROUP_DESCRIPTOR_W: u32 = 0xC0DE;
@@ -1935,37 +1942,23 @@ unsafe extern "C" fn server_capabilities_trampoline(
 		);
 	}
 
-	// **回一份最小能力集：只宣告 `CB_USE_LONG_FORMAT_NAMES`。**
+	// **能力集只宣告真的实现的那几位：长格式名 + 文件流 + 锁 + 不依赖文件路径。**
 	//
-	// 这是第二十六轮定位到的根因，也是整条链路最关键的一处。
-	//
-	// 原实现把服务端给的能力集（`generalFlags = 0x3E`，含
-	// `CB_CAN_LOCK_CLIPDATA` / `CB_STREAM_FILECLIP_ENABLED` /
-	// `CB_HUGE_FILE_SUPPORT_ENABLED`）原样回声。看起来"协商双方都支持的功能"，
-	// 实际等于向服务端宣告：**我支持锁协议**。
-	// 于是服务端放弃 `CB_FORMAT_DATA_REQUEST`，改用 `CB_LOCK_CLIPDATA`
-	// 来跟我们交互——而锁本来只是「保留文件流数据」的通知，
-	// 服务端的取数请求根本不会再来，正向链路彻底静默。
-	//
-	// 真机对照实验（192.0.2.20，FreeRDP 协议日志）：
-	// - 回声 0x3E：每次上报格式列表后 5ms 内必收到一条 `CB_LOCK_CLIPDATA`，
-	//   此后 20 秒全静默，无广播、无取数请求，Windows 剪贴板始终为空。
-	// - 只宣告 0x02：服务端回一条 `CB_FORMAT_LIST_RESPONSE(OK)` 就安静，
-	//   不再发锁，回到规范的正规路径。
-	//
-	// FreeRDP 官方 macOS 客户端（`client/mac/Clipboard.m` 的
-	// `mac_cliprdr_send_client_capabilities`）正是这样：
-	// `version = CB_CAPS_VERSION_2`、`generalFlags = CB_USE_LONG_FORMAT_NAMES`，
-	// 一个多余的位都不宣告。
-	//
-	// 换句话说：**能力位不是"能宣称什么就宣称什么"，而是"真的实现了才宣称"。**
-	// 我们只做了纯文本双向，文件流 / 锁 / 巨型文件一个都没实现，
-	// 回声服务端的位等于主动邀请对方用我们没实现的机制。
+	// - 不能原样回声服务端的 0x3E：`CB_HUGE_FILE_SUPPORT_ENABLED`（0x20）意味着
+	//   >4GB 巨型文件支持，我们没有实现；早期回声全部能力位时 rdpclip 还会
+	//   改走锁路径、不再发 FormatDataRequest（第二十六轮教训）。
+	// - `CB_FILECLIP_NO_FILE_PATHS`（0x08）必须带上：不宣告时 Windows rdpclip
+	//   复制 `.zip` 等压缩包只广播一条 `Preferred DropEffect`，缺少
+	//   `FileGroupDescriptorW` / `FileContents`，客户端看不到文件；宣告后
+	//   文件 Clipboard 一律按文件流格式广播。
 	let mut set = GeneralCapabilitySet {
 		capability_set_type: CB_CAPSTYPE_GENERAL,
 		capability_set_length: 12,
 		version: CB_CAPS_VERSION_2,
-		general_flags: CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED | CB_CAN_LOCK_CLIPDATA,
+		general_flags: CB_USE_LONG_FORMAT_NAMES
+			| CB_STREAM_FILECLIP_ENABLED
+			| CB_CAN_LOCK_CLIPDATA
+			| CB_FILECLIP_NO_FILE_PATHS,
 	};
 	let reply = ffi::CLIPRDR_CAPABILITIES {
 		common: cliprdr_header(CB_CLIP_CAPS, 0, 4 + 12),
@@ -2068,16 +2061,21 @@ unsafe extern "C" fn server_format_list_trampoline(
 					.map(|format| RequestKind::Text(format.formatId))
 			})
 	};
+	// SAFETY: context 有效。
+	let context_ref = unsafe { &mut *context };
 	let Some(kind) = kind else {
 		tracing::info!(
 			"[剪贴板] 远端广播了剪贴板变化，但无文件/文本格式（共 {} 种）",
 			list.numFormats
 		);
+		// 即便格式都用不上也必须先回 FormatListResponse，否则 rdpclip 会卡在
+		// 等确认的状态，后续带文件格式的广播（例如复制某些 zip/快捷方式时
+		// Windows 先只给一个 Preferred DropEffect，随后才补 FileDrop）再也
+		// 发不过来。
+		let rc = respond_format_list(context_ref, true);
+		tracing::info!("[剪贴板] 已回应无可用格式的格式列表（rc={rc}）");
 		return CHANNEL_RC_OK;
 	};
-
-	// SAFETY: context 有效。
-	let context_ref = unsafe { &mut *context };
 
 	// **顺序不能反：先回应格式列表，再索要数据。**
 	//
@@ -3611,7 +3609,8 @@ mod tests {
 		}
 	}
 
-	/// **回归（第二十六轮，根因）**：客户端能力集只宣告 `CB_USE_LONG_FORMAT_NAMES`。
+	/// **回归（第二十六轮，根因）**：客户端不能把服务端能力集原样回声，只宣告
+	/// 真正实现的位（长名 / 文件流 / 锁 / 不依赖文件路径，不含巨型文件）。
 	///
 	/// 原来把服务端的 `0x3E` 原样回声，等于告诉服务端
 	/// 「我支持锁 / 文件流 / 巨型文件」。服务端据此放弃
@@ -3663,9 +3662,59 @@ mod tests {
 		assert_eq!(VERSION.load(Ordering::Relaxed), 2, "版本必须是 2");
 		assert_eq!(
 			FLAGS.load(Ordering::Relaxed),
-			CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED | CB_CAN_LOCK_CLIPDATA,
-			"长格式名 + 文件流 + 锁三位缺一不可：文件复制序列要求对端宣告流式支持，\
-			 锁是服务端取文件字节的入口；仍不得宣告 CB_HUGE_FILE_SUPPORT（未支持 >4GB）"
+			CB_USE_LONG_FORMAT_NAMES
+				| CB_STREAM_FILECLIP_ENABLED
+				| CB_CAN_LOCK_CLIPDATA
+				| CB_FILECLIP_NO_FILE_PATHS,
+			"长格式名 + 文件流 + 锁 + 不依赖文件路径四位缺一不可：不宣告 \
+			 CB_FILECLIP_NO_FILE_PATHS 时 rdpclip 对 .zip 等压缩包只广播 Preferred DropEffect；\
+			 仍不得宣告 CB_HUGE_FILE_SUPPORT（未支持 >4GB）"
+		);
+	}
+
+	/// 服务端广播的格式列表即便没有可用文件/文本格式，也必须回
+	/// `CB_FORMAT_LIST_RESPONSE`：不回会让 rdpclip 停在等确认的状态，
+	/// 复制 `.zip` 时它先只报一条 `Preferred DropEffect`，后续广播再也发不过来。
+	#[test]
+	fn unsupported_format_list_gets_response() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+		static RESPONDED: AtomicBool = AtomicBool::new(false);
+		RESPONDED.store(false, Ordering::Relaxed);
+
+		let clipboard = Clipboard::new();
+		let mut ctx: ffi::CliprdrClientContext = unsafe { std::mem::zeroed() };
+		unsafe extern "C" fn on_response(
+			_context: *mut ffi::CliprdrClientContext,
+			response: *const ffi::CLIPRDR_FORMAT_LIST_RESPONSE,
+		) -> ffi::UINT {
+			let response = unsafe { &*response };
+			assert_eq!(response.common.msgFlags, CB_RESPONSE_OK);
+			RESPONDED.store(true, Ordering::Relaxed);
+			0
+		}
+		ctx.ClientFormatListResponse = Some(on_response);
+		ctx.custom =
+			std::sync::Arc::as_ptr(&clipboard.state) as *mut PluginData as *mut std::ffi::c_void;
+
+		let mut c_name = b"Preferred DropEffect\0".to_vec();
+		c_name.pop();
+		let formats = [ffi::CLIPRDR_FORMAT {
+			formatId: 0xC0BD,
+			formatName: c_name.as_ptr().cast::<std::os::raw::c_char>().cast_mut(),
+		}];
+		let list = ffi::CLIPRDR_FORMAT_LIST {
+			common: cliprdr_header(CB_FORMAT_LIST, 0, 0),
+			numFormats: 1,
+			formats: formats.as_ptr().cast_mut().cast(),
+		};
+		unsafe { server_format_list_trampoline(&mut ctx as *mut _, &list) };
+		assert!(
+			RESPONDED.load(Ordering::Relaxed),
+			"无可用格式也必须回应格式列表"
+		);
+		assert!(
+			clipboard.state.lock().unwrap().pending_request.is_none(),
+			"无可用格式不应发起取数请求"
 		);
 	}
 
