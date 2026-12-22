@@ -696,6 +696,16 @@ impl SessionManager {
 		})
 	}
 
+	/// 取走一条普通信息提示（ZMODEM 成功之类），应用层转成 info toast。
+	pub fn take_info_notice(&mut self) -> Option<String> {
+		self.tabs.iter_mut().find_map(|tab| match &mut tab.state {
+			TabState::Live(TabContent::Terminal(view)) => view.take_info_notice(),
+			TabState::Live(TabContent::Rdp(_))
+			| TabState::Connecting { .. }
+			| TabState::Failed(_) => None,
+		})
+	}
+
 	/// 每帧渲染所有「弹出去」的 RDP 桌面。
 	///
 	/// **不能挂在 `ui_active` 上**：那里只跑当前激活的标签页，用户切走之后

@@ -72,6 +72,8 @@ windows-sys = { version = "0.59", features = [
 # S5 终端
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
+# ZMODEM 文件传输（纯状态机，兼容 lrzsz 的 rz/sz）
+zmodem2 = "0.8"
 
 # S6 SSH
 # 默认后端是 aws-lc-rs（需要 cmake + 完整 C 工具链）。这里换成 ring：

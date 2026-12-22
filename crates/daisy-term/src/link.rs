@@ -14,9 +14,64 @@
 //! 界面每帧拉一次数据（`try_recv`），不能在这里 await。远程链路的异步性由
 //! 实现方在内部消化——`daisy-ssh` 用一个后台任务把异步通道喂进同步队列。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::Result;
+
+/// ZMODEM 传输方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZmodemDirection {
+	/// 本地 → 远端（远端执行 `rz`）。
+	Send,
+	/// 远端 → 本地（远端执行 `sz`）。
+	Receive,
+}
+
+/// 链路控制面事件：不属于终端显示内容，由上层视图处理（目前用于 ZMODEM）。
+///
+/// 这些事件不经过终端网格，避免协议握手字节上屏。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkControlEvent {
+	/// 远端启动了 `rz`（接收端）：需要界面弹出「选择本地文件」框并回送
+	/// [`LinkControlReply::ZmodemSendFiles`]。
+	ZmodemSendRequest,
+	/// 远端启动了 `sz`（发送端）并发来文件描述：需要界面弹出「保存路径」框
+	/// 并回送 [`LinkControlReply::ZmodemSavePath`]。
+	ZmodemSaveRequest {
+		/// 远端提供的文件名（已做路径穿越清洗，仅作默认文件名）。
+		name: String,
+		/// 文件大小（字节），未知时为 `None`。
+		size: Option<u64>,
+	},
+	/// ZMODEM 传输进度。
+	ZmodemProgress {
+		/// 方向。
+		direction: ZmodemDirection,
+		/// 当前文件名。
+		name: String,
+		/// 已传输字节数。
+		transferred: u64,
+		/// 总字节数（未知时为 `None`）。
+		total: Option<u64>,
+	},
+	/// ZMODEM 会话结束（成功、取消或失败）。
+	ZmodemFinished {
+		/// 是否成功完成。
+		ok: bool,
+		/// 面向用户的结果说明。
+		message: String,
+	},
+}
+
+/// 上层回送给链路的控制面指令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkControlReply {
+	/// 对 `ZmodemSendRequest` 的回复：选中的本地文件；空列表表示取消。
+	ZmodemSendFiles(Vec<PathBuf>),
+	/// 对 `ZmodemSaveRequest` 的回复：选中的保存路径；`None` 表示取消。
+	ZmodemSavePath(Option<PathBuf>),
+}
 
 /// 链路上产生的异步事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +82,8 @@ pub enum LinkEvent {
 	Output(Vec<u8>),
 	/// 会话结束，附带退出码。
 	Exited(i32),
+	/// 控制面事件（ZMODEM 弹窗请求 / 进度等），由上层视图处理。
+	Control(LinkControlEvent),
 }
 
 /// 「有新数据了，醒一下」的唤醒回调。
@@ -101,6 +158,13 @@ pub trait SessionLink: Send {
 	/// 有后台线程的链路（PTY / SSH）**应当**实现它——否则界面只能靠
 	/// 其它输入事件把帧叫醒，远端输出会明显滞后。
 	fn set_waker(&mut self, _waker: Waker) {}
+
+	/// 回送控制面指令（比如 ZMODEM 选好文件 / 保存路径）。
+	///
+	/// 默认无操作：本地 PTY 等不支持控制面的链路不必实现。
+	fn write_control(&mut self, _reply: LinkControlReply) -> Result<()> {
+		Ok(())
+	}
 }
 
 #[cfg(test)]

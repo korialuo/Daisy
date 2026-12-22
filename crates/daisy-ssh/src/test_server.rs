@@ -19,6 +19,8 @@
 //! | `exit` | 回显 `bye` 并带退出码 7 结束通道 |
 //! | 其它 | 回显 `got: <行>` |
 
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +78,9 @@ pub struct TestServerOptions {
 	pub password: Option<String>,
 	/// 接受的公钥。空表示拒绝所有公钥。
 	pub authorized_keys: Vec<PublicKey>,
+	/// 是否支持 `zmodem-sz <路径>` / `zmodem-rz <目录>` 命令
+	/// （起本机真实 `sz` / `rz` 子进程，用于端到端验证 ZMODEM）。
+	pub zmodem_shell: bool,
 }
 
 impl TestServerOptions {
@@ -87,6 +92,7 @@ impl TestServerOptions {
 			authorized_keys: vec![
 				PublicKey::from_openssh(CLIENT_PUBKEY.trim()).expect("客户端公钥夹具应能解析"),
 			],
+			zmodem_shell: false,
 		}
 	}
 
@@ -96,6 +102,7 @@ impl TestServerOptions {
 		Self {
 			password: Some(PASSWORD.to_string()),
 			authorized_keys: Vec::new(),
+			zmodem_shell: false,
 		}
 	}
 
@@ -107,6 +114,7 @@ impl TestServerOptions {
 			authorized_keys: vec![
 				PublicKey::from_openssh(CLIENT_PUBKEY.trim()).expect("客户端公钥夹具应能解析"),
 			],
+			zmodem_shell: false,
 		}
 	}
 }
@@ -215,6 +223,8 @@ impl russh::server::Server for TestServer {
 			state: Arc::clone(&self.state),
 			options: Arc::clone(&self.options),
 			line: String::new(),
+			child_stdin: None,
+			child_running: Arc::new(AtomicBool::new(false)),
 		}
 	}
 }
@@ -224,6 +234,9 @@ struct TestSession {
 	options: Arc<TestServerOptions>,
 	/// 按行处理输入，这里攒当前这一行。
 	line: String,
+	/// ZMODEM 子进程的 stdin（起子进程后客户端字节直接转发给它）。
+	child_stdin: Option<Arc<Mutex<std::process::ChildStdin>>>,
+	child_running: Arc<AtomicBool>,
 }
 
 impl TestSession {
@@ -247,6 +260,72 @@ impl TestSession {
 		}
 
 		format!("got: {trimmed}\r\n")
+	}
+}
+
+impl TestSession {
+	/// 起本机真实的 `sz` / `rz`，把 SSH 通道和子进程 stdio 对接起来。
+	fn spawn_zmodem(
+		&mut self,
+		line: &str,
+		channel: ChannelId,
+		session: &mut Session,
+	) -> Result<(), SshError> {
+		let (mut command, arg) = if let Some(path) = line.strip_prefix("zmodem-sz ") {
+			let mut command = std::process::Command::new("sz");
+			command.arg(path.trim());
+			(command, path.trim().to_string())
+		} else if let Some(dir) = line.strip_prefix("zmodem-rz ") {
+			let dir = dir.trim();
+			let mut command = std::process::Command::new("rz");
+			command.arg("-y").current_dir(dir);
+			(command, dir.to_string())
+		} else {
+			return Err(SshError::Channel(format!("未知 zmodem 命令：{line}")));
+		};
+		command
+			.stdin(std::process::Stdio::piped())
+			.stdout(std::process::Stdio::piped())
+			.stderr(std::process::Stdio::null());
+		let mut child = command
+			.spawn()
+			.map_err(|error| SshError::Channel(format!("启动 lrzsz 失败（{arg}）：{error}")))?;
+		let stdin = child.stdin.take().expect("piped stdin");
+		let stdout = child.stdout.take().expect("piped stdout");
+		self.child_stdin = Some(Arc::new(Mutex::new(stdin)));
+		self.child_running.store(true, Ordering::Release);
+
+		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+		std::thread::spawn(move || {
+			use std::io::Read;
+			let mut out = stdout;
+			let mut buf = [0u8; 8192];
+			loop {
+				match out.read(&mut buf) {
+					Ok(0) | Err(_) => break,
+					Ok(n) => {
+						if tx.send(buf[..n].to_vec()).is_err() {
+							break;
+						}
+					},
+				}
+			}
+		});
+		std::thread::spawn(move || {
+			let _ = child.wait();
+		});
+
+		let handle = session.handle();
+		let running = Arc::clone(&self.child_running);
+		tokio::spawn(async move {
+			while let Some(chunk) = rx.recv().await {
+				if handle.data(channel, chunk).await.is_err() {
+					break;
+				}
+			}
+			running.store(false, Ordering::Release);
+		});
+		Ok(())
 	}
 }
 
@@ -353,6 +432,16 @@ impl russh::server::Handler for TestSession {
 		data: &[u8],
 		session: &mut Session,
 	) -> Result<(), Self::Error> {
+		// 子进程（sz/rz）运行期间：客户端字节原样灌进它的 stdin
+		if self.child_running.load(Ordering::Acquire) {
+			if let Some(stdin) = &self.child_stdin
+				&& let Ok(mut guard) = stdin.lock()
+			{
+				let _ = guard.write_all(data);
+				let _ = guard.flush();
+			}
+			return Ok(());
+		}
 		self.line.push_str(&String::from_utf8_lossy(data));
 
 		// 逐行处理。客户端可能一次送多个字节，也可能分多次送一行。
@@ -380,6 +469,11 @@ impl russh::server::Handler for TestSession {
 					let _ = handle.close(channel).await;
 				});
 				return Ok(());
+			}
+
+			if self.options.zmodem_shell && line.starts_with("zmodem-") {
+				self.spawn_zmodem(&line, channel, session)?;
+				continue;
 			}
 
 			let response = self.respond(&line);

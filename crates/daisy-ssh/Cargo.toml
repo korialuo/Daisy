@@ -15,8 +15,10 @@ russh.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zmodem2.workspace = true
 
 [dev-dependencies]
 # 验收程序（examples/acceptance.rs）用它打开 debug 日志，
 # 排查真实主机的行为差异时非常有用
 tracing-subscriber.workspace = true
+tempfile.workspace = true

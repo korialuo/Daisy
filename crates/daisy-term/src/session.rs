@@ -36,6 +36,8 @@ pub struct TerminalUpdate {
 	pub clipboard_store: Option<String>,
 	/// 终端要求读取系统剪贴板。调用方需用 [`ClipboardResponder`] 回填。
 	pub clipboard_load: Option<ClipboardResponder>,
+	/// 控制面事件（目前是 ZMODEM 的弹窗请求 / 进度 / 结束通知）。
+	pub controls: Vec<crate::link::LinkControlEvent>,
 }
 
 impl TerminalUpdate {
@@ -47,6 +49,7 @@ impl TerminalUpdate {
 			|| self.bell
 			|| self.clipboard_store.is_some()
 			|| self.clipboard_load.is_some()
+			|| !self.controls.is_empty()
 	}
 }
 
@@ -116,6 +119,11 @@ impl TerminalSession {
 		self.link.set_waker(waker);
 	}
 
+	/// 回送控制面指令（ZMODEM 文件选择 / 保存路径）。
+	pub fn write_control(&mut self, reply: crate::link::LinkControlReply) -> Result<()> {
+		self.link.write_control(reply)
+	}
+
 	/// 每帧调用一次：抽取链路输出喂给网格，并处理网格回传的事件。
 	pub fn pump(&mut self) -> TerminalUpdate {
 		let mut update = TerminalUpdate::default();
@@ -135,6 +143,10 @@ impl TerminalSession {
 						update.exited = Some(code);
 					}
 					update.changed = true;
+				},
+				LinkEvent::Control(event) => {
+					// 控制面事件不经过网格，直接透传给上层视图
+					update.controls.push(event);
 				},
 			}
 		}
@@ -520,6 +532,35 @@ mod tests {
 		assert_eq!(session.display_offset(), 0);
 
 		session.kill().expect("结束失败");
+	}
+
+	#[test]
+	fn control_events_pass_through_without_touching_the_grid() {
+		use crate::link::{LinkControlEvent, ZmodemDirection};
+
+		let event = LinkControlEvent::ZmodemProgress {
+			direction: ZmodemDirection::Receive,
+			name: "a.bin".to_string(),
+			transferred: 10,
+			total: Some(20),
+		};
+		let link = FakeLink {
+			pending: vec![
+				LinkEvent::Output(b"hello".to_vec()),
+				LinkEvent::Control(event.clone()),
+			],
+			written: Vec::new(),
+			size: (80, 24),
+			closed: false,
+		};
+		let mut session = TerminalSession::attach(Box::new(link), 80, 24, 100).expect("挂载");
+		let update = session.pump();
+		assert_eq!(update.controls, vec![event]);
+		assert!(update.has_notification(), "控制面事件应触发通知");
+		assert!(
+			screen_text(&session).contains("hello"),
+			"普通输出仍应正常上屏"
+		);
 	}
 
 	#[test]

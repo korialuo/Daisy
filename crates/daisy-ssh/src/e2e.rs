@@ -382,6 +382,7 @@ async fn encrypted_private_key_authenticates_with_its_passphrase() {
 	let server = start(TestServerOptions {
 		password: None,
 		authorized_keys: vec![loaded.public_key().clone()],
+		zmodem_shell: false,
 	})
 	.await;
 
@@ -405,6 +406,7 @@ async fn pkcs1_and_pkcs8_keys_also_authenticate() {
 		let server = start(TestServerOptions {
 			password: None,
 			authorized_keys: vec![loaded.public_key().clone()],
+			zmodem_shell: false,
 		})
 		.await;
 
@@ -710,4 +712,166 @@ async fn disconnect_ends_the_remote_shell() {
 		Some(-1),
 		"没收到退出状态时应为 -1，表示非正常结束"
 	);
+}
+
+/// ZMODEM 整条链路：客户端 `RemoteShell` ↔ 测试服务端 ↔ 本机真实 `sz` / `rz`。
+///
+/// 没装 lrzsz 的机器（比如 CI）直接跳过；本机装了就跑完整收发。
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zmodem_roundtrip_over_ssh_channel() {
+	use std::path::PathBuf;
+	use std::process::{Command, Stdio};
+	use std::time::{Duration, Instant};
+
+	use daisy_term::{LinkControlEvent, LinkControlReply, LinkEvent};
+
+	fn have_lrzsz() -> bool {
+		Command::new("sz")
+			.arg("-V")
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.status()
+			.is_ok() && Command::new("rz")
+			.arg("-V")
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.status()
+			.is_ok()
+	}
+	if !have_lrzsz() {
+		eprintln!("跳过：本机未安装 lrzsz");
+		return;
+	}
+
+	struct Outcome {
+		ok: bool,
+		message: String,
+		saved: Option<PathBuf>,
+		progress_events: usize,
+	}
+
+	async fn wait_zmodem(
+		shell: &mut RemoteShell,
+		send_files: Vec<PathBuf>,
+		save_dir: &Path,
+		timeout: Duration,
+	) -> Outcome {
+		let deadline = Instant::now() + timeout;
+		let mut saved = None;
+		let mut progress_events = 0;
+		loop {
+			while let Some(event) = shell.try_recv() {
+				match event {
+					LinkEvent::Control(LinkControlEvent::ZmodemSendRequest) => {
+						shell
+							.write_control(LinkControlReply::ZmodemSendFiles(send_files.clone()))
+							.expect("回复发送文件失败");
+					},
+					LinkEvent::Control(LinkControlEvent::ZmodemSaveRequest { name, .. }) => {
+						let path = save_dir.join(&name);
+						saved = Some(path.clone());
+						shell
+							.write_control(LinkControlReply::ZmodemSavePath(Some(path)))
+							.expect("回复保存路径失败");
+					},
+					LinkEvent::Control(LinkControlEvent::ZmodemProgress { .. }) => {
+						progress_events += 1;
+					},
+					LinkEvent::Control(LinkControlEvent::ZmodemFinished { ok, message }) => {
+						return Outcome {
+							ok,
+							message,
+							saved,
+							progress_events,
+						};
+					},
+					_ => {},
+				}
+			}
+			assert!(Instant::now() < deadline, "等待 ZMODEM 结束超时");
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+	}
+
+	let server = start(TestServerOptions {
+		password: Some(PASSWORD.to_string()),
+		authorized_keys: Vec::new(),
+		zmodem_shell: true,
+	})
+	.await;
+	let session = connect(SshParams::new(target(server.port), password_spec(PASSWORD)))
+		.await
+		.expect("连接失败");
+	let mut shell = RemoteShell::open(&session, 120, 40)
+		.await
+		.expect("打开 shell 失败");
+
+	// 等测试 shell 就绪
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let mut ready = false;
+	while Instant::now() < deadline && !ready {
+		while let Some(event) = shell.try_recv() {
+			if let LinkEvent::Output(bytes) = event {
+				ready = String::from_utf8_lossy(&bytes).contains("ready");
+			}
+		}
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	assert!(ready, "测试 shell 未就绪");
+
+	let tmp = tempfile::tempdir().expect("临时目录");
+	let remote_dir = tmp.path().join("remote");
+	let local_dir = tmp.path().join("local");
+	let recv_dir = tmp.path().join("recv");
+	std::fs::create_dir_all(&remote_dir).unwrap();
+	std::fs::create_dir_all(&local_dir).unwrap();
+	std::fs::create_dir_all(&recv_dir).unwrap();
+
+	// ---- 1. 远端 sz -> 本地接收 ----
+	let src = remote_dir.join("from_sz.bin");
+	let data: Vec<u8> = (0..=255u8).cycle().take(80_000).collect();
+	std::fs::write(&src, &data).unwrap();
+	let cmd = format!("zmodem-sz {}\n", src.display());
+	shell.write(cmd.as_bytes()).expect("发送命令失败");
+	let outcome = wait_zmodem(&mut shell, Vec::new(), &local_dir, Duration::from_secs(20)).await;
+	assert!(outcome.ok, "sz 传输失败：{}", outcome.message);
+	let saved = outcome.saved.expect("没有保存路径");
+	assert_eq!(std::fs::read(&saved).unwrap(), data, "sz 接收内容不一致");
+	println!(
+		"sz 完成：{}（{} 个进度事件）",
+		outcome.message, outcome.progress_events
+	);
+
+	tokio::time::sleep(Duration::from_millis(150)).await;
+
+	// ---- 2. 远端 rz <- 本地发送 ----
+	let local_send = local_dir.join("to_rz.bin");
+	let send_data: Vec<u8> = (0..=255u8).rev().cycle().take(60_000).collect();
+	std::fs::write(&local_send, &send_data).unwrap();
+	let cmd = format!("zmodem-rz {}\n", recv_dir.display());
+	shell.write(cmd.as_bytes()).expect("发送命令失败");
+	let outcome = wait_zmodem(
+		&mut shell,
+		vec![local_send],
+		&local_dir,
+		Duration::from_secs(20),
+	)
+	.await;
+	assert!(outcome.ok, "rz 传输失败：{}", outcome.message);
+	let remote_recv = recv_dir.join("to_rz.bin");
+	let deadline = Instant::now() + Duration::from_secs(3);
+	while Instant::now() < deadline && !remote_recv.exists() {
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	assert_eq!(
+		std::fs::read(&remote_recv).expect("读 rz 落地文件"),
+		send_data,
+		"rz 发送内容不一致"
+	);
+	println!(
+		"rz 完成：{}（{} 个进度事件）",
+		outcome.message, outcome.progress_events
+	);
+	let _ = shell.shutdown();
 }

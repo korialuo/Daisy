@@ -29,7 +29,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use daisy_term::{CellMetrics, Palette, SessionLink, TerminalRenderer, TerminalSession};
+use daisy_term::{
+	CellMetrics, LinkControlEvent, LinkControlReply, Palette, SessionLink, TerminalRenderer,
+	TerminalSession, ZmodemDirection,
+};
 
 use crate::error::Result;
 
@@ -184,6 +187,12 @@ pub struct TerminalView {
 	/// 视图自己弹不出 toast——那是 `DaisyApp` 的东西。攒在这里由
 	/// `SessionManager` 收走，见 [`Self::take_notice`]。
 	notice: Option<String>,
+	/// 待上报给应用层的普通信息（ZMODEM 传输成功之类，走 info toast）。
+	info_notice: Option<String>,
+	/// 是否正在 ZMODEM 传输/等待选择中（期间键盘输入被协议泵吞掉，只认 Ctrl+C）。
+	zmodem_active: bool,
+	/// ZMODEM 右下角状态条文案（传输中显示进度）。
+	zmodem_status: Option<String>,
 }
 
 impl TerminalView {
@@ -211,6 +220,9 @@ impl TerminalView {
 			last_drag_cell: None,
 			menu_open: false,
 			notice: None,
+			info_notice: None,
+			zmodem_active: false,
+			zmodem_status: None,
 		})
 	}
 
@@ -266,6 +278,9 @@ impl TerminalView {
 			last_drag_cell: None,
 			menu_open: false,
 			notice: None,
+			info_notice: None,
+			zmodem_active: false,
+			zmodem_status: None,
 		})
 	}
 
@@ -333,6 +348,10 @@ impl TerminalView {
 		if update.exited.is_some() || self.session.is_exited() {
 			self.write_ended_notice();
 		}
+		// ZMODEM 控制面事件（弹窗选文件 / 保存路径 / 进度 / 结果）
+		for event in update.controls {
+			self.handle_control(event);
+		}
 
 		// 控件 id 由本视图自己定（见 `next_view_id`），所以整块绘制要包在这个 id 下，
 		// 否则 `allocate_exact_size` 拿到的仍是「父区域里第几个控件」那个自动编号。
@@ -375,13 +394,14 @@ impl TerminalView {
 			snapshot.cursor = None;
 		}
 
-		if response.has_focus() {
+		if response.has_focus() && !self.zmodem_active {
 			let caret = snapshot.cursor.map(|cursor| (cursor.row, cursor.col));
 			request_ime(ui, rect, caret, self.renderer.metrics());
 		}
 
 		self.renderer.paint(ui.painter(), rect.min, &snapshot);
 
+		self.paint_zmodem_status(ui, rect);
 		self.paint_scroll_hint(ui, rect);
 
 		if self.session.needs_animation() {
@@ -646,9 +666,100 @@ impl TerminalView {
 		}
 	}
 
+	/// 处理链路控制面事件（目前只有 ZMODEM）。
+	///
+	/// 文件对话框直接在主线程弹出（`rfd` 原生实现 macOS / Windows 都可用）；
+	/// 选完把结果通过 [`TerminalSession::write_control`] 回送给 SSH 后台泵。
+	fn handle_control(&mut self, event: LinkControlEvent) {
+		match event {
+			LinkControlEvent::ZmodemSendRequest => {
+				self.zmodem_active = true;
+				self.zmodem_status = Some("ZMODEM：选择要发送的文件…".to_string());
+				tracing::info!("ZMODEM：远端 rz 请求发送文件，弹选择文件框");
+				let files = rfd::FileDialog::new()
+					.set_title("ZMODEM 发送文件")
+					.pick_files()
+					.unwrap_or_default();
+				if files.is_empty() {
+					tracing::info!("ZMODEM：用户取消选择文件");
+				} else {
+					tracing::info!("ZMODEM：已选择 {} 个文件", files.len());
+				}
+				if let Err(error) = self
+					.session
+					.write_control(LinkControlReply::ZmodemSendFiles(files))
+				{
+					tracing::warn!("ZMODEM：回送文件选择失败：{error}");
+				}
+			},
+			LinkControlEvent::ZmodemSaveRequest { name, size } => {
+				self.zmodem_active = true;
+				self.zmodem_status = Some(format!("ZMODEM：选择 {name} 的保存位置…"));
+				tracing::info!("ZMODEM：远端 sz 提供文件 {name}（{size:?} 字节），弹保存框");
+				let path = rfd::FileDialog::new()
+					.set_title("ZMODEM 保存文件")
+					.set_file_name(&name)
+					.save_file();
+				if let Some(path) = &path {
+					tracing::info!("ZMODEM：保存到 {}", path.display());
+				} else {
+					tracing::info!("ZMODEM：用户取消选择保存位置");
+				}
+				if let Err(error) = self
+					.session
+					.write_control(LinkControlReply::ZmodemSavePath(path))
+				{
+					tracing::warn!("ZMODEM：回送保存路径失败：{error}");
+				}
+			},
+			LinkControlEvent::ZmodemProgress {
+				direction,
+				name,
+				transferred,
+				total,
+			} => {
+				self.zmodem_active = true;
+				let action = match direction {
+					ZmodemDirection::Send => "发送",
+					ZmodemDirection::Receive => "接收",
+				};
+				self.zmodem_status = Some(match total.filter(|total| *total > 0) {
+					Some(total) => {
+						let percent = (transferred.min(total) * 100 / total) as u32;
+						format!(
+							"ZMODEM {action} {name} {:.1}/{:.1} KB（{percent}%）· Ctrl+C 取消",
+							transferred as f64 / 1024.0,
+							total as f64 / 1024.0
+						)
+					},
+					None => format!(
+						"ZMODEM {action} {name} {:.1} KB · Ctrl+C 取消",
+						transferred as f64 / 1024.0
+					),
+				});
+			},
+			LinkControlEvent::ZmodemFinished { ok, message } => {
+				self.zmodem_active = false;
+				self.zmodem_status = None;
+				if ok {
+					tracing::info!("{message}");
+					self.info_notice = Some(message);
+				} else {
+					tracing::warn!("{message}");
+					self.notice = Some(message);
+				}
+			},
+		}
+	}
+
 	/// 取走一条待上报的提示。应用层每帧调一次，转成 toast。
 	pub fn take_notice(&mut self) -> Option<String> {
 		self.notice.take()
+	}
+
+	/// 取走一条普通信息提示（成功类，转成 info toast）。
+	pub fn take_info_notice(&mut self) -> Option<String> {
+		self.info_notice.take()
 	}
 
 	/// 滚轮只归指针底下的那一层。
@@ -677,6 +788,33 @@ impl TerminalView {
 			-SCROLL_LINES_PER_NOTCH
 		};
 		self.session.scroll(lines);
+	}
+
+	/// 右上角显示 ZMODEM 进度条（非模态，不抢终端焦点）。
+	fn paint_zmodem_status(&self, ui: &egui::Ui, rect: egui::Rect) {
+		let Some(status) = &self.zmodem_status else {
+			return;
+		};
+		let tokens = crate::design::tokens(ui.ctx());
+		let painter = ui.painter();
+		let font = egui::FontId::proportional(crate::design::FONT_XS);
+		let galley = painter.layout_no_wrap(status.clone(), font, tokens.text);
+		let padding = egui::vec2(crate::design::GAP_SM, crate::design::GAP_XS);
+		let size = galley.size() + padding * 2.0;
+		let pos = egui::pos2(
+			rect.right() - size.x - crate::design::GAP_SM,
+			rect.top() + crate::design::GAP_SM,
+		);
+		let badge = egui::Rect::from_min_size(pos, size);
+		let radius = egui::CornerRadius::same(crate::design::RADIUS_SM);
+		painter.rect_filled(badge, radius, tokens.bg_surface);
+		painter.rect_stroke(
+			badge,
+			radius,
+			egui::Stroke::new(1.0, tokens.border),
+			egui::StrokeKind::Inside,
+		);
+		painter.galley(badge.min + padding, galley, tokens.text);
 	}
 
 	/// 右下角显示回滚位置，避免用户以为终端卡住了。

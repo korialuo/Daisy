@@ -2101,6 +2101,9 @@ impl eframe::App for DaisyApp {
 		if let Some(message) = self.sessions.take_notice() {
 			self.toasts.error(message);
 		}
+		if let Some(message) = self.sessions.take_info_notice() {
+			self.toasts.info(message);
+		}
 
 		// ---- 全局提示浮层 ----
 		// Area 是独立图层，不受 CentralPanel「必须最后」的约束

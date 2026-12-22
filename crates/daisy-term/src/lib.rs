@@ -20,7 +20,9 @@ pub mod session;
 pub mod term;
 
 pub use error::{Result, TermError};
-pub use link::{LinkEvent, SessionLink, Waker, WakerSlot};
+pub use link::{
+	LinkControlEvent, LinkControlReply, LinkEvent, SessionLink, Waker, WakerSlot, ZmodemDirection,
+};
 pub use palette::{Palette, xterm_256};
 pub use pty::{PtyCommand, PtySession, TERM_VALUE};
 pub use render::{CellMetrics, TerminalRenderer};

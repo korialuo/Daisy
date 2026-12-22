@@ -17,17 +17,24 @@
 //! 请求队列用 tokio 的（异步侧要 `.await` 发送），事件队列用标准库的
 //! （同步侧要 `try_recv`）。方向不同，选型也不同。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as StdReceiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use daisy_term::{LinkEvent, SessionLink, TERM_VALUE, TermError, Waker, WakerSlot};
+use daisy_term::{
+	LinkControlEvent, LinkControlReply, LinkEvent, SessionLink, TERM_VALUE, TermError, Waker,
+	WakerSlot,
+};
 use russh::ChannelMsg;
 use tokio::sync::mpsc::{self as tokio_mpsc, UnboundedSender};
 
 use crate::error::{Result, SshError};
 use crate::session::SshSession;
+use crate::zmodem::{
+	HandshakeRole, ReceiveSession, ZAction, ZEvent, ZmodemCtx, ZmodemDetector, abort_sequence,
+};
 
 /// 异步边界上的错误翻译。
 ///
@@ -56,6 +63,10 @@ pub enum ShellRequest {
 		/// 行数。
 		rows: u16,
 	},
+	/// ZMODEM：界面选好了要发送给远端 `rz` 的本地文件；空列表表示取消。
+	ZmodemSendFiles(Vec<PathBuf>),
+	/// ZMODEM：界面选好了远端 `sz` 文件的保存路径；`None` 表示取消。
+	ZmodemSavePath(Option<PathBuf>),
 	/// 结束通道。
 	Close,
 }
@@ -67,6 +78,8 @@ pub enum ShellEvent {
 	Data(Vec<u8>),
 	/// 远端进程退出，附带退出码。
 	Exit(Option<i32>),
+	/// 控制面事件（ZMODEM 弹窗请求 / 进度 / 结束通知），原样透传给界面。
+	Control(LinkControlEvent),
 	/// 通道或连接已结束。
 	Closed,
 }
@@ -210,6 +223,8 @@ impl RemoteShell {
 				match event {
 					LinkEvent::Output(bytes) => output.extend_from_slice(&bytes),
 					LinkEvent::Exited(status) => code = Some(status),
+					// 控制面事件不属于终端输出，collect 场景直接忽略
+					LinkEvent::Control(_) => {},
 				}
 			}
 
@@ -255,6 +270,8 @@ impl SessionLink for RemoteShell {
 					self.exit_reported = true;
 					return Some(LinkEvent::Exited(code.unwrap_or(-1)));
 				},
+
+				Ok(ShellEvent::Control(event)) => return Some(LinkEvent::Control(event)),
 
 				Ok(ShellEvent::Closed) => {
 					self.closed.store(true, Ordering::Release);
@@ -310,6 +327,15 @@ impl SessionLink for RemoteShell {
 	fn set_waker(&mut self, waker: Waker) {
 		self.waker.set(waker);
 	}
+
+	fn write_control(&mut self, reply: LinkControlReply) -> daisy_term::Result<()> {
+		let request = match reply {
+			LinkControlReply::ZmodemSendFiles(files) => ShellRequest::ZmodemSendFiles(files),
+			LinkControlReply::ZmodemSavePath(path) => ShellRequest::ZmodemSavePath(path),
+		};
+		self.send(request)?;
+		Ok(())
+	}
 }
 
 impl std::fmt::Debug for RemoteShell {
@@ -329,18 +355,210 @@ impl Drop for RemoteShell {
 	}
 }
 
+/// ZMODEM 驱动一拍的返回值。
+enum DriveResult {
+	/// 协议暂时没事可做，等更多输入 / 请求。
+	Idle,
+	/// 已经把「选文件 / 选保存路径」请求发给界面，等用户操作。
+	WaitingUser,
+	/// 会话结束（成功、取消或失败）。
+	Finished { ok: bool, message: String },
+}
+
+/// 驱动一次 ZMODEM 协议状态机，直到需要等输入或结束。
+///
+/// 这一步跑在 SSH 的异步泵任务里，不经过界面帧循环——ZMODEM 每个数据块
+/// 都要等对端确认，靠界面 16ms 轮询会把吞吐拖垮。
+async fn drive_zmodem(
+	ctx: &mut ZmodemCtx,
+	write_half: &mut russh::ChannelWriteHalf<russh::client::Msg>,
+	events: &mpsc::Sender<ShellEvent>,
+	waker: &WakerSlot,
+) -> DriveResult {
+	let mut last_emit = Instant::now();
+	loop {
+		if let Err(error) = ctx.feed_wire() {
+			let _ = write_half.data_bytes(abort_sequence()).await;
+			return DriveResult::Finished {
+				ok: false,
+				message: format!("ZMODEM 失败：{error}"),
+			};
+		}
+		let action = match ctx.next_action() {
+			Ok(action) => action,
+			Err(error) => {
+				let _ = write_half.data_bytes(abort_sequence()).await;
+				return DriveResult::Finished {
+					ok: false,
+					message: format!("ZMODEM 失败：{error}"),
+				};
+			},
+		};
+		match action {
+			ZAction::WriteWire(bytes) => {
+				let len = bytes.len();
+				if let Err(error) = write_half.data_bytes(bytes).await {
+					return DriveResult::Finished {
+						ok: false,
+						message: format!("向远端写入失败：{error}"),
+					};
+				}
+				ctx.wire_written(len);
+			},
+			ZAction::Event(ZEvent::Offer { name, size }) => {
+				// 先把请求发给界面并立刻返回，避免卡住泵循环（远端会重传）
+				if events
+					.send(ShellEvent::Control(LinkControlEvent::ZmodemSaveRequest {
+						name,
+						size,
+					}))
+					.is_err()
+				{
+					return DriveResult::Finished {
+						ok: false,
+						message: "窗口已关闭，ZMODEM 已取消".to_string(),
+					};
+				}
+				waker.wake();
+				return DriveResult::WaitingUser;
+			},
+			ZAction::Event(ZEvent::FileCompleted { .. }) => {
+				// 继续推进：多文件批次紧接着会有下一个 Offer，或收到 SessionCompleted
+			},
+			ZAction::Event(ZEvent::SessionCompleted) => {
+				return DriveResult::Finished {
+					ok: true,
+					message: ctx.summary(),
+				};
+			},
+			ZAction::Event(ZEvent::Aborted) => {
+				return DriveResult::Finished {
+					ok: false,
+					message: ctx.summary(),
+				};
+			},
+			ZAction::Idle => return DriveResult::Idle,
+		}
+		if last_emit.elapsed() >= Duration::from_millis(120) {
+			if let Some(event) = ctx.progress_event()
+				&& events.send(ShellEvent::Control(event)).is_ok()
+			{
+				waker.wake();
+			}
+			last_emit = Instant::now();
+		}
+	}
+}
+
+/// 推进 ZMODEM，并在会话结束时发 `ZmodemFinished`、恢复普通模式。
+///
+/// 返回 `false` 表示事件队列已关闭（界面走了），调用方结束泵循环。
+async fn run_zmodem_drive(
+	zmodem: &mut Option<ZmodemCtx>,
+	write_half: &mut russh::ChannelWriteHalf<russh::client::Msg>,
+	events: &mpsc::Sender<ShellEvent>,
+	waker: &WakerSlot,
+) -> bool {
+	let Some(ctx) = zmodem.as_mut() else {
+		return true;
+	};
+	match drive_zmodem(ctx, write_half, events, waker).await {
+		DriveResult::Idle | DriveResult::WaitingUser => true,
+		DriveResult::Finished { ok, message } => {
+			if events
+				.send(ShellEvent::Control(LinkControlEvent::ZmodemFinished {
+					ok,
+					message,
+				}))
+				.is_err()
+			{
+				return false;
+			}
+			waker.wake();
+			// 会话结束后紧跟着的字节（通常是对端 shell 提示符）照常显示
+			let leftover = zmodem
+				.as_mut()
+				.map(ZmodemCtx::take_leftover)
+				.unwrap_or_default();
+			*zmodem = None;
+			if !leftover.is_empty() {
+				if events.send(ShellEvent::Data(leftover)).is_err() {
+					return false;
+				}
+				waker.wake();
+			}
+			true
+		},
+	}
+}
+
+/// 处理普通终端输出：检测 ZMODEM 握手，命中就进入传输，否则原样转发。
+async fn handle_normal_output(
+	data: &[u8],
+	detector: &mut ZmodemDetector,
+	zmodem: &mut Option<ZmodemCtx>,
+	write_half: &mut russh::ChannelWriteHalf<russh::client::Msg>,
+	events: &mpsc::Sender<ShellEvent>,
+	waker: &WakerSlot,
+) -> bool {
+	let output = detector.feed(data);
+	if !output.passthrough.is_empty() {
+		if events.send(ShellEvent::Data(output.passthrough)).is_err() {
+			return false;
+		}
+		waker.wake();
+	}
+	let Some((role, leftover)) = output.handshake else {
+		return true;
+	};
+	match role {
+		HandshakeRole::RemoteReceiver => {
+			// 远端在跑 `rz`：等界面选本地文件。旧的 ZRINIT 字节丢掉，
+			// 选完文件后发送端会重新发 ZRQINIT，对端会再回 ZRINIT。
+			*zmodem = Some(ZmodemCtx::awaiting_files());
+			if events
+				.send(ShellEvent::Control(LinkControlEvent::ZmodemSendRequest))
+				.is_err()
+			{
+				return false;
+			}
+			waker.wake();
+			true
+		},
+		HandshakeRole::RemoteSender => {
+			// 远端在跑 `sz`：立刻建接收端并回应 ZRINIT，等对端发 ZFILE 描述
+			match ReceiveSession::new() {
+				Ok(session) => {
+					*zmodem = Some(ZmodemCtx::receiving(session, leftover));
+					run_zmodem_drive(zmodem, write_half, events, waker).await
+				},
+				Err(error) => {
+					let _ = events.send(ShellEvent::Control(LinkControlEvent::ZmodemFinished {
+						ok: false,
+						message: format!("ZMODEM 初始化失败：{error}"),
+					}));
+					waker.wake();
+					true
+				},
+			}
+		},
+	}
+}
+
 /// 后台任务：双向搬运，直到任一侧结束。
 ///
 /// **不参与「是否已上报退出」的判断**——那是 [`RemoteShell::try_recv`] 的事。
 /// 这里只负责把远端消息如实变成事件。
 async fn pump(
 	mut read_half: russh::ChannelReadHalf,
-	write_half: russh::ChannelWriteHalf<russh::client::Msg>,
+	mut write_half: russh::ChannelWriteHalf<russh::client::Msg>,
 	mut requests: tokio_mpsc::UnboundedReceiver<ShellRequest>,
 	events: mpsc::Sender<ShellEvent>,
 	closed: Arc<AtomicBool>,
 	waker: WakerSlot,
 ) {
+	let mut detector = ZmodemDetector::new();
+	let mut zmodem: Option<ZmodemCtx> = None;
 	loop {
 		tokio::select! {
 			// 远端 → 界面
@@ -350,20 +568,35 @@ async fn pump(
 						tracing::debug!("通道消息流结束");
 						break;
 					},
-					Some(ChannelMsg::Data { data }) => {
-						if events.send(ShellEvent::Data(data.to_vec())).is_err() {
-							break;
-						}
-						// 送完就叫醒界面。少了这一步，输出只能等下一次周期性重绘
-						// （光标闪烁 500ms 一次）才上屏，远端刷屏看起来像卡住。
-						waker.wake();
-					},
 					// ext == 1 是 stderr。终端要的是合并流，直接拼在一起。
-					Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
-						if events.send(ShellEvent::Data(data.to_vec())).is_err() {
+					Some(ChannelMsg::Data { data })
+					| Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+						if zmodem.is_some() {
+							if let Some(ctx) = zmodem.as_mut() {
+								ctx.push_wire(&data);
+							}
+							if !run_zmodem_drive(
+								&mut zmodem,
+								&mut write_half,
+								&events,
+								&waker,
+							)
+							.await
+							{
+								break;
+							}
+						} else if !handle_normal_output(
+							&data,
+							&mut detector,
+							&mut zmodem,
+							&mut write_half,
+							&events,
+							&waker,
+						)
+						.await
+						{
 							break;
 						}
-						waker.wake();
 					},
 					Some(ChannelMsg::ExitStatus { exit_status }) => {
 						tracing::debug!("远端退出状态：{exit_status}");
@@ -414,7 +647,24 @@ async fn pump(
 						break;
 					},
 					Some(ShellRequest::Data(bytes)) => {
-						if let Err(error) = write_half.data_bytes(bytes).await {
+						if zmodem.is_some() {
+							// 传输期间键盘输入不能写进协议流；只认 Ctrl+C 取消
+							if bytes.contains(&0x03) {
+								if let Some(ctx) = zmodem.as_mut() {
+									ctx.abort();
+								}
+								if !run_zmodem_drive(
+									&mut zmodem,
+									&mut write_half,
+									&events,
+									&waker,
+								)
+								.await
+								{
+									break;
+								}
+							}
+						} else if let Err(error) = write_half.data_bytes(bytes).await {
 							// 不 break：对端可能已经 EOF，但我们仍要留在原地
 							// 把紧随其后的 exit-status 收下来
 							tracing::debug!("向远端写入失败：{error}");
@@ -427,6 +677,82 @@ async fn pump(
 							tracing::debug!("上报远端窗口尺寸失败：{error}");
 						}
 					},
+					Some(ShellRequest::ZmodemSendFiles(files)) => {
+						let mut send_error = None;
+						if let Some(ctx) = zmodem.as_mut() && ctx.is_awaiting_files() {
+							if files.is_empty() {
+								ctx.abort();
+							} else if let Err(error) = ctx.begin_send(&files) {
+								send_error = Some(error);
+							}
+						}
+						if let Some(error) = send_error {
+							let _ = write_half.data_bytes(abort_sequence()).await;
+							let message = format!("ZMODEM 发送失败：{error}");
+							if events
+								.send(ShellEvent::Control(LinkControlEvent::ZmodemFinished {
+									ok: false,
+									message,
+								}))
+								.is_err()
+							{
+								break;
+							}
+							waker.wake();
+							zmodem = None;
+						} else if zmodem.is_some()
+							&& !run_zmodem_drive(
+								&mut zmodem,
+								&mut write_half,
+								&events,
+								&waker,
+							)
+							.await
+						{
+							break;
+						}
+					},
+					Some(ShellRequest::ZmodemSavePath(path)) => {
+						let mut accept_error = None;
+						if let Some(ctx) = zmodem.as_mut()
+							&& let Some(session) = ctx.awaiting_save_session_mut()
+						{
+							match path {
+								Some(path) => {
+									if let Err(error) = session.accept_offer(&path) {
+										session.abort();
+										accept_error = Some(error);
+									}
+								},
+								None => session.abort(),
+							}
+						}
+						if let Some(error) = accept_error {
+							let _ = write_half.data_bytes(abort_sequence()).await;
+							let message = format!("ZMODEM 接收失败：{error}");
+							if events
+								.send(ShellEvent::Control(LinkControlEvent::ZmodemFinished {
+									ok: false,
+									message,
+								}))
+								.is_err()
+							{
+								break;
+							}
+							waker.wake();
+							zmodem = None;
+						} else if zmodem.is_some()
+							&& !run_zmodem_drive(
+								&mut zmodem,
+								&mut write_half,
+								&events,
+								&waker,
+							)
+							.await
+						{
+							break;
+						}
+					},
 					Some(ShellRequest::Close) => {
 						let _ = write_half.eof().await;
 						let _ = write_half.close().await;
@@ -434,6 +760,34 @@ async fn pump(
 					},
 				}
 			}
+
+			// 普通输出里压在末尾的可疑 ZMODEM 前缀：流安静一段时间就还给终端
+			_ = tokio::time::sleep(Duration::from_millis(80)), if detector.has_pending() => {
+				let bytes = detector.flush();
+				if !bytes.is_empty() {
+					if events.send(ShellEvent::Data(bytes)).is_err() {
+						break;
+					}
+					waker.wake();
+				}
+			},
+
+			// ZMODEM 等对端响应时的重传节拍（等用户选文件/路径时暂停）
+			_ = tokio::time::sleep(Duration::from_millis(500)),
+				if zmodem.as_ref().is_some_and(|ctx| !ctx.is_awaiting_user()) =>
+			{
+				if let Some(ctx) = zmodem.as_mut()
+					&& let Err(error) = ctx.timeout()
+				{
+					tracing::debug!("ZMODEM 超时处理失败：{error}");
+					ctx.abort();
+				}
+				if zmodem.is_some()
+					&& !run_zmodem_drive(&mut zmodem, &mut write_half, &events, &waker).await
+				{
+					break;
+				}
+			},
 		}
 	}
 

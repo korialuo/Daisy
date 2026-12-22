@@ -528,7 +528,7 @@ mod tests {
 					}
 				},
 				Some(LinkEvent::Exited(_)) => break,
-				None => std::thread::sleep(Duration::from_millis(10)),
+				Some(LinkEvent::Control(_)) | None => std::thread::sleep(Duration::from_millis(10)),
 			}
 		}
 
@@ -540,7 +540,9 @@ mod tests {
 		while Instant::now() < deadline {
 			match session.try_recv() {
 				Some(LinkEvent::Exited(code)) => return Some(code),
-				Some(LinkEvent::Output(_)) | None => std::thread::sleep(Duration::from_millis(10)),
+				Some(LinkEvent::Output(_) | LinkEvent::Control(_)) | None => {
+					std::thread::sleep(Duration::from_millis(10));
+				},
 			}
 		}
 		None

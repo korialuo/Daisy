@@ -1,0 +1,11 @@
+[package]
+name = "freerdp-rs-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+bindgen = "0.73.2"
+
+# 这是一个独立工程，不是 workspace 成员。
+# 目的仅为验证 bindgen + 静态库链接 + FFI 调用能否在 Rust 侧跑通。

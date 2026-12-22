@@ -29,6 +29,7 @@ pub mod jump;
 pub mod key;
 pub mod session;
 pub mod sftp;
+mod zmodem;
 
 pub use channel::{RemoteShell, ShellEvent, ShellRequest};
 pub use error::{Result, SshError};
