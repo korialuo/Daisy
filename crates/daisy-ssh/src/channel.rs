@@ -359,8 +359,6 @@ impl Drop for RemoteShell {
 enum DriveResult {
 	/// 协议暂时没事可做，等更多输入 / 请求。
 	Idle,
-	/// 已经把「选文件 / 选保存路径」请求发给界面，等用户操作。
-	WaitingUser,
 	/// 会话结束（成功、取消或失败）。
 	Finished { ok: bool, message: String },
 }
@@ -406,7 +404,7 @@ async fn drive_zmodem(
 				ctx.wire_written(len);
 			},
 			ZAction::Event(ZEvent::Offer { name, size }) => {
-				// 先把请求发给界面并立刻返回，避免卡住泵循环（远端会重传）
+				// 文件已经在往临时文件里收了，这里只通知界面弹保存框，协议继续走
 				if events
 					.send(ShellEvent::Control(LinkControlEvent::ZmodemSaveRequest {
 						name,
@@ -420,7 +418,6 @@ async fn drive_zmodem(
 					};
 				}
 				waker.wake();
-				return DriveResult::WaitingUser;
 			},
 			ZAction::Event(ZEvent::FileCompleted { .. }) => {
 				// 继续推进：多文件批次紧接着会有下一个 Offer，或收到 SessionCompleted
@@ -437,7 +434,25 @@ async fn drive_zmodem(
 					message: ctx.summary(),
 				};
 			},
-			ZAction::Idle => return DriveResult::Idle,
+			ZAction::Idle => {
+				// 刚才的 next_action 可能刚解除接收端的阻塞（例如 WriteFile
+				// 之后才能继续处理同一批里的 ZEOF），缓冲里还有字节就必须
+				// 立刻再喂一次，不能等下一个 500ms 超时节拍。
+				let before = ctx.pending_wire_len();
+				if before > 0 {
+					if let Err(error) = ctx.feed_wire() {
+						let _ = write_half.data_bytes(abort_sequence()).await;
+						return DriveResult::Finished {
+							ok: false,
+							message: format!("ZMODEM 失败：{error}"),
+						};
+					}
+					if ctx.pending_wire_len() < before {
+						continue;
+					}
+				}
+				return DriveResult::Idle;
+			},
 		}
 		if last_emit.elapsed() >= Duration::from_millis(120) {
 			if let Some(event) = ctx.progress_event()
@@ -463,7 +478,7 @@ async fn run_zmodem_drive(
 		return true;
 	};
 	match drive_zmodem(ctx, write_half, events, waker).await {
-		DriveResult::Idle | DriveResult::WaitingUser => true,
+		DriveResult::Idle => true,
 		DriveResult::Finished { ok, message } => {
 			if events
 				.send(ShellEvent::Control(LinkControlEvent::ZmodemFinished {
@@ -715,11 +730,11 @@ async fn pump(
 					Some(ShellRequest::ZmodemSavePath(path)) => {
 						let mut accept_error = None;
 						if let Some(ctx) = zmodem.as_mut()
-							&& let Some(session) = ctx.awaiting_save_session_mut()
+							&& let Some(session) = ctx.receiving_session_mut()
 						{
 							match path {
 								Some(path) => {
-									if let Err(error) = session.accept_offer(&path) {
+									if let Err(error) = session.set_save_target(&path) {
 										session.abort();
 										accept_error = Some(error);
 									}
@@ -772,7 +787,7 @@ async fn pump(
 				}
 			},
 
-			// ZMODEM 等对端响应时的重传节拍（等用户选文件/路径时暂停）
+			// ZMODEM 等对端响应时的重传节拍（等用户选要发送的文件时暂停）
 			_ = tokio::time::sleep(Duration::from_millis(500)),
 				if zmodem.as_ref().is_some_and(|ctx| !ctx.is_awaiting_user()) =>
 			{

@@ -755,6 +755,7 @@ async fn zmodem_roundtrip_over_ssh_channel() {
 		shell: &mut RemoteShell,
 		send_files: Vec<PathBuf>,
 		save_dir: &Path,
+		save_delay: Duration,
 		timeout: Duration,
 	) -> Outcome {
 		let deadline = Instant::now() + timeout;
@@ -769,6 +770,10 @@ async fn zmodem_roundtrip_over_ssh_channel() {
 							.expect("回复发送文件失败");
 					},
 					LinkEvent::Control(LinkControlEvent::ZmodemSaveRequest { name, .. }) => {
+						// 模拟用户在保存框里停留：转移应在后台继续，不能被对话框卡住
+						if !save_delay.is_zero() {
+							tokio::time::sleep(save_delay).await;
+						}
 						let path = save_dir.join(&name);
 						saved = Some(path.clone());
 						shell
@@ -834,7 +839,14 @@ async fn zmodem_roundtrip_over_ssh_channel() {
 	std::fs::write(&src, &data).unwrap();
 	let cmd = format!("zmodem-sz {}\n", src.display());
 	shell.write(cmd.as_bytes()).expect("发送命令失败");
-	let outcome = wait_zmodem(&mut shell, Vec::new(), &local_dir, Duration::from_secs(20)).await;
+	let outcome = wait_zmodem(
+		&mut shell,
+		Vec::new(),
+		&local_dir,
+		Duration::from_millis(800),
+		Duration::from_secs(20),
+	)
+	.await;
 	assert!(outcome.ok, "sz 传输失败：{}", outcome.message);
 	let saved = outcome.saved.expect("没有保存路径");
 	assert_eq!(std::fs::read(&saved).unwrap(), data, "sz 接收内容不一致");
@@ -855,6 +867,7 @@ async fn zmodem_roundtrip_over_ssh_channel() {
 		&mut shell,
 		vec![local_send],
 		&local_dir,
+		Duration::ZERO,
 		Duration::from_secs(20),
 	)
 	.await;

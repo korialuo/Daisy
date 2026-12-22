@@ -12,6 +12,8 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use daisy_term::{LinkControlEvent, ZmodemDirection};
 use zmodem2::{Action, Event, FileInfo, Position, Receiver, Sender};
@@ -401,48 +403,152 @@ impl SendSession {
 
 // ==================== 接收端（对端 sz） ====================
 
-struct PendingOffer {
+/// 接收中的文件。数据先写到临时文件，等界面选好保存位置后再改名过去。
+struct Delivery {
 	name: String,
-	size: Option<u64>,
+	temp_path: PathBuf,
+	/// 界面选定的最终路径；`None` 表示用户还没确认。
+	target: Option<PathBuf>,
+	completed: bool,
+	written: u64,
 }
 
 struct ReceiveFile {
 	name: String,
 	size: Option<u64>,
-	path: PathBuf,
+	delivery: usize,
 	file: File,
 	written: u64,
 }
 
+/// 对端回 ZFIN 后等 "OO" 的宽限时间。
+///
+/// lrzsz 0.12.21 在 PTY 上退出时会 `tcflush(TCIOFLUSH)`，末端的 "OO" 可能被
+/// 直接冲掉；等不到 "OO" 时不能无限重发 ZFIN，稍微等一下就按完成收尾，
+/// 并把后面紧跟的 shell 输出留给终端。
+const FINISH_GRACE: Duration = Duration::from_millis(300);
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_receive_path(name: &str) -> PathBuf {
+	let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+	let prefix = format!("daisy-zmodem-{}-{}-", std::process::id(), seq);
+	let short: String = name.chars().take(200usize.saturating_sub(prefix.len())).collect();
+	std::env::temp_dir().join(format!("{prefix}{short}"))
+}
+
+/// 把临时文件移动到用户选定的位置；跨文件系统时退化为复制后删除。
+fn move_temp_file(temp: &Path, target: &Path) -> Result<(), String> {
+	match std::fs::rename(temp, target) {
+		Ok(()) => Ok(()),
+		Err(first_error) => {
+			if std::fs::copy(temp, target).is_ok() {
+				let _ = std::fs::remove_file(temp);
+				return Ok(());
+			}
+			Err(format!("无法保存到 {}：{first_error}", target.display()))
+		},
+	}
+}
+
+/// 判断协议引擎写出的字节里是否包含 ZFIN 头。
+fn wire_has_finish(bytes: &[u8]) -> bool {
+	const PATTERNS: [&[u8]; 3] = [b"**\x18B08", b"*\x18A\x08", b"*\x18C\x08"];
+	PATTERNS
+		.iter()
+		.any(|pattern| bytes.windows(pattern.len()).any(|window| window == *pattern))
+}
+
 /// 本地接收远端 `sz` 发来的文件。
+///
+/// 收到文件描述后就立刻接受并写进临时文件，不阻塞协议等用户在保存框里操作；
+/// 界面选好路径后再把临时文件移到目标位置。
 pub struct ReceiveSession {
 	receiver: Receiver,
-	pending_offer: Option<PendingOffer>,
+	deliveries: Vec<Delivery>,
 	current: Option<ReceiveFile>,
-	completed: Vec<(String, PathBuf, u64)>,
 	aborted: bool,
+	error: Option<String>,
+	finish_sent: bool,
+	finish_sent_at: Option<Instant>,
+	finish_buf: Vec<u8>,
+	protocol_done: bool,
+	finished_emitted: bool,
+	aborted_emitted: bool,
+	leftover: Vec<u8>,
 }
 
 impl ReceiveSession {
-	/// 新建接收端（手动确认文件，等界面选完保存路径再接受）。
+	/// 新建接收端（手动确认文件，决定临时文件路径后再接受）。
 	pub fn new() -> Result<Self, String> {
 		let mut receiver =
 			Receiver::new().map_err(|error| format!("ZMODEM 初始化失败：{error}"))?;
 		receiver.set_manual_file_accept(true);
 		Ok(Self {
 			receiver,
-			pending_offer: None,
+			deliveries: Vec::new(),
 			current: None,
-			completed: Vec::new(),
 			aborted: false,
+			error: None,
+			finish_sent: false,
+			finish_sent_at: None,
+			finish_buf: Vec::new(),
+			protocol_done: false,
+			finished_emitted: false,
+			aborted_emitted: false,
+			leftover: Vec::new(),
 		})
 	}
 
 	/// 喂入来自通道的协议字节，返回消费了多少。
 	pub fn feed_wire(&mut self, data: &[u8]) -> Result<usize, String> {
+		if self.protocol_done {
+			self.leftover.extend_from_slice(data);
+			return Ok(data.len());
+		}
+		if self.finish_sent {
+			self.push_finish_tail(data);
+			return Ok(data.len());
+		}
 		self.receiver
 			.submit_wire(data)
 			.map_err(|error| format!("ZMODEM 解析失败：{error}"))
+	}
+
+	/// 处理回完 ZFIN 之后收到的字节：先剥掉十六进制头残留的行尾/流控字节，
+	/// 再看是对端的 "OO" 还是已经回到 shell 的输出。
+	fn push_finish_tail(&mut self, data: &[u8]) {
+		self.finish_buf.extend_from_slice(data);
+		// 只有孤零零一个 \r 时先等下一块，避免把后续 \n / 0x8a 当成普通输出
+		if self.finish_buf == b"\r" {
+			return;
+		}
+		let mut skip = 0;
+		if self.finish_buf.first() == Some(&0x0d) {
+			skip = 1;
+			if matches!(self.finish_buf.get(skip), Some(0x0a | 0x8a)) {
+				skip += 1;
+			}
+		} else if matches!(self.finish_buf.first(), Some(0x0a | 0x8a)) {
+			skip = 1;
+		}
+		if self.finish_buf.get(skip) == Some(&0x11) {
+			skip += 1;
+		}
+		if skip > 0 {
+			self.finish_buf.drain(..skip);
+		}
+		if self.finish_buf.is_empty() {
+			return;
+		}
+		if self.finish_buf.starts_with(b"OO") {
+			self.finish_buf.drain(..2);
+			self.leftover.append(&mut self.finish_buf);
+			self.protocol_done = true;
+		} else if self.finish_buf.len() >= 2 || self.finish_buf[0] != b'O' {
+			self.leftover.append(&mut self.finish_buf);
+			self.protocol_done = true;
+		}
 	}
 
 	/// 协议字节已写出 `n` 字节。
@@ -452,6 +558,27 @@ impl ReceiveSession {
 
 	/// 对端长时间无数据时调用，驱动重传。
 	pub fn timeout(&mut self) -> Result<(), String> {
+		if self.protocol_done {
+			return Ok(());
+		}
+		if self.finish_sent {
+			if self
+				.finish_sent_at
+				.is_some_and(|at| at.elapsed() >= FINISH_GRACE)
+			{
+				if self.finish_buf != b"O"
+					&& self.finish_buf != b"\r"
+					&& !self.finish_buf.is_empty()
+				{
+					self.leftover.append(&mut self.finish_buf);
+				} else {
+					self.finish_buf.clear();
+				}
+				self.protocol_done = true;
+			}
+			// 等 OO 期间不再重发 ZFIN，免得把帧灌进已经回到 shell 的终端
+			return Ok(());
+		}
 		self.receiver
 			.timeout()
 			.map_err(|error| format!("ZMODEM 超时处理失败：{error}"))
@@ -460,81 +587,126 @@ impl ReceiveSession {
 	/// 请求中止（排队发送 CAN 序列）。
 	pub fn abort(&mut self) {
 		self.aborted = true;
-		// 清掉待确认 offer，让上层状态机继续推进去发 CAN / 收 Aborted
-		self.pending_offer = None;
-		let _ = self.receiver.abort();
+		self.current = None;
+		self.cleanup_temp_files();
+		if !self.protocol_done {
+			let _ = self.receiver.abort();
+		}
 	}
 
-	/// 是否正在等界面选择保存路径。
-	#[must_use]
-	pub fn awaiting_path(&self) -> bool {
-		self.pending_offer.is_some()
+	fn cleanup_temp_files(&mut self) {
+		for delivery in &self.deliveries {
+			if delivery.temp_path.exists() {
+				let _ = std::fs::remove_file(&delivery.temp_path);
+			}
+		}
+		self.deliveries.clear();
 	}
 
-	/// 界面选好保存路径：创建文件并开始接收数据。
-	pub fn accept_offer(&mut self, path: &Path) -> Result<(), String> {
-		let offer = self
-			.pending_offer
-			.take()
-			.ok_or_else(|| "ZMODEM 内部错误：没有待确认的文件".to_string())?;
-		let file =
-			File::create(path).map_err(|error| format!("无法创建 {}：{error}", path.display()))?;
-		self.receiver
-			.accept_file_at(0)
-			.map_err(|error| format!("ZMODEM 接受文件失败：{error}"))?;
-		self.current = Some(ReceiveFile {
-			name: offer.name,
-			size: offer.size,
-			path: path.to_path_buf(),
-			file,
-			written: 0,
-		});
+	/// 界面选好保存路径：登记目标路径；文件已收完就立刻移动过去。
+	pub fn set_save_target(&mut self, path: &Path) -> Result<(), String> {
+		let Some(index) = self
+			.deliveries
+			.iter()
+			.position(|delivery| delivery.target.is_none())
+		else {
+			return Ok(());
+		};
+		self.deliveries[index].target = Some(path.to_path_buf());
+		if self.deliveries[index].completed {
+			let temp_path = self.deliveries[index].temp_path.clone();
+			move_temp_file(&temp_path, path)?;
+		}
 		Ok(())
+	}
+
+	/// 还没拿到界面保存路径的文件数。
+	#[must_use]
+	pub fn pending_save_count(&self) -> usize {
+		self.deliveries
+			.iter()
+			.filter(|delivery| delivery.target.is_none())
+			.count()
 	}
 
 	/// 当前进度。
 	#[must_use]
 	pub fn progress(&self) -> Option<Progress> {
-		if let Some(current) = &self.current {
-			return Some(Progress {
-				name: current.name.clone(),
-				transferred: current.written,
-				total: current.size,
-			});
-		}
-		self.pending_offer.as_ref().map(|offer| Progress {
-			name: offer.name.clone(),
-			transferred: 0,
-			total: offer.size,
+		self.current.as_ref().map(|current| Progress {
+			name: current.name.clone(),
+			transferred: current.written,
+			total: current.size,
 		})
 	}
 
 	/// 结果摘要（会话结束后）。
 	#[must_use]
 	pub fn summary(&self) -> String {
+		if let Some(error) = &self.error {
+			return format!("ZMODEM 接收失败：{error}");
+		}
 		if self.aborted {
 			return "ZMODEM 接收已取消".to_string();
 		}
-		let bytes: u64 = self.completed.iter().map(|(_, _, size)| *size).sum();
-		if self.completed.len() <= 1 {
-			match self.completed.first() {
-				Some((name, _, size)) => format!("ZMODEM 已接收 {name}（{}）", format_size(*size)),
+		let completed: Vec<&Delivery> = self
+			.deliveries
+			.iter()
+			.filter(|delivery| delivery.completed)
+			.collect();
+		let bytes: u64 = completed.iter().map(|delivery| delivery.written).sum();
+		if completed.len() <= 1 {
+			match completed.first() {
+				Some(delivery) => format!(
+					"ZMODEM 已接收 {}（{}）",
+					delivery.name,
+					format_size(delivery.written)
+				),
 				None => "ZMODEM 接收结束".to_string(),
 			}
 		} else {
 			format!(
 				"ZMODEM 已接收 {} 个文件（共 {}）",
-				self.completed.len(),
+				completed.len(),
 				format_size(bytes)
 			)
 		}
 	}
 
+	/// 取走协议结束后夹带的普通字节（通常是远端 shell 提示符）。
+	pub fn take_leftover(&mut self) -> Vec<u8> {
+		std::mem::take(&mut self.leftover)
+	}
+
 	/// 推进状态机一步。
 	pub fn next_action(&mut self) -> Result<ZAction, String> {
 		loop {
+			if self.protocol_done {
+				if self.aborted {
+					if !self.aborted_emitted {
+						self.aborted_emitted = true;
+						return Ok(ZAction::Event(ZEvent::Aborted));
+					}
+					return Ok(ZAction::Idle);
+				}
+				if self.pending_save_count() == 0 {
+					if !self.finished_emitted {
+						self.finished_emitted = true;
+						return Ok(ZAction::Event(ZEvent::SessionCompleted));
+					}
+					return Ok(ZAction::Idle);
+				}
+				// 协议已结束但用户还没在保存框确认完：保持会话，等回复
+				return Ok(ZAction::Idle);
+			}
 			match self.receiver.poll() {
-				Action::WriteWire(bytes) => return Ok(ZAction::WriteWire(bytes.to_vec())),
+				Action::WriteWire(bytes) => {
+					let bytes = bytes.to_vec();
+					if !self.finish_sent && wire_has_finish(&bytes) {
+						self.finish_sent = true;
+						self.finish_sent_at = Some(Instant::now());
+					}
+					return Ok(ZAction::WriteWire(bytes));
+				},
 				Action::WriteFile(bytes) => {
 					// 先拷出来，结束对 self.receiver 的借用，后面还要写文件并确认
 					let data = bytes.to_vec();
@@ -542,35 +714,76 @@ impl ReceiveSession {
 						.current
 						.as_mut()
 						.ok_or_else(|| "ZMODEM 内部错误：没有打开接收文件".to_string())?;
-					current.file.write_all(&data).map_err(|error| {
-						format!("写入 {} 失败：{error}", current.path.display())
-					})?;
+					let temp_path = &self.deliveries[current.delivery].temp_path;
+					current
+						.file
+						.write_all(&data)
+						.map_err(|error| format!("写入 {} 失败：{error}", temp_path.display()))?;
 					self.receiver
 						.file_written(data.len())
 						.map_err(|error| format!("ZMODEM 确认写入失败：{error}"))?;
 					current.written += data.len() as u64;
+					let index = current.delivery;
+					let written = current.written;
+					self.deliveries[index].written = written;
 				},
 				Action::Event(Event::FileStarted(info)) => {
 					let name = sanitize_remote_name(info.name);
 					let size = info.size.map(|position| u64::from(position.get()));
-					self.pending_offer = Some(PendingOffer {
+					let temp_path = temp_receive_path(&name);
+					let file = File::create(&temp_path)
+						.map_err(|error| format!("无法创建临时文件 {}：{error}", temp_path.display()))?;
+					if let Err(error) = self.receiver.accept_file_at(0) {
+						drop(file);
+						let _ = std::fs::remove_file(&temp_path);
+						return Err(format!("ZMODEM 接受文件失败：{error}"));
+					}
+					let index = self.deliveries.len();
+					self.deliveries.push(Delivery {
+						name: name.clone(),
+						temp_path,
+						target: None,
+						completed: false,
+						written: 0,
+					});
+					self.current = Some(ReceiveFile {
 						name: name.clone(),
 						size,
+						delivery: index,
+						file,
+						written: 0,
 					});
 					return Ok(ZAction::Event(ZEvent::Offer { name, size }));
 				},
 				Action::Event(Event::FileCompleted) => {
 					let event = match self.current.take() {
 						Some(current) => {
-							self.completed.push((
-								current.name.clone(),
-								current.path.clone(),
-								current.written,
-							));
-							ZEvent::FileCompleted {
-								name: current.name,
-								size: current.size,
+							let ReceiveFile {
+								name,
+								size,
+								delivery: index,
+								file,
+								written,
+							} = current;
+							drop(file);
+							let target = {
+								let delivery = &mut self.deliveries[index];
+								delivery.completed = true;
+								delivery.written = written;
+								delivery.target.clone()
+							};
+							if let Some(target) = target {
+								let temp_path = self.deliveries[index].temp_path.clone();
+								if let Err(error) = move_temp_file(&temp_path, &target) {
+									self.error = Some(error);
+									self.aborted = true;
+									self.cleanup_temp_files();
+									self.protocol_done = true;
+									self.aborted_emitted = true;
+									return Ok(ZAction::Event(ZEvent::Aborted));
+								}
 							}
+							ZEvent::FileCompleted { name, size }
 						},
 						None => ZEvent::FileCompleted {
 							name: String::new(),
@@ -580,14 +793,14 @@ impl ReceiveSession {
 					return Ok(ZAction::Event(event));
 				},
 				Action::Event(Event::SessionCompleted) => {
-					return Ok(ZAction::Event(ZEvent::SessionCompleted));
+					self.protocol_done = true;
 				},
 				Action::Event(Event::Aborted) => {
 					self.aborted = true;
-					if let Some(current) = self.current.take() {
-						drop(current.file);
-						let _ = std::fs::remove_file(&current.path);
-					}
+					self.current = None;
+					self.cleanup_temp_files();
+					self.protocol_done = true;
+					self.aborted_emitted = true;
 					return Ok(ZAction::Event(ZEvent::Aborted));
 				},
 				Action::Idle => return Ok(ZAction::Idle),
@@ -616,7 +829,7 @@ enum ZmodemStage {
 	AwaitingFiles,
 	/// 本地发送文件。
 	Sending(Box<SendSession>),
-	/// 本地接收文件（`awaiting_path()` 为真表示等保存路径）。
+	/// 本地接收文件（数据先落临时文件，界面选完保存位置后再移动）。
 	Receiving(Box<ReceiveSession>),
 }
 
@@ -659,13 +872,14 @@ impl ZmodemCtx {
 		matches!(self.stage, ZmodemStage::AwaitingFiles)
 	}
 
-	/// 是否在等界面操作（选文件或选保存路径）——此时不喂协议数据。
+	/// 是否在等界面操作（选要发送的文件）——此时不喂协议数据。
+	///
+	/// 接收方向不等界面：弹保存框的同时先把文件收进临时文件。
 	#[must_use]
 	pub fn is_awaiting_user(&self) -> bool {
 		match &self.stage {
 			ZmodemStage::AwaitingFiles => !self.cancelled,
-			ZmodemStage::Receiving(session) => session.awaiting_path() && !self.cancelled,
-			ZmodemStage::Sending(_) => false,
+			ZmodemStage::Receiving(_) | ZmodemStage::Sending(_) => false,
 		}
 	}
 
@@ -683,12 +897,18 @@ impl ZmodemCtx {
 		Ok(())
 	}
 
-	/// 如果正在等保存路径，返回接收会话以接受/取消 offer。
-	pub fn awaiting_save_session_mut(&mut self) -> Option<&mut ReceiveSession> {
+	/// 正在接收时返回接收会话，供界面回送保存路径。
+	pub fn receiving_session_mut(&mut self) -> Option<&mut ReceiveSession> {
 		match &mut self.stage {
-			ZmodemStage::Receiving(session) if session.awaiting_path() => Some(session),
-			_ => None,
+			ZmodemStage::Receiving(session) => Some(session),
+			ZmodemStage::AwaitingFiles | ZmodemStage::Sending(_) => None,
 		}
+	}
+
+	/// 还压在缓冲里、尚未喂给协议引擎的输入字节数。
+	#[must_use]
+	pub fn pending_wire_len(&self) -> usize {
+		self.wire_in.len()
 	}
 
 	/// 请求中止当前会话（发 CAN 序列并等待协议引擎报 Aborted）。
@@ -739,12 +959,7 @@ impl ZmodemCtx {
 				Ok(ZAction::Idle)
 			},
 			ZmodemStage::Sending(session) => session.next_action(),
-			ZmodemStage::Receiving(session) => {
-				if session.awaiting_path() {
-					return Ok(ZAction::Idle);
-				}
-				session.next_action()
-			},
+			ZmodemStage::Receiving(session) => session.next_action(),
 		}
 	}
 
@@ -797,7 +1012,12 @@ impl ZmodemCtx {
 
 	/// 会话结束后取走仍可能夹带的普通字节（通常是远端回来的 shell 提示符）。
 	pub fn take_leftover(&mut self) -> Vec<u8> {
-		std::mem::take(&mut self.wire_in)
+		let mut out = match &mut self.stage {
+			ZmodemStage::Receiving(session) => session.take_leftover(),
+			ZmodemStage::AwaitingFiles | ZmodemStage::Sending(_) => Vec::new(),
+		};
+		out.append(&mut self.wire_in);
+		out
 	}
 }
 
@@ -935,7 +1155,7 @@ mod tests {
 				},
 				ZAction::Event(ZEvent::Offer { name, .. }) => {
 					let path = dest_dir.join(&name);
-					recv.accept_offer(&path).expect("接受文件");
+					recv.set_save_target(&path).expect("设置保存路径");
 					saved.push(path);
 					progress = true;
 				},
@@ -1086,7 +1306,7 @@ mod tests {
 					ZAction::Event(ZEvent::Offer { name, size }) => {
 						assert_eq!(name, "from_sz.bin");
 						assert_eq!(size, Some(90_000));
-						recv.accept_offer(&dest).expect("接受文件");
+						recv.set_save_target(&dest).expect("设置保存路径");
 						progressed = true;
 					},
 					ZAction::Event(ZEvent::SessionCompleted) => {
@@ -1177,6 +1397,243 @@ mod tests {
 			std::fs::read(recv_dir.join("to_rz.bin")).expect("读 rz 落地文件"),
 			send_data
 		);
+	}
+
+	/// 对端丢了结尾的 "OO"（lrzsz 0.12.21 在 PTY 上退出时会 tcflush 冲掉）
+	/// 时，接收端仍应正常结束，并把紧随其后的 shell 输出留给终端。
+	#[test]
+	fn receiver_finishes_when_peer_loses_oo_and_keeps_shell_prompt() {
+		let tmp = tempfile::tempdir().expect("临时目录");
+		let src = tmp.path().join("a.txt");
+		std::fs::write(&src, b"hello oo").unwrap();
+		let dest = tmp.path().join("saved.txt");
+
+		let mut send = SendSession::new(&[src]).expect("发送端");
+		let mut recv = ReceiveSession::new().expect("接收端");
+		let mut to_recv: Vec<u8> = Vec::new();
+		let mut to_send: Vec<u8> = Vec::new();
+		let prompt = b"\x1b[?2004hroot@host:~# ";
+		let mut dropped_oo = false;
+		let mut send_done = false;
+		let mut recv_done = false;
+		for _round in 0..10_000 {
+			let mut progress = false;
+			loop {
+				let n = recv.feed_wire(&to_recv).expect("接收端喂数据");
+				if n == 0 {
+					break;
+				}
+				to_recv.drain(..n);
+				progress = true;
+			}
+			loop {
+				let n = send.feed_wire(&to_send).expect("发送端喂数据");
+				if n == 0 {
+					break;
+				}
+				to_send.drain(..n);
+				progress = true;
+			}
+			match send.next_action().expect("发送端推进") {
+				ZAction::WriteWire(bytes) => {
+					let len = bytes.len();
+					if bytes.as_slice() == b"OO" {
+						dropped_oo = true;
+						to_recv.extend_from_slice(prompt);
+					} else {
+						to_recv.extend_from_slice(&bytes);
+					}
+					send.wire_written(len);
+					progress = true;
+				},
+				ZAction::Event(ZEvent::SessionCompleted) => send_done = true,
+				ZAction::Event(ZEvent::Aborted) => panic!("发送被意外中止"),
+				_ => {},
+			}
+			match recv.next_action().expect("接收端推进") {
+				ZAction::WriteWire(bytes) => {
+					let len = bytes.len();
+					to_send.extend_from_slice(&bytes);
+					recv.wire_written(len);
+					progress = true;
+				},
+				ZAction::Event(ZEvent::Offer { .. }) => {
+					recv.set_save_target(&dest).expect("设置保存路径");
+					progress = true;
+				},
+				ZAction::Event(ZEvent::SessionCompleted) => recv_done = true,
+				ZAction::Event(ZEvent::Aborted) => panic!("接收被意外中止"),
+				_ => {},
+			}
+			if send_done && recv_done {
+				break;
+			}
+			assert!(progress, "内存传输卡住");
+		}
+		assert!(dropped_oo, "应模拟丢掉了 OO");
+		assert!(send_done && recv_done, "丢 OO 后接收端应正常结束");
+		assert_eq!(recv.take_leftover(), prompt.to_vec(), "shell 输出应保留给终端");
+		assert_eq!(std::fs::read(&dest).unwrap(), b"hello oo");
+	}
+
+	/// 丢 OO 且后面没有任何 shell 输出时，靠超时宽限也能收尾，不能无限重发 ZFIN。
+	#[test]
+	fn receiver_completes_after_finish_grace_without_oo() {
+		use std::time::Duration;
+
+		let tmp = tempfile::tempdir().expect("临时目录");
+		let src = tmp.path().join("a.txt");
+		std::fs::write(&src, b"grace").unwrap();
+		let dest = tmp.path().join("saved.txt");
+
+		let mut send = SendSession::new(&[src]).expect("发送端");
+		let mut recv = ReceiveSession::new().expect("接收端");
+		let mut to_recv: Vec<u8> = Vec::new();
+		let mut to_send: Vec<u8> = Vec::new();
+		let mut send_done = false;
+		for _round in 0..10_000 {
+			let mut progress = false;
+			loop {
+				let n = recv.feed_wire(&to_recv).expect("接收端喂数据");
+				if n == 0 {
+					break;
+				}
+				to_recv.drain(..n);
+				progress = true;
+			}
+			loop {
+				let n = send.feed_wire(&to_send).expect("发送端喂数据");
+				if n == 0 {
+					break;
+				}
+				to_send.drain(..n);
+				progress = true;
+			}
+			match send.next_action().expect("发送端推进") {
+				ZAction::WriteWire(bytes) => {
+					let len = bytes.len();
+					if bytes.as_slice() != b"OO" {
+						to_recv.extend_from_slice(&bytes);
+					}
+					send.wire_written(len);
+					progress = true;
+				},
+				ZAction::Event(ZEvent::SessionCompleted) => send_done = true,
+				ZAction::Event(ZEvent::Aborted) => panic!("发送被意外中止"),
+				_ => {},
+			}
+			match recv.next_action().expect("接收端推进") {
+				ZAction::WriteWire(bytes) => {
+					let len = bytes.len();
+					to_send.extend_from_slice(&bytes);
+					recv.wire_written(len);
+					progress = true;
+				},
+				ZAction::Event(ZEvent::Offer { .. }) => {
+					recv.set_save_target(&dest).expect("设置保存路径");
+					progress = true;
+				},
+				ZAction::Event(ZEvent::SessionCompleted) => {
+					panic!("还没到超时宽限就结束了")
+				},
+				ZAction::Event(ZEvent::Aborted) => panic!("接收被意外中止"),
+				_ => {},
+			}
+			if send_done && to_recv.is_empty() {
+				break;
+			}
+			assert!(progress, "内存传输卡住");
+		}
+		// 宽限时间没到：仍不应结束
+		assert_eq!(recv.next_action().unwrap(), ZAction::Idle);
+		recv.timeout().expect("超时处理");
+		assert_eq!(recv.next_action().unwrap(), ZAction::Idle);
+		std::thread::sleep(Duration::from_millis(350));
+		recv.timeout().expect("超时处理");
+		assert_eq!(
+			recv.next_action().unwrap(),
+			ZAction::Event(ZEvent::SessionCompleted)
+		);
+		assert_eq!(std::fs::read(&dest).unwrap(), b"grace");
+	}
+
+	/// 用户在保存框停留再久也不阻塞协议：目标路径可以在协议结束后才给。
+	#[test]
+	fn save_target_can_be_set_after_protocol_completes() {
+		let tmp = tempfile::tempdir().expect("临时目录");
+		let src = tmp.path().join("a.txt");
+		let data = b"delayed save".repeat(100);
+		std::fs::write(&src, &data).unwrap();
+		let dest = tmp.path().join("saved.txt");
+
+		let mut send = SendSession::new(&[src]).expect("发送端");
+		let mut recv = ReceiveSession::new().expect("接收端");
+		let mut to_recv: Vec<u8> = Vec::new();
+		let mut to_send: Vec<u8> = Vec::new();
+		let mut send_done = false;
+		for _round in 0..100_000 {
+			let mut progress = false;
+			loop {
+				let n = recv.feed_wire(&to_recv).expect("接收端喂数据");
+				if n == 0 {
+					break;
+				}
+				to_recv.drain(..n);
+				progress = true;
+			}
+			loop {
+				let n = send.feed_wire(&to_send).expect("发送端喂数据");
+				if n == 0 {
+					break;
+				}
+				to_send.drain(..n);
+				progress = true;
+			}
+			match send.next_action().expect("发送端推进") {
+				ZAction::WriteWire(bytes) => {
+					let len = bytes.len();
+					to_recv.extend_from_slice(&bytes);
+					send.wire_written(len);
+					progress = true;
+				},
+				ZAction::Event(ZEvent::SessionCompleted) => send_done = true,
+				ZAction::Event(ZEvent::Aborted) => panic!("发送被意外中止"),
+				_ => {},
+			}
+			match recv.next_action().expect("接收端推进") {
+				ZAction::WriteWire(bytes) => {
+					let len = bytes.len();
+					to_send.extend_from_slice(&bytes);
+					recv.wire_written(len);
+					progress = true;
+				},
+				ZAction::Event(ZEvent::SessionCompleted) => {
+					panic!("用户还没选保存位置就不应该结束")
+				},
+				ZAction::Event(ZEvent::Aborted) => panic!("接收被意外中止"),
+				_ => {},
+			}
+			if send_done && to_recv.is_empty() {
+				break;
+			}
+			assert!(progress, "内存传输卡住");
+		}
+		assert!(send_done);
+		assert_eq!(recv.pending_save_count(), 1);
+		assert_eq!(
+			recv.next_action().unwrap(),
+			ZAction::Idle,
+			"等用户选路径期间不算结束"
+		);
+		assert!(!dest.exists(), "用户没选路径前不能出现目标文件");
+
+		recv.set_save_target(&dest).expect("设置保存路径");
+		assert_eq!(std::fs::read(&dest).unwrap(), data);
+		assert_eq!(
+			recv.next_action().unwrap(),
+			ZAction::Event(ZEvent::SessionCompleted)
+		);
+		assert_eq!(recv.pending_save_count(), 0);
 	}
 
 	#[test]
