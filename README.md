@@ -20,6 +20,7 @@
 | 本地终端（PTY + VTE 渲染，`vim` 彩色正常） | ✅ |
 | 终端文本选择与复制粘贴（拖选 / 双击选词 / 三击选行、右键菜单复制粘贴、`⌘C` `⌘V`） | ✅ |
 | SSH：密码 / RSA 密钥双认证，IP / 域名 / IPv6 | ✅ 已在真实 Linux（CentOS Stream 9 / OpenSSH 9.9）验收 |
+| SSH：ZMODEM 文件传输（兼容远端 `rz` / `sz`，保存框 / 发送框、进度浮层、Ctrl+C 取消） | ✅ 已在真实 Debian OpenSSH + lrzsz 验收 |
 | SFTP 文件管理：浏览、上传、下载、删除、复制粘贴 | ✅ |
 | 代理隧道：SOCKS5 / HTTP CONNECT / 跳板机（ProxyJump） | ✅ |
 | 主机管理：分组树（两层）、搜索、右键菜单、拖拽排序、多标签重排 | ✅ |
