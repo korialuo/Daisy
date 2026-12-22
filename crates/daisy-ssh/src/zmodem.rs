@@ -433,7 +433,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn temp_receive_path(name: &str) -> PathBuf {
 	let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
 	let prefix = format!("daisy-zmodem-{}-{}-", std::process::id(), seq);
-	let short: String = name.chars().take(200usize.saturating_sub(prefix.len())).collect();
+	let short: String = name
+		.chars()
+		.take(200usize.saturating_sub(prefix.len()))
+		.collect();
 	std::env::temp_dir().join(format!("{prefix}{short}"))
 }
 
@@ -454,9 +457,11 @@ fn move_temp_file(temp: &Path, target: &Path) -> Result<(), String> {
 /// 判断协议引擎写出的字节里是否包含 ZFIN 头。
 fn wire_has_finish(bytes: &[u8]) -> bool {
 	const PATTERNS: [&[u8]; 3] = [b"**\x18B08", b"*\x18A\x08", b"*\x18C\x08"];
-	PATTERNS
-		.iter()
-		.any(|pattern| bytes.windows(pattern.len()).any(|window| window == *pattern))
+	PATTERNS.iter().any(|pattern| {
+		bytes
+			.windows(pattern.len())
+			.any(|window| window == *pattern)
+	})
 }
 
 /// 本地接收远端 `sz` 发来的文件。
@@ -731,8 +736,9 @@ impl ReceiveSession {
 					let name = sanitize_remote_name(info.name);
 					let size = info.size.map(|position| u64::from(position.get()));
 					let temp_path = temp_receive_path(&name);
-					let file = File::create(&temp_path)
-						.map_err(|error| format!("无法创建临时文件 {}：{error}", temp_path.display()))?;
+					let file = File::create(&temp_path).map_err(|error| {
+						format!("无法创建临时文件 {}：{error}", temp_path.display())
+					})?;
 					if let Err(error) = self.receiver.accept_file_at(0) {
 						drop(file);
 						let _ = std::fs::remove_file(&temp_path);
@@ -1472,7 +1478,11 @@ mod tests {
 		}
 		assert!(dropped_oo, "应模拟丢掉了 OO");
 		assert!(send_done && recv_done, "丢 OO 后接收端应正常结束");
-		assert_eq!(recv.take_leftover(), prompt.to_vec(), "shell 输出应保留给终端");
+		assert_eq!(
+			recv.take_leftover(),
+			prompt.to_vec(),
+			"shell 输出应保留给终端"
+		);
 		assert_eq!(std::fs::read(&dest).unwrap(), b"hello oo");
 	}
 
