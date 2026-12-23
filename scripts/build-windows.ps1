@@ -67,6 +67,118 @@ if (-not $env:LIBCLANG_PATH) {
     }
 }
 
+# ---- MSVC 环境（目标架构） ---------------------------------------------
+# 编 aarch64-pc-windows-msvc 时，C 依赖（rusqlite 的 vendored sqlcipher →
+# vendored OpenSSL）由 cc crate 编译，它要的是**目标架构**的 cl.exe：
+#   * arm64 的 cl.exe 在 VC\Tools\MSVC\<ver>\bin\Hostx64\arm64\ 下，
+#     来自「MSVC v143 ARM64 生成工具」组件；
+#   * 没告诉 cc 它在哪，cc 会退去找 clang，然后报
+#     「error occurred in cc-rs: failed to find tool "clang": program not found」。
+# 所以这里导入 vcvarsall 的环境，并把 CC / AR / RANLIB 钉到目标架构的编译器。
+$TargetArch = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+$TripleKey = $Triple.Replace('-', '_')
+
+function Get-Vswhere {
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if (-not $base) { continue }
+        $p = Join-Path $base 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+# 找任意一台带 C++ 生成工具的 VS（不按目标架构过滤：ARM64 生成工具是
+# 「使用 C++ 的桌面开发」之外的单个组件，按它过滤会把好机器判成没装）。
+function Find-VsWithCpp {
+    $vswhere = Get-Vswhere
+    if (-not $vswhere) { return $null }
+    $installs = @(& $vswhere -all -products * -prerelease `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -property installationPath)
+    if (-not $installs) {
+        $installs = @(& $vswhere -all -products * -prerelease `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+            -property installationPath)
+    }
+    foreach ($install in $installs) {
+        if (-not $install) { continue }
+        if (Test-Path (Join-Path $install 'VC\Auxiliary\Build\vcvarsall.bat')) { return $install }
+    }
+    return $null
+}
+
+function Get-ClPath {
+    $p = (& cmd /c 'where cl.exe 2>nul' | Select-Object -First 1)
+    if ($p -and (Test-Path $p)) { return $p }
+    $cmd = Get-Command cl.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { return $cmd.Source }
+    return $null
+}
+
+$vsInstall = Find-VsWithCpp
+if (-not $vsInstall) {
+    Write-Error @"
+找不到带 C++ 生成工具的 Visual Studio。
+
+装 VS2022 Build Tools（管理员 PowerShell）：
+  winget install Microsoft.VisualStudio.2022.BuildTools
+  .\vs_BuildTools.exe --quiet --wait --norestart --nocache --installPath C:\BT2022 ``
+      --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
+
+ARM64 目标还需要额外的「MSVC v143 ARM64 生成工具」组件：
+  .\vs_BuildTools.exe --modify --installPath C:\BT2022 ``
+      --add Microsoft.VisualStudio.Component.VC.Tools.ARM64
+"@
+}
+$vcvarsAll = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvarsall.bat'
+Write-Step "导入 MSVC 环境：$vcvarsAll $TargetArch"
+$envLines = & cmd /c "`"$vcvarsAll`" $TargetArch >nul 2>&1 && set"
+foreach ($line in @($envLines)) {
+    if ($line -match '^([^=]+)=(.*)$') {
+        Set-Item -Path ("env:" + $Matches[1]) -Value $Matches[2] -ErrorAction SilentlyContinue
+    }
+}
+
+$cl = Get-ClPath
+# 交叉编译时 vcvarsall arm64 会把 Hostx64\arm64 放到 PATH 最前面；
+# 万一不是它，就按目录找 ARM64 的 cl.exe。
+if ($TargetArch -eq 'arm64' -and ($cl -notmatch '\\arm64\\')) {
+    $msvcRoot = Join-Path $vsInstall 'VC\Tools\MSVC'
+    $ver = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending | Select-Object -First 1
+    $armCl = if ($ver) { Join-Path $ver.FullName 'bin\Hostx64\arm64\cl.exe' } else { $null }
+    if ($armCl -and (Test-Path $armCl)) {
+        Write-Step "改用 ARM64 编译器：$armCl"
+        $cl = $armCl
+        $env:Path = "$(Split-Path -Parent $armCl);$env:Path"
+    } else {
+        Write-Error @"
+找不到 ARM64 的 cl.exe（$msvcRoot\*\bin\Hostx64\arm64\cl.exe）。
+
+ARM64 生成工具是「使用 C++ 的桌面开发」之外的**单个组件**，要单独装：
+  .\vs_BuildTools.exe --modify --installPath C:\BT2022 ``
+      --add Microsoft.VisualStudio.Component.VC.Tools.ARM64
+"@
+    }
+}
+if (-not $cl) {
+    Write-Error "导入 MSVC 环境后仍找不到 cl.exe。目标 $TargetArch。"
+}
+
+$toolDir = Split-Path -Parent $cl
+# cc crate（编 vendored OpenSSL / sqlcipher 用）认这些带目标三元组的环境变量。
+# 它对大小写与连字符的写法都试一遍，所以三种写法都设上，别指望只设一种就够。
+foreach ($variant in @($TripleKey, $TripleKey.ToUpperInvariant())) {
+    Set-Item -Path ("env:CC_{0}" -f $variant) -Value $cl -ErrorAction SilentlyContinue
+    Set-Item -Path ("env:AR_{0}" -f $variant) -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
+    Set-Item -Path ("env:RANLIB_{0}" -f $variant) -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
+}
+$linker = Join-Path $toolDir 'link.exe'
+if (Test-Path $linker) {
+    Set-Item -Path ("env:CARGO_TARGET_{0}_LINKER" -f $TripleKey.ToUpperInvariant()) -Value $linker
+}
+Write-Step "C 编译器：$cl"
+
 $cargoArgs = @('build', '-p', 'daisy-app', '--target', $Triple)
 if (-not $DebugBuild) { $cargoArgs += '--release' }
 
