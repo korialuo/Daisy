@@ -279,12 +279,47 @@ ARM64 目标需要 clang（ring 在 Windows ARM64 上强制用 clang 编译）�
     Write-Step "clang：$clang"
 }
 
+# ---- ARM64：规避 MSVC 14.51/14.52 的 __chkstk 代码生成 bug -----------------
+# OpenSSL 的 VC-WIN64-ARM 配置带 `/Gs0`（每个函数都插 `__chkstk` 探测栈）。
+# VS2026 的 MSVC 14.51/14.52 在 ARM64 上会把 `bl __chkstk` 发在保存返回地址
+# （x30）之前：bl 先把 x30 改写掉，函数返回时跳回自己的序言，SP 跑飞后
+# 触发 0xc0000005，TLS 握手必崩（openssl/openssl#26239，实测崩在
+# ssl/statem/extensions.c:747 的 tls_parse_all_extensions；OrcaSlicer 也踩到
+# 同款并已修）。MSVC 会先处理命令行，再追加 `_CL_` 里的选项、后写生效，
+# 所以设 `_CL_=/Gs4096` 就能覆盖掉 OpenSSL 配置里的 `/Gs0`。
+if ($Arch -eq 'arm64') {
+    $env:_CL_ = '/Gs4096'
+    $profileRoot = Join-Path $Root "target\$Triple\$Profile"
+    $stamp = Join-Path $profileRoot 'openssl-gs4096.stamp'
+    if (-not (Test-Path $stamp)) {
+        $buildDir = Join-Path $profileRoot 'build'
+        $removed = 0
+        if (Test-Path $buildDir) {
+            Get-ChildItem $buildDir -Directory -Filter 'openssl-sys-*' -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                    Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue
+                    $removed++
+                }
+        }
+        if ($removed -gt 0) {
+            Write-Step "ARM64 OpenSSL 需要重编（$removed 个 openssl-sys 构建目录，改用 /Gs4096）"
+        }
+    }
+    Write-Step "ARM64 编译选项：_CL_=/Gs4096（规避 MSVC ARM64 __chkstk bug）"
+}
+
 $cargoArgs = @('build', '-p', 'daisy-app', '--target', $Triple)
 if (-not $DebugBuild) { $cargoArgs += '--release' }
 
 Write-Step "cargo $($cargoArgs -join ' ')"
 & cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) { Write-Error "构建失败" }
+if ($Arch -eq 'arm64') {
+    # 构建成功后再落标记：失败时下次仍会清掉 openssl-sys 重编
+    $profileRoot = Join-Path $Root "target\$Triple\$Profile"
+    New-Item -ItemType Directory -Path $profileRoot -Force | Out-Null
+    New-Item -ItemType File -Path (Join-Path $profileRoot 'openssl-gs4096.stamp') -Force | Out-Null
+}
 
 Write-Step "整理产物到 $Stage"
 if (Test-Path $Stage) {
