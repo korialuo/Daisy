@@ -139,10 +139,18 @@ function Find-MsvcCl {
     $ver = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue |
         Sort-Object Name -Descending | Select-Object -First 1
     if (-not $ver) { return $result }
-    $x64 = Join-Path $ver.FullName 'bin\Hostx64\cl.exe'
-    if (Test-Path $x64) { $result.X64 = $x64 }
-    $arm64 = Join-Path $ver.FullName 'bin\Hostx64\arm64\cl.exe'
-    if (Test-Path $arm64) { $result.Arm64 = $arm64 }
+    # VS2019 之后目录变了：x64 的编译器在 bin\Hostx64\x64\ 下（老版本是
+    # bin\Hostx64\cl.exe），ARM64 在 bin\Hostx64\arm64\ 下。
+    # 写死一条路径会在 VS2022/VS2026 上误判「没装 x64 编译器」，
+    # 所以这里把 bin 下面所有 cl.exe 都找出来，按所在目录分类。
+    $bin = Join-Path $ver.FullName 'bin'
+    foreach ($cl in (Get-ChildItem $bin -Recurse -Filter 'cl.exe' -File -ErrorAction SilentlyContinue)) {
+        if ($cl.FullName -match '\\arm64\\') {
+            $result.Arm64 = $cl.FullName
+        } elseif ($cl.FullName -match '\\x64\\' -or $cl.FullName -match '\\Hostx64\\cl\.exe$') {
+            $result.X64 = $cl.FullName
+        }
+    }
     return $result
 }
 
@@ -330,7 +338,7 @@ if (-not $SkipVcpkg) {
 Write-Step "体检"
 $msvcInfo = Find-MsvcCl
 $checks = @(
-    @{ Name = 'cl.exe (MSVC x64，磁盘上)'; Test = { $msvcInfo.X64 -ne $null } },
+    @{ Name = 'cl.exe (MSVC，磁盘上)'; Test = { $msvcInfo.X64 -ne $null -or $msvcInfo.Arm64 -ne $null } },
     @{ Name = 'rc.exe (资源编译)'; Test = {
             $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
             (Test-Path $sdkRoot) -and (Get-ChildItem $sdkRoot -Recurse -Filter rc.exe -ErrorAction SilentlyContinue | Select-Object -First 1) -ne $null
@@ -356,6 +364,11 @@ foreach ($c in $checks) {
 }
 
 # ARM64 生成工具是可选的：只打 x64 包时不需要，打 ARM64 包时才是硬依赖。
+if ($msvcInfo.X64) {
+    Write-Ok "cl.exe (MSVC x64)：$($msvcInfo.X64)"
+} else {
+    Write-Host "  [缺]   cl.exe (MSVC x64) —— 只影响 x64 包；ARM64 构建不需要" -ForegroundColor Yellow
+}
 if ($msvcInfo.Arm64) {
     Write-Ok "cl.exe (MSVC ARM64)：$($msvcInfo.Arm64)"
 } else {
