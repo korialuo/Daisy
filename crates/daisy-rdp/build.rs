@@ -532,7 +532,7 @@ fn configure_windows(manifest: &Path, root: &Path, out_dir: &Path) {
 	// 注意库名：vcpkg 的 zlib 1.4 起把静态库改名成 `libzs.lib`（旧的 vcpkg
 	// 与自编 zlib 是 `zlib.lib`），照旧写死 `zlib` 会在真机上得到
 	// `LNK1104: cannot open file 'zlib.lib'`。按目录里实际存在的挑一个。
-	let zlib_name = ["zlib", "libzs", "zs"]
+	let zlib_name = ["zlib", "libzs", "zs", "zlibstatic", "zlib1"]
 		.iter()
 		.find(|name| {
 			env::var("VCPKG_ROOT").is_ok_and(|root| {

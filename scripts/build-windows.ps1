@@ -145,12 +145,16 @@ foreach ($line in @($envLines)) {
 }
 if ($VcpkgRoot) {
     $env:VCPKG_ROOT = $VcpkgRoot
-    Write-Step "vcpkg：$VcpkgRoot（三元组 $Arch-windows-static）"
-    $vcpkgLib = Join-Path $VcpkgRoot "installed\$Arch-windows-static\lib"
-    $hasZlib = @('zlib.lib', 'libzs.lib', 'zs.lib') | Where-Object { Test-Path (Join-Path $vcpkgLib $_) }
+    # vcvarsall 可能还带出 VCPKG_TARGET_TRIPLET（VS 默认值），而 build.rs 会
+    # 优先用它——不清掉就会去查 installed\<别的三元组>\lib，最后报 LNK1181 找不到 zlib.lib。
+    # 这里显式钉成目标架构的静态三元组。
+    $env:VCPKG_TARGET_TRIPLET = "$Arch-windows-static"
+    Write-Step "vcpkg：$VcpkgRoot（三元组 $($env:VCPKG_TARGET_TRIPLET)）"
+    $vcpkgLib = Join-Path $VcpkgRoot "installed\$($env:VCPKG_TARGET_TRIPLET)\lib"
+    $hasZlib = @('zlib.lib', 'libzs.lib', 'zs.lib', 'zlibstatic.lib') | Where-Object { Test-Path (Join-Path $vcpkgLib $_) }
     if (-not $hasZlib) {
         Write-Error @"
-在 $vcpkgLib 里找不到 zlib 静态库（zlib.lib / libzs.lib / zs.lib）。
+在 $vcpkgLib 里找不到 zlib 静态库（zlib.lib / libzs.lib / zs.lib / zlibstatic.lib）。
 
 先运行一次依赖脚本装 OpenSSL / zlib 静态库，再重试：
   pwsh -ExecutionPolicy Bypass -File scripts\install-deps-windows.ps1
