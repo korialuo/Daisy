@@ -186,6 +186,12 @@ foreach ($variant in @($TripleKey, $TripleKey.ToUpperInvariant())) {
 Set-Item -Path 'env:TARGET_CC' -Value $cl -ErrorAction SilentlyContinue
 Set-Item -Path 'env:TARGET_AR' -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
 Set-Item -Path 'env:TARGET_RANLIB' -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
+# 最后兜底：cc crate 对 msvc 目标有时只认不带前缀的 CC（实测报
+# 「failed to find tool "clang"」时就是这条没走到目标架构的编译器）。
+# 本仓库没有要为宿主目标编译的 C 代码，所以直接钉死是安全的。
+Set-Item -Path 'env:CC' -Value $cl -ErrorAction SilentlyContinue
+Set-Item -Path 'env:AR' -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
+Set-Item -Path 'env:RANLIB' -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
 $linker = Join-Path $toolDir 'link.exe'
 if (Test-Path $linker) {
     Set-Item -Path ("env:CARGO_TARGET_{0}_LINKER" -f $TripleKey.ToUpperInvariant()) -Value $linker
