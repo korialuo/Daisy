@@ -26,15 +26,19 @@
 
 [CmdletBinding()]
 param(
-    [switch]$DebugBuild
+    [switch]$DebugBuild,
+    # 目标架构：x64（默认）或 arm64（Windows on ARM）
+    [ValidateSet('x64', 'arm64')]
+    [string]$Arch = 'x64'
 )
 
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Profile = if ($DebugBuild) { 'debug' } else { 'release' }
-$Stage = Join-Path $Root "dist\Daisy-windows-x64"
-$Zip = Join-Path $Root "dist\Daisy-windows-x64.zip"
+$Triple = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$Stage = Join-Path $Root "dist\Daisy-windows-$Arch"
+$Zip = Join-Path $Root "dist\Daisy-windows-$Arch.zip"
 
 function Write-Step([string]$Message) {
     Write-Host ""
@@ -45,10 +49,10 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Error "找不到 cargo。先装 rustup：https://rustup.rs"
 }
 
-$freerdp = Get-ChildItem (Join-Path $Root 'vendor\dist') -Directory -Filter 'freerdp-windows-*' -ErrorAction SilentlyContinue |
+$freerdp = Get-ChildItem (Join-Path $Root 'vendor\dist') -Directory -Filter "freerdp-windows-$Arch" -ErrorAction SilentlyContinue |
     Sort-Object Name | Select-Object -Last 1
 if (-not $freerdp) {
-    Write-Error "vendor\dist 下没有 freerdp-windows-* 产物。先跑 scripts\build-freerdp.ps1。"
+    Write-Error "vendor\dist 下没有 freerdp-windows-$Arch 产物。先跑 scripts\build-freerdp.ps1 -Arch $Arch。"
 }
 Write-Step "FreeRDP：$($freerdp.FullName)"
 
@@ -63,7 +67,7 @@ if (-not $env:LIBCLANG_PATH) {
     }
 }
 
-$cargoArgs = @('build', '-p', 'daisy-app')
+$cargoArgs = @('build', '-p', 'daisy-app', '--target', $Triple)
 if (-not $DebugBuild) { $cargoArgs += '--release' }
 
 Write-Step "cargo $($cargoArgs -join ' ')"
@@ -83,7 +87,7 @@ if (Test-Path $Stage) {
 }
 New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 
-$exe = Join-Path $Root "target\$Profile\daisy-app.exe"
+$exe = Join-Path $Root "target\$Triple\$Profile\daisy-app.exe"
 if (-not (Test-Path $exe)) { Write-Error "找不到 $exe" }
 # 名字统一成 daisy.exe：资源管理器里显示的名字就是文件名，不要留 -app 尾巴
 Copy-Item $exe (Join-Path $Stage 'daisy.exe')

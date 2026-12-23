@@ -29,15 +29,27 @@
 [CmdletBinding()]
 param(
     [switch]$Clean,
-    [switch]$ConfigureOnly
+    [switch]$ConfigureOnly,
+    # 目标架构：x64（默认）或 arm64（Windows on ARM）
+    [ValidateSet('x64', 'arm64')]
+    [string]$Arch = 'x64'
 )
 
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Src = Join-Path $Root 'vendor\freerdp'
-$Build = Join-Path $Root 'vendor\build\freerdp-windows-x64'
-$Prefix = Join-Path $Root 'vendor\dist\freerdp-windows-x64'
+$Build = Join-Path $Root "vendor\build\freerdp-windows-$Arch"
+$Prefix = Join-Path $Root "vendor\dist\freerdp-windows-$Arch"
+# vcpkg 三元组：静态库 + 对应架构
+$Triplet = "$Arch-windows-static"
+# 编译器的目标架构与 vcvars 脚本名
+$VcComponent = if ($Arch -eq 'arm64') {
+    'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+} else {
+    'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+}
+$VcVarsName = if ($Arch -eq 'arm64') { 'vcvarsamd64.bat' } else { 'vcvars64.bat' }
 
 function Write-Step([string]$Message) {
     Write-Host ""
@@ -92,13 +104,13 @@ function Find-VcVars {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path $vswhere)) { return $null }
     $install = & $vswhere -latest -products * `
-        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -requires $VcComponent `
         -property installationPath
     if (-not $install) { return $null }
-    $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+    $vcvars = Join-Path $install "VC\Auxiliary\Build\$VcVarsName"
     if (-not (Test-Path $vcvars)) { return $null }
     $ver = & $vswhere -latest -products * `
-        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -requires $VcComponent `
         -property installationVersion
     $major = if ($ver -match '^(\d+)\.') { [int]$Matches[1] } else { 17 }
     return [pscustomobject]@{ VcVars = $vcvars; Major = $major; Install = $install }
@@ -175,7 +187,7 @@ Write-Step "安装 vcpkg 依赖（openssl、zlib 的静态版）"
 #   * 走 `cmd /c`——本脚本 `$ErrorActionPreference = 'Stop'`，而 PowerShell 5.1
 #     会把原生程序写到 stderr 的每一行包成 ErrorRecord；vcpkg 的进度/警告都走
 #     stderr，直接把脚本打断在半路（现象就是「明明手工跑得通，脚本却报错退出」）。
-$vcpkgCmd = "`"$VcpkgRoot\vcpkg.exe`" install --classic openssl:x64-windows-static zlib:x64-windows-static"
+$vcpkgCmd = "`"$VcpkgRoot\vcpkg.exe`" install --classic openssl:$Triplet zlib:$Triplet"
 & cmd /c $vcpkgCmd
 if ($LASTEXITCODE -ne 0) { Write-Error "vcpkg install 失败" }
 
@@ -204,7 +216,7 @@ $cmakeArgs = @(
     # （msvc 目标默认是 /MD），FreeRDP 必须跟着走，否则 LNK2038 运行时不匹配。
     '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
     ('-DCMAKE_TOOLCHAIN_FILE={0}' -f $toolchainFile),
-    '-DVCPKG_TARGET_TRIPLET=x64-windows-static',
+    "-DVCPKG_TARGET_TRIPLET=$Triplet",
     '-DBUILD_SHARED_LIBS=OFF',
     '-DFREERDP_UNIFIED_BUILD=ON',
     '-DWITH_VERBOSE_WINPR_ASSERT=OFF',

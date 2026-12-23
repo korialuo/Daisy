@@ -14,3 +14,8 @@
 # `scripts/check-windows.sh` 的交叉检查也能照常跑（桩编译器不关心这个开关）。
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Windows on ARM：同样走静态 CRT（/MT），与 FreeRDP 的
+# CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded 对齐，否则链接报 LNK2038。
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -28,6 +28,20 @@ fn find_freerdp_prefix(root: &Path, kind: &str) -> PathBuf {
 		})
 		.collect();
 
+	// 目录名带架构时（`freerdp-windows-x64` / `freerdp-windows-arm64`），
+	// 必须挑**与目标架构一致**的那个：两个目录并存时按名字排序取最大的话，
+	// x64 会盖过 arm64，ARM64 目标链到 x64 的库上（能链过，但跑起来是错的架构）。
+	if let Some(arch) = target_arch_dir() {
+		let wanted = format!("freerdp-{kind}-{arch}");
+		if let Some(hit) = candidates.iter().find(|p| {
+			p.file_name()
+				.and_then(|n| n.to_str())
+				.is_some_and(|n| n == wanted)
+		}) {
+			return hit.clone();
+		}
+	}
+
 	candidates.sort();
 	candidates.pop().unwrap_or_else(|| {
 		let script = if kind == "windows" {
@@ -39,6 +53,23 @@ fn find_freerdp_prefix(root: &Path, kind: &str) -> PathBuf {
 			"在 {} 下找不到 {marker}* 产物，请先执行 {script}",
 			dist.display()
 		)
+	})
+}
+
+/// 目标架构对应的产物目录名（`x86_64` → `x64`，`aarch64` → `arm64`）。
+fn target_arch_dir() -> Option<&'static str> {
+	match env::var("CARGO_CFG_TARGET_ARCH").ok().as_deref() {
+		Some("x86_64") => Some("x64"),
+		Some("aarch64") => Some("arm64"),
+		_ => None,
+	}
+}
+
+/// vcpkg 三元组：优先用环境变量，否则按目标架构拼 `<arch>-windows-static`。
+fn vcpkg_triplet() -> String {
+	env::var("VCPKG_TARGET_TRIPLET").unwrap_or_else(|_| {
+		let arch = target_arch_dir().unwrap_or("x64");
+		format!("{arch}-windows-static")
 	})
 }
 
@@ -483,7 +514,10 @@ fn configure_windows(manifest: &Path, root: &Path, out_dir: &Path) {
 	// `VCPKG_ROOT` 是 vcpkg 的标准安装位置变量；没设就提示，不猜路径。
 	match env::var("VCPKG_ROOT") {
 		Ok(root) => {
-			let vcpkg_lib = PathBuf::from(root).join("installed/x64-windows-static/lib");
+			let vcpkg_lib = PathBuf::from(root)
+				.join("installed")
+				.join(vcpkg_triplet())
+				.join("lib");
 			println!("cargo:rustc-link-search=native={}", vcpkg_lib.display());
 		},
 		Err(_) => println!(
@@ -503,7 +537,9 @@ fn configure_windows(manifest: &Path, root: &Path, out_dir: &Path) {
 		.find(|name| {
 			env::var("VCPKG_ROOT").is_ok_and(|root| {
 				PathBuf::from(root)
-					.join("installed/x64-windows-static/lib")
+					.join("installed")
+					.join(vcpkg_triplet())
+					.join("lib")
 					.join(format!("{name}.lib"))
 					.exists()
 			})
