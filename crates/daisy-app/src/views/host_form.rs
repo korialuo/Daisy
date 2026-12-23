@@ -338,11 +338,19 @@ pub fn ui(
 
 				// 认证方式。只在**真正切换**时重建 auth——
 				// 重复点击当前选项会清掉已经填好的私钥路径
+				let key_allowed = public_key_allowed(&state.host);
+				if !key_allowed && state.host.auth.is_public_key() {
+					// 从 SSH（公钥）切到 RDP 直连时，把残留的公钥认证归一成密码，
+					// 否则界面只剩密码单选、下面的字段却仍是私钥表单
+					state.host.auth = AuthMethod::Password;
+				}
 				super::field_ui(ui, "认证", |ui| {
 					let mut use_key = state.host.auth.is_public_key();
 					let before = use_key;
-					let switched = ui.radio_value(&mut use_key, false, "密码").clicked()
-						|| ui.radio_value(&mut use_key, true, "公钥").clicked();
+					let mut switched = ui.radio_value(&mut use_key, false, "密码").clicked();
+					if key_allowed {
+						switched |= ui.radio_value(&mut use_key, true, "公钥").clicked();
+					}
 					if switched && use_key != before {
 						state.host.auth = if use_key {
 							AuthMethod::PublicKey(PublicKeyAuth {
@@ -354,6 +362,12 @@ pub fn ui(
 						};
 					}
 				});
+				if state.host.protocol == Protocol::Rdp && !key_allowed {
+					super::hint(
+						ui,
+						"RDP 直连只支持账号密码；经 SSH 跳板机转发时才显示公钥认证。",
+					);
+				}
 
 				match &mut state.host.auth {
 					AuthMethod::Password => {
@@ -423,8 +437,9 @@ pub fn ui(
 					super::hint(ui, "还没有代理。可在侧边栏「代理」页新建。");
 				}
 
-				// 跳板机只有 SSH 有意义；候选排除自己，否则成环
-				if state.host.protocol == Protocol::Ssh {
+				// 跳板机对 SSH 和 RDP 都开放：RDP 只有挂上 SSH 跳板机才允许用公钥认证。
+				// 候选排除自己，否则成环。
+				{
 					let candidates: Vec<&Host> = ssh_hosts
 						.iter()
 						.filter(|candidate| candidate.id != state.host.id)
@@ -615,6 +630,17 @@ fn jump_picker(
 	});
 }
 
+/// 能否选择「公钥」认证。
+///
+/// SSH 始终可以；RDP 协议本身只认 Windows 账号密码，只有经 SSH 跳板机
+/// 转发时才用得上 SSH 密钥，因此直连 RDP 隐藏公钥选项。
+fn public_key_allowed(host: &Host) -> bool {
+	match host.protocol {
+		Protocol::Ssh => true,
+		Protocol::Rdp => host.jump_host_id.is_some(),
+	}
+}
+
 /// 切换协议后端口应该变成什么。
 ///
 /// 只处理「端口还是原协议默认值」这一种情况（SSH 22 ↔ RDP 3389）：
@@ -730,6 +756,10 @@ fn build_input(state: &HostFormState) -> Result<HostFormInput, String> {
 	if host.protocol == Protocol::Ssh && host.username.is_none() {
 		return Err("SSH 需要填写登录用户名".to_string());
 	}
+	// RDP 直连不支持公钥：表单已隐藏该选项，这里挡住绕过 UI 的非法状态
+	if !public_key_allowed(&host) && host.auth.is_public_key() {
+		return Err("RDP 直连只支持账号密码认证".to_string());
+	}
 
 	match &host.auth {
 		AuthMethod::Password => {
@@ -827,6 +857,17 @@ mod tests {
 		// 域名与 IPv4 原样
 		state.host.host = " example.com ".to_string();
 		assert_eq!(state.probe_target().0, "example.com");
+	}
+
+	/// 公钥认证只对 SSH 与「经 SSH 跳板机转发的 RDP」开放；RDP 直连没有公钥选项。
+	#[test]
+	fn public_key_option_only_for_ssh_or_rdp_over_jump() {
+		let mut host = Host::draft(Protocol::Ssh);
+		assert!(public_key_allowed(&host), "SSH 始终允许公钥");
+		host.protocol = Protocol::Rdp;
+		assert!(!public_key_allowed(&host), "RDP 直连不显示公钥");
+		host.jump_host_id = Some(1);
+		assert!(public_key_allowed(&host), "RDP 挂上 SSH 跳板机后允许公钥");
 	}
 
 	#[test]
