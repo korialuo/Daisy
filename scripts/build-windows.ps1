@@ -131,12 +131,33 @@ ARM64 目标还需要额外的「MSVC v143 ARM64 生成工具」组件：
 "@
 }
 $vcvarsAll = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvarsall.bat'
+# vcpkg：vcvarsall 会把 VCPKG_ROOT 改成 VS 自带的那个（`<VS>\VC\vcpkg`，
+# 只有清单模式、也没装过 openssl/zlib），所以导入前先记下用户自己的根；
+# 否则 build.rs 会把链接搜索路径指到空目录，最后报 LNK1181 找不到 zlib.lib。
+$VcpkgRoot = $env:VCPKG_ROOT
+if (-not $VcpkgRoot -and (Test-Path 'C:\dev\vcpkg\vcpkg.exe')) { $VcpkgRoot = 'C:\dev\vcpkg' }
 Write-Step "导入 MSVC 环境：$vcvarsAll $TargetArch"
 $envLines = & cmd /c "`"$vcvarsAll`" $TargetArch >nul 2>&1 && set"
 foreach ($line in @($envLines)) {
     if ($line -match '^([^=]+)=(.*)$') {
         Set-Item -Path ("env:" + $Matches[1]) -Value $Matches[2] -ErrorAction SilentlyContinue
     }
+}
+if ($VcpkgRoot) {
+    $env:VCPKG_ROOT = $VcpkgRoot
+    Write-Step "vcpkg：$VcpkgRoot（三元组 $Arch-windows-static）"
+    $vcpkgLib = Join-Path $VcpkgRoot "installed\$Arch-windows-static\lib"
+    $hasZlib = @('zlib.lib', 'libzs.lib', 'zs.lib') | Where-Object { Test-Path (Join-Path $vcpkgLib $_) }
+    if (-not $hasZlib) {
+        Write-Error @"
+在 $vcpkgLib 里找不到 zlib 静态库（zlib.lib / libzs.lib / zs.lib）。
+
+先运行一次依赖脚本装 OpenSSL / zlib 静态库，再重试：
+  pwsh -ExecutionPolicy Bypass -File scripts\install-deps-windows.ps1
+"@
+    }
+} else {
+    Write-Warning "没有设置 VCPKG_ROOT，OpenSSL / zlib 的静态库可能找不到；请先运行 scripts\install-deps-windows.ps1。"
 }
 
 $cl = Get-ClPath
