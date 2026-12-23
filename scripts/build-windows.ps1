@@ -140,18 +140,26 @@ foreach ($line in @($envLines)) {
 }
 
 $cl = Get-ClPath
-# 交叉编译时 vcvarsall arm64 会把 Hostx64\arm64 放到 PATH 最前面；
-# 万一不是它，就按目录找 ARM64 的 cl.exe。
-if ($TargetArch -eq 'arm64' -and ($cl -notmatch '\\arm64\\')) {
+# cc crate（通过 find-msvc-tools）认的是「**当前 VS 环境**」：
+#   * `VSCMD_ARG_TGT_ARCH` 必须与目标架构一致（arm64 / amd64）；
+#   * PATH 里得有对应架构的 cl.exe（VS2019+ 在 bin\Hostx64\<arch>\ 下）。
+# 两者对不上时它找不到 MSVC 编译器，就退回找 clang，于是报
+# 「failed to find tool "clang": program not found」。
+$ArchDir = if ($Arch -eq 'arm64') { 'arm64' } else { 'x64' }
+Write-Step "VSCMD_ARG_TGT_ARCH=$($env:VSCMD_ARG_TGT_ARCH)"
+if ($env:VSCMD_ARG_TGT_ARCH -ne $TargetArch -or ($cl -and $cl -notmatch "\\$ArchDir\\")) {
     $msvcRoot = Join-Path $vsInstall 'VC\Tools\MSVC'
     $ver = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue |
         Sort-Object Name -Descending | Select-Object -First 1
-    $armCl = if ($ver) { Join-Path $ver.FullName 'bin\Hostx64\arm64\cl.exe' } else { $null }
-    if ($armCl -and (Test-Path $armCl)) {
-        Write-Step "改用 ARM64 编译器：$armCl"
-        $cl = $armCl
-        $env:Path = "$(Split-Path -Parent $armCl);$env:Path"
-    } else {
+    $archDir = if ($ver) { Join-Path $ver.FullName "bin\Hostx64\$ArchDir" } else { $null }
+    $archCl = if ($archDir) { Join-Path $archDir 'cl.exe' } else { $null }
+    if ($archCl -and (Test-Path $archCl)) {
+        Write-Step "改用 $ArchDir 编译器：$archCl"
+        $cl = $archCl
+        $env:Path = "$archDir;$env:Path"
+        # find-msvc-tools 用它判断「当前环境是不是目标架构」，必须一起改
+        $env:VSCMD_ARG_TGT_ARCH = $TargetArch
+    } elseif ($ArchDir -eq 'arm64') {
         Write-Error @"
 找不到 ARM64 的 cl.exe（$msvcRoot\*\bin\Hostx64\arm64\cl.exe）。
 
@@ -184,6 +192,24 @@ if (Test-Path $linker) {
 }
 Write-Step "C 编译器：$cl"
 Write-Step ("环境变量：CC_{0} / TARGET_CC / AR / RANLIB 已设置" -f $TripleKey)
+
+# 自检：用这个编译器编一个空 C 文件。工具链不对的话在这里就炸，
+# 比等 cargo 跑到一半才报「failed to find tool clang」好定位得多。
+$probe = Join-Path $env:TEMP 'daisy-cc-probe.c'
+$probeObj = Join-Path $env:TEMP 'daisy-cc-probe.obj'
+Set-Content -Path $probe -Value 'int main(void) { return 0; }' -Encoding ASCII
+$probeOut = & $cl /nologo /c $probe "/Fo:$probeObj" 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) {
+    Write-Error @"
+C 编译器自检失败（$cl）：
+$probeOut
+
+多半是环境没切到目标架构。手工做法：
+  cmd /c '"$vcvarsAll" $TargetArch && set' > %TEMP%\daisy-env.txt
+  Get-Content %TEMP%\daisy-env.txt | %% { if (\$_ -match '^([^=]+)=(.*)\$') { Set-Item -Path ("env:" + \$Matches[1]) -Value \$Matches[2] -ErrorAction SilentlyContinue } }
+"@
+}
+Write-Step "C 编译器自检通过"
 
 $cargoArgs = @('build', '-p', 'daisy-app', '--target', $Triple)
 if (-not $DebugBuild) { $cargoArgs += '--release' }
