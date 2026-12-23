@@ -292,10 +292,19 @@ fn main() -> eframe::Result {
 			.with_position(SMOKE_WINDOW_POS)
 			.with_title(window_title())
 	} else {
-		egui::ViewportBuilder::default()
+		let mut builder = egui::ViewportBuilder::default()
 			.with_inner_size(initial_window_size(&startup_config))
 			.with_min_inner_size(WINDOW_MIN_SIZE)
-			.with_title(window_title())
+			.with_title(window_title());
+		if startup_config.window.fullscreen {
+			// 上次是全屏退出：本次直接全屏启动。
+			// 全屏时不再传入保存的位置——对全屏窗口调用 set_outer_position
+			// 没意义，某些平台还会干扰全屏状态；位置留着退出全屏后再用。
+			builder = builder.with_fullscreen(true);
+		} else if let Some(position) = initial_window_position(&startup_config) {
+			builder = builder.with_position(position);
+		}
+		builder
 	}
 	.with_icon(window_icon());
 
@@ -355,6 +364,38 @@ fn initial_window_size(config: &AppConfig) -> [f32; 2] {
 		(window.width * scale).clamp(WINDOW_MIN_SIZE[0], WINDOW_MAX_SIZE),
 		(window.height * scale).clamp(WINDOW_MIN_SIZE[1], WINDOW_MAX_SIZE),
 	]
+}
+
+/// 启动时请求的窗口位置（逻辑点 → `ViewportBuilder` 需要的原生点）。
+///
+/// 与 [`initial_window_size`] 同一个口径：配置里存的是逻辑点，建成窗口时
+/// `pixels_per_point = 基准 × ui_scale`，要把 `ui_scale` 乘回去才能还原到
+/// 上次离开时的屏幕位置。没记录或数值非法时返回 `None`（交给系统摆放）。
+fn initial_window_position(config: &AppConfig) -> Option<egui::Pos2> {
+	let [x, y] = config.window.usable_position()?;
+	let scale = if config.ui_scale.is_finite() && config.ui_scale > 0.0 {
+		config.ui_scale
+	} else {
+		1.0
+	};
+	Some(egui::pos2(x * scale, y * scale))
+}
+
+/// 窗口的逻辑尺寸，用于首帧落位居中时的尺寸兜底。
+fn window_size_points(config: &AppConfig) -> [f32; 2] {
+	if config.window.is_usable() {
+		[config.window.width, config.window.height]
+	} else {
+		WINDOW_SIZE
+	}
+}
+
+/// 一帧里观察到的窗口几何（尺寸 + 位置）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowGeometry {
+	size: egui::Vec2,
+	/// 窗口左上角（逻辑点）；平台拿不到位置时为 `None`。
+	position: Option<[f32; 2]>,
 }
 
 /// 面板边框：底色 + 内边距。
@@ -598,8 +639,8 @@ struct DaisyApp {
 	smoke_term_sent: bool,
 	/// 到哪一刻才注入。
 	smoke_term_at: Option<Instant>,
-	/// 观察到但还没落盘的窗口尺寸，以及它从哪一刻开始稳定。
-	window_size_pending: Option<(egui::Vec2, Instant)>,
+	/// 观察到但还没落盘的窗口几何（尺寸 + 位置），以及它从哪一刻开始稳定。
+	window_geometry_pending: Option<(WindowGeometry, Instant)>,
 	/// 尺寸钩子还没跑的话，到哪一刻跑（见 [`SMOKE_RESIZE_ENV`]）。
 	smoke_resize_at: Option<Instant>,
 	/// 字体切换钩子剩下的步骤（见 [`SMOKE_FONTS_ENV`]），按时间升序。
@@ -671,7 +712,7 @@ impl DaisyApp {
 			smoke_term_input: None,
 			smoke_term_sent: false,
 			smoke_term_at: None,
-			window_size_pending: None,
+			window_geometry_pending: None,
 			smoke_resize_at: smoke_resize_size().map(|_| Instant::now() + SMOKE_RESIZE_DELAY),
 			smoke_fonts: smoke_font_switches(),
 			appearance_pending: false,
@@ -1008,23 +1049,35 @@ impl DaisyApp {
 		}
 	}
 
-	/// 记住窗口尺寸：等它稳定一小段时间再写进配置。
+	/// 记住窗口几何（尺寸 + 位置）以及全屏状态。
 	///
-	/// 三条不能省的判断：
-	/// ① **冒烟测试不记**——那套流程把窗口钉成 1200×800 好做截图比对，
-	///    记下来就把固定尺寸带进了用户的正常启动；
-	/// ② **最大化不记**——记下来的是一个「恢复后不会最大化」的超大窗口，
-	///    下次开出来比屏幕还大；
-	/// ③ **小于最小尺寸不记**——最小化时屏幕矩形会退化成 0。
-	fn remember_window_size(&mut self, ctx: &egui::Context) {
+	/// 规则：
+	/// ① **冒烟测试不记**——那套流程把窗口钉成固定大小/位置好做截图比对；
+	/// ② **全屏时只记 fullscreen**——全屏下的尺寸/位置是整块屏幕，记下来
+	///    会把窗口化时的尺寸与位置冲掉，退出全屏就回不去了；
+	/// ③ **最大化不记尺寸/位置**——记下来的是一个「恢复后不会最大化」的
+	///    超大窗口，下次开出来比屏幕还大（全屏状态仍照记）；
+	/// ④ **小于最小尺寸不记**——最小化时屏幕矩形会退化成 0。
+	/// 尺寸/位置稳定 `WINDOW_SIZE_SAVE_DELAY` 后才写进配置（`sync_config` 负责落盘）。
+	fn remember_window_geometry(&mut self, ctx: &egui::Context) {
 		if self.smoke_deadline.is_some() {
+			return;
+		}
+		let fullscreen = ctx.input(|input| input.viewport().fullscreen);
+		if let Some(fullscreen) = fullscreen
+			&& self.config.window.fullscreen != fullscreen
+		{
+			self.config.window.fullscreen = fullscreen;
+		}
+		if fullscreen == Some(true) {
+			self.window_geometry_pending = None;
 			return;
 		}
 		let maximized = ctx
 			.input(|input| input.viewport().maximized)
 			.unwrap_or(false);
 		if maximized {
-			self.window_size_pending = None;
+			self.window_geometry_pending = None;
 			return;
 		}
 
@@ -1036,32 +1089,86 @@ impl DaisyApp {
 			return;
 		}
 		let size = egui::vec2(size.x.round(), size.y.round());
+		// 窗口左上角（含装饰）的位置；Wayland 等拿不到时是 `None`，
+		// 此时只记尺寸、不抹掉已有位置记录
+		let position = ctx
+			.input(|input| input.viewport().outer_rect)
+			.map(|rect| [rect.min.x.round(), rect.min.y.round()]);
+		let geometry = WindowGeometry { size, position };
 
+		let size_same = (size.x - self.config.window.width).abs() < 1.0
+			&& (size.y - self.config.window.height).abs() < 1.0;
+		let position_same = match (position, self.config.window.position) {
+			(Some(new), Some(old)) => {
+				(new[0] - old[0]).abs() < 1.0 && (new[1] - old[1]).abs() < 1.0
+			},
+			// 平台拿不到新位置（Wayland）→ 不把它当成变化
+			(None, _) => true,
+			// 之前没记录过位置，这次拿到了 → 有变化
+			(Some(_), None) => false,
+		};
 		// 已经和配置一致：没有要存的东西
-		if (size.x - self.config.window.width).abs() < 1.0
-			&& (size.y - self.config.window.height).abs() < 1.0
-		{
-			self.window_size_pending = None;
+		if size_same && position_same {
+			self.window_geometry_pending = None;
 			return;
 		}
 
-		match self.window_size_pending {
-			// 尺寸没再变，且已经安静够久 → 落盘（`sync_config` 会看到 config 变了）
-			Some((pending, since)) if pending == size => {
+		match self.window_geometry_pending {
+			// 几何没再变，且已经安静够久 → 落盘（`sync_config` 会看到 config 变了）
+			Some((pending, since)) if pending == geometry => {
 				if since.elapsed() >= WINDOW_SIZE_SAVE_DELAY {
 					self.config.window.width = size.x;
 					self.config.window.height = size.y;
-					self.window_size_pending = None;
-					tracing::debug!("已记住窗口尺寸：{}×{}", size.x, size.y);
+					if let Some(position) = position {
+						self.config.window.position = Some(position);
+					}
+					self.window_geometry_pending = None;
+					tracing::debug!(
+						"已记住窗口几何：{}×{} @ {:?}",
+						size.x,
+						size.y,
+						self.config.window.position
+					);
 				} else {
 					ctx.request_repaint_after(WINDOW_SIZE_REPAINT);
 				}
 			},
 			// 刚开始变（或又变了）：重新计时
 			_ => {
-				self.window_size_pending = Some((size, Instant::now()));
+				self.window_geometry_pending = Some((geometry, Instant::now()));
 				ctx.request_repaint_after(WINDOW_SIZE_REPAINT);
 			},
+		}
+	}
+
+	/// 关闭前立即把当前窗口几何写进配置并落盘。
+	///
+	/// 窗口刚被拖动/缩放就马上关闭时可能还没到 600ms 的稳定期；
+	/// 关闭路径上不会再有下一帧来触发 `sync_config`，所以这里同步写一次。
+	fn persist_window_geometry_now(&mut self, ctx: &egui::Context) {
+		if self.smoke_deadline.is_some() {
+			return;
+		}
+		let fullscreen = ctx.input(|input| input.viewport().fullscreen);
+		if let Some(fullscreen) = fullscreen {
+			self.config.window.fullscreen = fullscreen;
+		}
+		let maximized = ctx
+			.input(|input| input.viewport().maximized)
+			.unwrap_or(false);
+		if fullscreen != Some(true) && !maximized {
+			let size = ctx.viewport_rect().size();
+			if size.x >= WINDOW_MIN_SIZE[0] && size.y >= WINDOW_MIN_SIZE[1] {
+				self.config.window.width = size.x.round();
+				self.config.window.height = size.y.round();
+			}
+			if let Some(rect) = ctx.input(|input| input.viewport().outer_rect) {
+				self.config.window.position = Some([rect.min.x.round(), rect.min.y.round()]);
+			}
+		}
+		self.window_geometry_pending = None;
+		if let Err(error) = self.config.save(&self.paths.config_file()) {
+			tracing::warn!("关闭前保存窗口几何失败：{error}");
 		}
 	}
 
@@ -1756,6 +1863,8 @@ impl eframe::App for DaisyApp {
 		if ctx.input(|input| input.viewport().close_requested()) && !self.close_watchdog_started {
 			self.close_watchdog_started = true;
 			tracing::info!("[CLOSE] egui close_requested received");
+			// 趁窗口信息还在，立刻把当前尺寸/位置/全屏状态落盘
+			self.persist_window_geometry_now(ctx);
 			// 主动断开，别把远端会话晾着等 TCP 超时。
 			self.sessions.disconnect_all();
 			// 看门狗：eframe 在「有活动 RDP 会话」时收不到第二次
@@ -1844,11 +1953,17 @@ impl eframe::App for DaisyApp {
 		// 首帧检查一次，离屏才挪主屏居中；在屏内则不打扰。
 		if !self.window_checked {
 			self.window_checked = true;
-			placement::ensure_window_visible(frame, ui.ctx(), WINDOW_SIZE);
+			// 居中按实际窗口尺寸算：上次关闭时可能改过大小
+			let size = ui
+				.ctx()
+				.input(|input| input.viewport().inner_rect)
+				.map(|rect| [rect.width(), rect.height()])
+				.unwrap_or_else(|| window_size_points(&self.config));
+			placement::ensure_window_visible(frame, ui.ctx(), size);
 		}
-		// 先记尺寸再同步配置：这样「攒够时间」的那一帧就能立刻落盘，
+		// 先记几何再同步配置：这样「攒够时间」的那一帧就能立刻落盘，
 		// 不用等下一次输入事件把事件循环叫醒
-		self.remember_window_size(ui.ctx());
+		self.remember_window_geometry(ui.ctx());
 		self.sync_config(ui.ctx());
 		self.pump_probe();
 
@@ -2683,6 +2798,7 @@ mod tests {
 			window: daisy_core::config::WindowConfig {
 				width: 1200.0,
 				height: 800.0,
+				..daisy_core::config::WindowConfig::default()
 			},
 			..AppConfig::default()
 		};
@@ -2695,7 +2811,44 @@ mod tests {
 		config.window = daisy_core::config::WindowConfig {
 			width: 0.0,
 			height: 0.0,
+			..daisy_core::config::WindowConfig::default()
 		};
 		assert_eq!(initial_window_size(&config), WINDOW_SIZE);
+	}
+
+	/// 恢复窗口位置同样要把界面缩放乘回去；没记录/非法值就当没有位置。
+	#[test]
+	fn restored_window_position_scales_with_ui() {
+		let mut config = AppConfig {
+			window: daisy_core::config::WindowConfig {
+				position: Some([120.0, 80.0]),
+				..daisy_core::config::WindowConfig::default()
+			},
+			..AppConfig::default()
+		};
+		assert_eq!(
+			initial_window_position(&config),
+			Some(egui::pos2(120.0, 80.0))
+		);
+
+		config.ui_scale = 1.25;
+		assert_eq!(
+			initial_window_position(&config),
+			Some(egui::pos2(150.0, 100.0))
+		);
+
+		// 负坐标是合法的（副屏在主屏左侧/上方）
+		config.ui_scale = 1.0;
+		config.window.position = Some([-1920.0, -40.0]);
+		assert_eq!(
+			initial_window_position(&config),
+			Some(egui::pos2(-1920.0, -40.0))
+		);
+
+		// 没记录 / NaN：交给系统摆放
+		config.window.position = None;
+		assert_eq!(initial_window_position(&config), None);
+		config.window.position = Some([f32::NAN, 10.0]);
+		assert_eq!(initial_window_position(&config), None);
 	}
 }

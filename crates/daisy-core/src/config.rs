@@ -193,12 +193,14 @@ impl Default for TerminalConfig {
 	}
 }
 
-/// 窗口尺寸（逻辑点）。
+/// 窗口尺寸与摆放（逻辑点）。
 ///
 /// 存在配置里而不是交给系统的「恢复上次位置」：
 /// ① 三个平台的口径一致，不依赖各自的窗口服务器；
 /// ② 用户能手工改、能被备份带过去；
-/// ③ 窗口位置仍由系统管（多屏插拔时系统比我们更清楚该摆哪）。
+/// ③ 多屏插拔由 `placement::ensure_window_visible` 在首帧兜底——
+///    上次所在显示器本次不在线时，窗口会被挪回当前主屏居中，
+///    不会落在看不见的坐标上。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowConfig {
@@ -206,6 +208,17 @@ pub struct WindowConfig {
 	pub width: f32,
 	/// 高度（逻辑点）。
 	pub height: f32,
+	/// 上次离开时窗口左上角位置（逻辑点，与 `width`/`height` 同一口径）。
+	///
+	/// `None` 表示没有记录（老配置或窗口系统拿不到位置），由系统决定。
+	#[serde(default)]
+	pub position: Option<[f32; 2]>,
+	/// 上次是否全屏；下次启动直接全屏。
+	///
+	/// 全屏期间不会覆盖 `width`/`height`/`position`，所以退出全屏后
+	/// 仍能回到全屏前的大小与位置。
+	#[serde(default)]
+	pub fullscreen: bool,
 }
 
 impl Default for WindowConfig {
@@ -213,6 +226,8 @@ impl Default for WindowConfig {
 		Self {
 			width: 1180.0,
 			height: 760.0,
+			position: None,
+			fullscreen: false,
 		}
 	}
 }
@@ -222,6 +237,13 @@ impl WindowConfig {
 	#[must_use]
 	pub fn is_usable(&self) -> bool {
 		self.width.is_finite() && self.height.is_finite() && self.width > 0.0 && self.height > 0.0
+	}
+
+	/// 记录的位置是否可用（两个分量都必须是有限数）。
+	#[must_use]
+	pub fn usable_position(&self) -> Option<[f32; 2]> {
+		self.position
+			.filter(|[x, y]| x.is_finite() && y.is_finite())
 	}
 }
 
@@ -547,6 +569,8 @@ mod tests {
 			window: WindowConfig {
 				width: 1440.0,
 				height: 900.0,
+				position: Some([120.0, 80.0]),
+				fullscreen: true,
 			},
 			..AppConfig::default()
 		};
@@ -557,11 +581,35 @@ mod tests {
 	}
 
 	#[test]
+	fn old_window_section_defaults_position_and_fullscreen() {
+		let raw = "[window]\nwidth = 1000.0\nheight = 700.0\n";
+		let config = AppConfig::from_toml_str(raw).expect("反序列化失败");
+		assert_eq!(config.window.width, 1000.0);
+		assert_eq!(config.window.height, 700.0);
+		assert_eq!(config.window.position, None);
+		assert!(!config.window.fullscreen);
+	}
+
+	#[test]
+	fn non_finite_window_position_is_ignored() {
+		let mut window = WindowConfig {
+			position: Some([f32::NAN, 10.0]),
+			..WindowConfig::default()
+		};
+		assert_eq!(window.usable_position(), None);
+		window.position = Some([f32::INFINITY, 10.0]);
+		assert_eq!(window.usable_position(), None);
+		window.position = Some([-120.0, 40.0]);
+		assert_eq!(window.usable_position(), Some([-120.0, 40.0]));
+	}
+
+	#[test]
 	fn zero_window_size_is_rejected() {
 		let config = AppConfig {
 			window: WindowConfig {
 				width: 0.0,
 				height: 900.0,
+				..WindowConfig::default()
 			},
 			..AppConfig::default()
 		};
