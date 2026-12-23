@@ -57,12 +57,34 @@ if (-not $freerdp) {
 Write-Step "FreeRDP：$($freerdp.FullName)"
 
 # libclang：bindgen 靠它解析头文件。没有就提前报，别等到链接阶段。
+# LLVM 不一定装在 `C:\Program Files\LLVM`：也可能是 `C:\LLVM`（winget 自定义路径）、
+# 或者只在 PATH 上。按 clang.exe 所在目录、常见目录依次找，别再写死一条路径。
 if (-not $env:LIBCLANG_PATH) {
-    $llvm = Get-ChildItem 'C:\Program Files\LLVM\bin\libclang.dll' -ErrorAction SilentlyContinue
-    if ($llvm) {
-        $env:LIBCLANG_PATH = Split-Path -Parent $llvm.FullName
-        Write-Step "自动设置 LIBCLANG_PATH=$env:LIBCLANG_PATH"
-    } else {
+    $candidates = @()
+    $clangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($clangCmd -and $clangCmd.Source) {
+        $candidates += (Join-Path (Split-Path -Parent $clangCmd.Source) 'libclang.dll')
+    }
+    $candidates += @(
+        'C:\Program Files\LLVM\bin\libclang.dll',
+        'C:\LLVM\bin\libclang.dll',
+        (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll')
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path $candidate)) {
+            $env:LIBCLANG_PATH = Split-Path -Parent $candidate
+            Write-Step "自动设置 LIBCLANG_PATH=$env:LIBCLANG_PATH"
+            break
+        }
+    }
+    if (-not $env:LIBCLANG_PATH) {
+        $where = (& cmd /c 'where libclang.dll 2>nul' | Select-Object -First 1)
+        if ($where -and (Test-Path $where)) {
+            $env:LIBCLANG_PATH = Split-Path -Parent $where
+            Write-Step "自动设置 LIBCLANG_PATH=$env:LIBCLANG_PATH"
+        }
+    }
+    if (-not $env:LIBCLANG_PATH) {
         Write-Warning "没找到 libclang.dll。若 bindgen 报错，装 LLVM：winget install LLVM.LLVM"
     }
 }
