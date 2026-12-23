@@ -207,18 +207,17 @@ fn configure_freerdp_logging(log_dir: &std::path::Path) -> std::path::PathBuf {
 	// SAFETY: 只在 main 开头单线程调用一次，之后不再改这些变量。
 	// FreeRDP 读它们的方式是 getenv，不会保留指针。
 	unsafe {
-		if std::env::var("DAISY_FREERDP_LOG").ok().as_deref() == Some("1") {
-			// 调试模式：CONSOLE appender + 全局 DEBUG。文件 appender 在本机
-			// 实测不落盘（文件建了但 0 字节）；按 tag 单独 SetLogLevel 也
-			// 实测无效（cliprdr 一条 DEBUG 都不出，原因未明）——全局 DEBUG
-			// 是唯一可靠的路，诊断用完即关
-			std::env::set_var("WLOG_APPENDER", "CONSOLE");
-			std::env::set_var("WLOG_LEVEL", "DEBUG");
-		} else {
-			std::env::set_var("WLOG_APPENDER", "FILE");
-			std::env::set_var("WLOG_FILEAPPENDER_OUTPUT_FILE_PATH", &path);
-			std::env::set_var("WLOG_LEVEL", "WARN");
-		}
+		let debug = std::env::var("DAISY_FREERDP_LOG").ok().as_deref() == Some("1");
+		// WLog 的 FileAppender 把 `..._PATH` 当**目录**、`..._NAME` 当文件名
+		// （FileAppender.c: `winpr_PathMakePath(FilePath)` 后
+		// `GetCombinedPath(FilePath, FileName)`）。以前把完整的
+		// `...\freerdp.log` 塞进 PATH、又不设 NAME，结果永远打不开文件——
+		// 日志一直 0 字节，排查崩溃时什么也看不到。
+		std::env::set_var("WLOG_APPENDER", "FILE");
+		std::env::set_var("WLOG_FILEAPPENDER_OUTPUT_FILE_PATH", log_dir);
+		std::env::set_var("WLOG_FILEAPPENDER_OUTPUT_FILE_NAME", "freerdp.log");
+		// DAISY_FREERDP_LOG=1 时输出逐条协议日志到同一个文件，诊断用完即关
+		std::env::set_var("WLOG_LEVEL", if debug { "DEBUG" } else { "WARN" });
 	}
 	// 目录与空文件都先建好：路径写错或无权限时能立刻看出来，
 	// 而不用等到连接失败、想查原因时才发现日志压根没落盘。
@@ -1886,12 +1885,15 @@ impl eframe::App for DaisyApp {
 
 		// ---- 状态栏 ----
 		// 最先添加才能横跨整个窗口宽度；晚于侧边栏就只剩右侧那半截。
-		egui::Panel::bottom("status_bar")
+		let status_bar = egui::Panel::bottom("status_bar")
 			.frame(
 				panel_frame(tokens.bg_deep, 12, 5)
 					.stroke(egui::Stroke::new(0.5, tokens.border_soft)),
 			)
 			.show(ui, |ui| {
+				// 状态栏只是读数，不是可编辑文本：关掉标签可选中，
+				// 避免鼠标移上来变成 I 字形文本光标。
+				ui.style_mut().interaction.selectable_labels = false;
 				ui.horizontal(|ui| {
 					// 一个点的信息量比「已加密」四个字更直接：
 					// 一眼就知道加密库开没开
@@ -1931,10 +1933,53 @@ impl eframe::App for DaisyApp {
 					// RTT 刻意不显示：客户端角色下 Windows 主机不发 RTT 测量
 					// 请求，那个读数恒为 0，摆出来比不摆更误导（见 `LinkStats`）。
 					if let Some(link) = self.sessions.active_link_stats() {
-						ui.add_space(design::GAP_MD);
-						let mut text = format!("带宽 {}", link.bandwidth_text());
-						text.push_str(&format!(" · {}", link.fps_text()));
-						design::caption(ui, text, tokens.text_muted);
+						// 与 SSH 资源读数保持同样的空隙与分色风格
+						ui.add_space(design::GAP_MD * 3.0);
+						let bandwidth = ui.label(
+							egui::RichText::new(format!("带宽 {}", link.bandwidth_text()))
+								.size(design::FONT_XS)
+								.color(tokens.success_text),
+						);
+						bandwidth.on_hover_text("RDP 链路实测带宽");
+						design::caption(ui, "·", tokens.text_faint);
+						let fps = ui.label(
+							egui::RichText::new(format!("帧率 {}", link.fps_text()))
+								.size(design::FONT_XS)
+								.color(tokens.accent_text),
+						);
+						fps.on_hover_text("最近一个统计窗口的帧率");
+					}
+
+					// SSH 会话显示远端 CPU / 内存 / 物理网卡吞吐。
+					// 终端空闲时没有输出事件，靠定时重绘等后台采样更新。
+					if self.sessions.active_has_ssh_metrics() {
+						ui.ctx()
+							.request_repaint_after(std::time::Duration::from_secs(1));
+					}
+					if let Some(metrics) = self.sessions.active_ssh_metrics() {
+						// 和左侧「主机 / 代理 / 会话」留出明显的空隙
+						ui.add_space(design::GAP_MD * 3.0);
+						let detail = metrics.detail_text();
+						let cpu = ui.label(
+							egui::RichText::new(metrics.cpu_text())
+								.size(design::FONT_XS)
+								.color(tokens.accent_text),
+						);
+						cpu.on_hover_text(&detail);
+						design::caption(ui, "·", tokens.text_faint);
+						let memory = ui.label(
+							egui::RichText::new(metrics.memory_text())
+								.size(design::FONT_XS)
+								.color(tokens.warn),
+						);
+						memory.on_hover_text(&detail);
+						design::caption(ui, "·", tokens.text_faint);
+						let network = ui.label(
+							egui::RichText::new(metrics.network_text())
+								.size(design::FONT_XS)
+								.color(tokens.success_text),
+						);
+						network.on_hover_text(&detail);
 					}
 
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1981,6 +2026,12 @@ impl eframe::App for DaisyApp {
 					});
 				});
 			});
+		if let Some(pointer) = ui.ctx().pointer_hover_pos()
+			&& status_bar.response.rect.contains(pointer)
+		{
+			// 保持箭头光标：覆盖按钮/文本控件在本区域设的光标图标
+			ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+		}
 
 		// ---- 侧边栏 ----
 		egui::Panel::left("sidebar")
