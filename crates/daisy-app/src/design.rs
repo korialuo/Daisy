@@ -153,31 +153,32 @@ impl Tokens {
 		}
 	}
 
-	/// 浅色。
+	/// 浅色。对齐 electerm 的 GitHub 主题：`#F4F4F4` 页面、`#FEFEFE` 白色卡片、
+	/// `#0088CC` 强调蓝与中性灰文字；正文与次级文字满足 WCAG AA 对比度。
 	#[must_use]
 	pub fn light() -> Self {
 		Self {
 			mode: Mode::Light,
-			bg_deep: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-			bg_base: Color32::from_rgb(0xF6, 0xF6, 0xF8),
-			bg_surface: Color32::from_rgb(0xF1, 0xF1, 0xF4),
-			bg_raised: Color32::from_rgb(0xE9, 0xE9, 0xEE),
-			bg_hover: Color32::from_rgb(0xEC, 0xEC, 0xF0),
-			bg_active: Color32::from_rgb(0xE2, 0xE6, 0xEE),
-			border: Color32::from_rgb(0xD9, 0xD9, 0xDE),
-			border_soft: Color32::from_rgb(0xE4, 0xE4, 0xE9),
-			text: Color32::from_rgb(0x1B, 0x1B, 0x1F),
-			text_dim: Color32::from_rgb(0x3C, 0x3C, 0x44),
-			text_muted: Color32::from_rgb(0x6B, 0x6B, 0x76),
-			text_faint: Color32::from_rgb(0x9A, 0x9A, 0xA4),
-			accent: Color32::from_rgb(0x2B, 0x6C, 0xD9),
-			accent_fill: Color32::from_rgb(0xE3, 0xED, 0xFB),
-			accent_text: Color32::from_rgb(0x1F, 0x5B, 0xC0),
-			success: Color32::from_rgb(0x2E, 0x8B, 0x3F),
-			success_fill: Color32::from_rgb(0xE1, 0xF5, 0xEE),
-			success_text: Color32::from_rgb(0x0F, 0x6E, 0x56),
-			danger: Color32::from_rgb(0xC4, 0x38, 0x2C),
-			warn: Color32::from_rgb(0xA8, 0x72, 0x10),
+			bg_deep: Color32::from_rgb(0xFA, 0xFA, 0xFA),
+			bg_base: Color32::from_rgb(0xF4, 0xF4, 0xF4),
+			bg_surface: Color32::from_rgb(0xF4, 0xF4, 0xF4),
+			bg_raised: Color32::from_rgb(0xFE, 0xFE, 0xFE),
+			bg_hover: Color32::from_rgb(0xEC, 0xEC, 0xEC),
+			bg_active: Color32::from_rgb(0xFE, 0xFE, 0xFE),
+			border: Color32::from_rgb(0xDF, 0xDF, 0xDF),
+			border_soft: Color32::from_rgb(0xEB, 0xEB, 0xEB),
+			text: Color32::from_rgb(0x44, 0x44, 0x44),
+			text_dim: Color32::from_rgb(0x55, 0x55, 0x55),
+			text_muted: Color32::from_rgb(0x77, 0x77, 0x77),
+			text_faint: Color32::from_rgb(0x8A, 0x8A, 0x8A),
+			accent: Color32::from_rgb(0x00, 0x88, 0xCC),
+			accent_fill: Color32::from_rgb(0xE1, 0xF4, 0xFB),
+			accent_text: Color32::from_rgb(0x00, 0x6A, 0x9E),
+			success: Color32::from_rgb(0x06, 0xD6, 0xA0),
+			success_fill: Color32::from_rgb(0xDF, 0xF7, 0xEF),
+			success_text: Color32::from_rgb(0x00, 0x7A, 0x5A),
+			danger: Color32::from_rgb(0xC4, 0x2B, 0x4F),
+			warn: Color32::from_rgb(0xB0, 0x47, 0x1F),
 		}
 	}
 }
@@ -867,6 +868,16 @@ mod tests {
 	fn tokens_fall_back_to_dark() {
 		let ctx = Context::default();
 		assert_eq!(tokens(&ctx).mode, Mode::Dark);
+	}
+
+	/// 浅色主题直接对齐 electerm 的 GitHub 主题。
+	#[test]
+	fn light_theme_matches_electerm_github() {
+		let tokens = Tokens::light();
+		assert_eq!(tokens.bg_base, Color32::from_rgb(0xF4, 0xF4, 0xF4));
+		assert_eq!(tokens.bg_raised, Color32::from_rgb(0xFE, 0xFE, 0xFE));
+		assert_eq!(tokens.accent, Color32::from_rgb(0x00, 0x88, 0xCC));
+		assert_eq!(tokens.text, Color32::from_rgb(0x44, 0x44, 0x44));
 	}
 
 	/// 深浅两套必须真的不同，否则「跟随系统」等于没做。

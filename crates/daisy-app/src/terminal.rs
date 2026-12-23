@@ -193,6 +193,8 @@ pub struct TerminalView {
 	zmodem_active: bool,
 	/// ZMODEM 右下角状态条文案（传输中显示进度）。
 	zmodem_status: Option<String>,
+	/// SSH 远端资源监控；本地终端没有。
+	ssh_metrics: Option<daisy_ssh::metrics::MetricsWatch>,
 }
 
 impl TerminalView {
@@ -223,6 +225,7 @@ impl TerminalView {
 			info_notice: None,
 			zmodem_active: false,
 			zmodem_status: None,
+			ssh_metrics: None,
 		})
 	}
 
@@ -281,12 +284,43 @@ impl TerminalView {
 			info_notice: None,
 			zmodem_active: false,
 			zmodem_status: None,
+			ssh_metrics: None,
 		})
+	}
+
+	/// 接上 SSH 会话的资源监控。
+	pub fn set_ssh_metrics(&mut self, metrics: daisy_ssh::metrics::MetricsWatch) {
+		self.ssh_metrics = Some(metrics);
+	}
+
+	/// 当前 SSH 会话的资源快照；断开后不再返回旧数据。
+	#[must_use]
+	pub fn ssh_metrics(&self) -> Option<daisy_ssh::metrics::SshMetrics> {
+		if self.is_disconnected() {
+			return None;
+		}
+		self.ssh_metrics.as_ref().and_then(|watch| watch.latest())
+	}
+
+	/// 当前视图是否挂了 SSH 资源监控。
+	#[must_use]
+	pub fn has_ssh_metrics(&self) -> bool {
+		self.ssh_metrics.is_some()
+	}
+
+	/// 只让当前活动标签页采样；非活动或已断开时暂停远端命令。
+	pub fn set_metrics_active(&mut self, active: bool) {
+		if let Some(watch) = &self.ssh_metrics {
+			watch.set_active(active && !self.is_disconnected());
+		}
 	}
 
 	/// 结束会话。让对端收到关闭，而不是只看到连接断开。
 	pub fn close(&mut self) -> Result<bool> {
-		Ok(self.session.kill()?)
+		let killed = self.session.kill()?;
+		// 断开后释放监控任务与它持有的 SSH 会话引用
+		self.ssh_metrics = None;
+		Ok(killed)
 	}
 
 	/// 链路是否已经结束（用户断开、远端关闭、进程退出都算）。
@@ -346,6 +380,7 @@ impl TerminalView {
 		// 标题（一 `cd` 就变），标签页要的是数据库里配的服务器名，不是远端路径。
 		let update = self.session.pump();
 		if update.exited.is_some() || self.session.is_exited() {
+			self.ssh_metrics = None;
 			self.write_ended_notice();
 		}
 		// ZMODEM 控制面事件（弹窗选文件 / 保存路径 / 进度 / 结果）

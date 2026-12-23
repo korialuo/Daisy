@@ -27,6 +27,7 @@ pub mod channel;
 pub mod error;
 pub mod jump;
 pub mod key;
+pub mod metrics;
 pub mod session;
 pub mod sftp;
 mod zmodem;

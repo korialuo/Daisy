@@ -34,6 +34,26 @@ const ANSI_FALLBACK: [Color32; 16] = [
 	Color32::from_rgb(0xFF, 0xFF, 0xFF),
 ];
 
+/// electerm GitHub 浅色主题的 ANSI 16 色（来自 iTerm2-Color-Schemes/electerm/GitHub）。
+const ANSI_GITHUB_LIGHT: [Color32; 16] = [
+	Color32::from_rgb(0x3E, 0x3E, 0x3E),
+	Color32::from_rgb(0x97, 0x0B, 0x16),
+	Color32::from_rgb(0x07, 0x96, 0x2A),
+	Color32::from_rgb(0xC5, 0xBB, 0x94),
+	Color32::from_rgb(0x00, 0x3E, 0x8A),
+	Color32::from_rgb(0xE9, 0x46, 0x91),
+	Color32::from_rgb(0x7C, 0xC4, 0xDF),
+	Color32::from_rgb(0xB2, 0xB2, 0xB2),
+	Color32::from_rgb(0x66, 0x66, 0x66),
+	Color32::from_rgb(0xDE, 0x00, 0x00),
+	Color32::from_rgb(0x7A, 0xC8, 0x95),
+	Color32::from_rgb(0xD7, 0xB6, 0x00),
+	Color32::from_rgb(0x2E, 0x6C, 0xBA),
+	Color32::from_rgb(0xF2, 0x95, 0x92),
+	Color32::from_rgb(0x00, 0xC7, 0xCB),
+	Color32::from_rgb(0xFF, 0xFF, 0xFF),
+];
+
 /// 终端配色。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
@@ -79,12 +99,13 @@ impl Palette {
 	#[must_use]
 	pub fn daisy_light() -> Self {
 		Self {
-			foreground: Color32::from_rgb(0x1F, 0x23, 0x28),
-			background: Color32::from_rgb(0xFA, 0xFA, 0xFA),
-			cursor: Color32::from_rgb(0x0A, 0x66, 0xC2),
-			cursor_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-			selection: Color32::from_rgb(0xCD, 0xE3, 0xF7),
-			ansi: ANSI_FALLBACK,
+			// electerm GitHub 主题的终端配色
+			foreground: Color32::from_rgb(0x3E, 0x3E, 0x3E),
+			background: Color32::from_rgb(0xF4, 0xF4, 0xF4),
+			cursor: Color32::from_rgb(0x3F, 0x3F, 0x3F),
+			cursor_text: Color32::from_rgb(0xF4, 0xF4, 0xF4),
+			selection: Color32::from_rgb(0xA9, 0xC1, 0xE2),
+			ansi: ANSI_GITHUB_LIGHT,
 		}
 	}
 
@@ -175,9 +196,12 @@ mod tests {
 	}
 
 	#[test]
-	fn light_and_dark_share_the_ansi_table() {
-		// 内容显式指定的颜色不随主题翻转，否则同一输出在两种主题下难认
-		assert_eq!(Palette::daisy_light().ansi, Palette::daisy_dark().ansi);
+	fn light_palette_uses_electerm_github_colors() {
+		let palette = Palette::daisy_light();
+		assert_eq!(palette.background, Color32::from_rgb(0xF4, 0xF4, 0xF4));
+		assert_eq!(palette.foreground, Color32::from_rgb(0x3E, 0x3E, 0x3E));
+		assert_eq!(palette.selection, Color32::from_rgb(0xA9, 0xC1, 0xE2));
+		assert_eq!(palette.ansi, ANSI_GITHUB_LIGHT);
 	}
 
 	#[test]

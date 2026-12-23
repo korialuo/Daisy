@@ -24,8 +24,11 @@
 | SFTP 文件管理：浏览、上传、下载、删除、复制粘贴 | ✅ |
 | 代理隧道：SOCKS5 / HTTP CONNECT / 跳板机（ProxyJump） | ✅ |
 | 主机管理：分组树（两层）、搜索、右键菜单、拖拽排序、多标签重排 | ✅ |
-| 主题（深/浅）、界面缩放、终端字号与配色 | ✅ |
+| 主题（深色 / 浅色，浅色为 electerm GitHub 配色）、界面缩放、终端字号与配色 | ✅ |
 | 全局提示浮层、状态栏、日志落盘 | ✅ |
+| 会话页签：左侧连接状态圆点（连接中/绿、断开/红），`RDP` / `SSH` 徽标用协议色 | ✅ |
+| 窗口：记住上次大小、位置与全屏状态；上次所在显示器不在线时自动回到当前主屏 | ✅ |
+| SSH：底部状态栏远端资源监控（CPU / 内存 / 物理网卡吞吐，2 秒采样，悬停看逐网卡明细） | ✅ |
 | RDP：连接、认证、画面显示（FreeRDP 3.x FFI + 专用会话线程） | ✅ 已在真实 Windows Server 上验证出图 |
 | RDP：键鼠输入注入（键盘扫描码、鼠标按键、滚轮，含坐标反变换） | ✅ 真实 Windows 上验证操作生效 |
 | RDP：画面缩放四档（适应窗口 / 铺满 / 原始大小 / 自定义 25%–400%，按主机记忆） | ✅ |
@@ -36,8 +39,8 @@
 | RDP：分辨率动态调整（跟随窗口 / 固定档，按主机记忆） | ✅ |
 | RDP：内容放大倍数（100%–500%，独立于分辨率，按主机记忆） | ✅ |
 | RDP：状态栏链路读数（实测带宽 + 实际帧率；RTT 恒为 0，不显示） | ✅ |
-| 自动更新：启动后后台检查 GitHub Release，设置页 / 状态栏一键下载、校验 sha256、替换并重启 | ✅ |
-| Windows 适配 | ✅ 已在真实 Windows 10 上构建运行（x64，静态链接 `+crt-static`） |
+| 自动更新：启动后后台检查 GitHub Release，按平台 + 架构挑资产，一键下载、校验 sha256、替换并重启 | ✅ |
+| Windows 适配 | ✅ 真实 Windows 10 x64 上构建运行（静态链接 `+crt-static`）；Windows ARM64 支持（`-Arch arm64`） |
 
 ## 构建
 
@@ -71,21 +74,34 @@ scripts/build-macos.sh       # → dist/Daisy.app 与 dist/Daisy-<版本>-releas
 打包脚本会校验二进制没有指向 Homebrew / `/usr/local` 的动态库依赖——
 本机装了 Homebrew 时，动态依赖会让程序在干净机器上直接起不来。
 
-Windows 侧没有安装包：`dist\Daisy-windows-x64\daisy.exe` 双击就能运行，
+Windows 侧没有安装包：解压 `dist\Daisy-windows-<arch>\daisy.exe` 双击就能运行，
 静态链接、不依赖 VC 运行时，拷到别的机器也一样。
 
-### Windows（最低 Windows 10 x64）
+### Windows（最低 Windows 10，支持 x64 与 ARM64）
 
 前置比 macOS 多几样（MSVC + CMake + vcpkg + Perl + NASM + LLVM）。
+可用 `scripts\install-deps-windows.ps1` 一键检查/补齐；ARM64 还需在 VS Installer
+勾选「MSVC v143 ARM64 生成工具」，并使用 LLVM 自带的 `clang.exe`（`ring` 在
+Windows ARM64 上强制要求）。
 
 ```powershell
-pwsh -File scripts\build-freerdp.ps1 -Clean   # 首次：FreeRDP 静态库（vcpkg 提供 OpenSSL/zlib）
-pwsh -File scripts\build-windows.ps1          # → dist\Daisy-windows-x64\{daisy.exe} + zip
+# 首次：FreeRDP 静态库（vcpkg 提供 OpenSSL/zlib），ARM64 用 -Arch arm64
+pwsh -File scripts\build-freerdp.ps1 -Clean -Arch x64
+pwsh -File scripts\build-freerdp.ps1 -Clean -Arch arm64
+
+# 打包 → dist\Daisy-windows-x64\{daisy.exe} + dist\Daisy-windows-x64.zip
+pwsh -File scripts\build-windows.ps1 -Arch x64
+# ARM64 → dist\Daisy-windows-arm64\{daisy.exe} + dist\Daisy-windows-arm64.zip
+pwsh -File scripts\build-windows.ps1 -Arch arm64
 ```
 
-已在 Windows 10 x64 真机上构建、运行并验收：RDP 画面、键鼠注入、剪贴板（文本与文件、
-双向复制粘贴）都跑通过。产物是单个 `daisy.exe`（`+crt-static` 静态链接，不依赖 VC 运行时），
-双击即可运行。
+已在 Windows 10 x64 与 Windows on ARM 真机上构建、运行并验收：RDP 画面、键鼠注入、
+剪贴板（文本与文件、双向复制粘贴）都跑通过。产物是单个 `daisy.exe`（`+crt-static`
+静态链接，不依赖 VC 运行时），双击即可运行。
+
+GitHub Release 的资产名约定（在线更新会按平台 + 架构匹配）：
+`Daisy-<版本>-release.dmg`、`Daisy-<版本>-windows-x64.zip`、
+`Daisy-<版本>-windows-arm64.zip`。
 
 构建时**用 cmd 而不是 PowerShell**：PS 5.1 会把 cargo 的 stderr 当 ErrorRecord 中止。
 

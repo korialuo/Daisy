@@ -12,6 +12,7 @@
 //!   界面：poll() ◀── mpsc ◀── ConnectOutcome ◀───────┘
 //! ```
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryIter};
 use std::time::Duration;
 
@@ -23,9 +24,11 @@ use tokio::runtime::Runtime;
 /// `_session` **必须留着**：它持有 russh 的 `Handle`，drop 掉会直接断连。
 /// 下划线前缀只为消除「从未读取」警告，不代表可以删。
 pub struct SshConnection {
-	_session: SshSession,
+	_session: Arc<SshSession>,
 	/// 远端 shell 通道，实现 `daisy_term::SessionLink`。
 	pub shell: RemoteShell,
+	/// 远端 CPU / 内存 / 网卡吞吐监控。
+	pub metrics: daisy_ssh::metrics::MetricsWatch,
 }
 
 impl SshConnection {
@@ -258,9 +261,12 @@ impl std::fmt::Debug for Connector {
 async fn establish(params: SshParams, cols: u16, rows: u16) -> daisy_ssh::Result<SshConnection> {
 	let session = daisy_ssh::connect(params).await?;
 	let shell = RemoteShell::open(&session, cols, rows).await?;
+	let session = Arc::new(session);
+	let metrics = daisy_ssh::metrics::spawn(Arc::clone(&session));
 	Ok(SshConnection {
 		_session: session,
 		shell,
+		metrics,
 	})
 }
 
@@ -276,9 +282,12 @@ async fn establish_via_jump(
 	let session =
 		daisy_ssh::connect_via_jump(spec.jump, spec.target, spec.auth, spec.host_key).await?;
 	let shell = RemoteShell::open(&session, cols, rows).await?;
+	let session = Arc::new(session);
+	let metrics = daisy_ssh::metrics::spawn(Arc::clone(&session));
 	Ok(SshConnection {
 		_session: session,
 		shell,
+		metrics,
 	})
 }
 

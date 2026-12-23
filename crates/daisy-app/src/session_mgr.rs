@@ -90,6 +90,29 @@ impl TabContent {
 		}
 	}
 
+	/// 当前 SSH 会话的资源快照；RDP / 本地终端没有。
+	fn ssh_metrics(&self) -> Option<daisy_ssh::metrics::SshMetrics> {
+		match self {
+			Self::Terminal(view) => view.ssh_metrics(),
+			Self::Rdp(_) => None,
+		}
+	}
+
+	/// 当前是否是挂着资源监控的 SSH 会话（含尚未出首帧样本的情况）。
+	fn has_ssh_metrics(&self) -> bool {
+		match self {
+			Self::Terminal(view) => view.has_ssh_metrics() && !view.is_disconnected(),
+			Self::Rdp(_) => false,
+		}
+	}
+
+	/// 当前标签页是否活动——非活动 SSH 会话暂停远端采样。
+	fn set_metrics_active(&mut self, active: bool) {
+		if let Self::Terminal(view) = self {
+			view.set_metrics_active(active);
+		}
+	}
+
 	/// 让内容在下一帧主动拿键盘焦点。
 	///
 	/// 只对终端有意义：RDP 画面的焦点是「点一下才接管」，自动抢过去会把用户
@@ -518,7 +541,7 @@ impl SessionManager {
 		for outcome in outcomes {
 			match outcome {
 				ConnectOutcome::Connected { request_id, conn } => {
-					self.on_connected(request_id, conn, ctx, store);
+					self.on_connected(request_id, *conn, ctx, store);
 				},
 				ConnectOutcome::Failed { request_id, error } => {
 					// 同 RDP：失败原因只弹浮层的话，事后无从排查
@@ -655,6 +678,13 @@ impl SessionManager {
 				self.move_tab(from, to);
 			}
 		});
+		// 只有当前活动标签页需要远端资源采样；切走/断开后暂停，
+		// 把每分钟的 exec 次数压到最低。
+		for (index, tab) in self.tabs.iter_mut().enumerate() {
+			if let TabState::Live(content) = &mut tab.state {
+				content.set_metrics_active(index == self.active);
+			}
+		}
 	}
 
 	/// 把 `from` 处的标签移到 `to` 位置（`to` 是**移动前**的目标索引）。
@@ -783,11 +813,29 @@ impl SessionManager {
 		}
 	}
 
+	/// 当前活动 SSH 标签页的远端资源读数。
+	#[must_use]
+	pub fn active_ssh_metrics(&self) -> Option<daisy_ssh::metrics::SshMetrics> {
+		match self.tabs.get(self.active).map(|tab| &tab.state) {
+			Some(TabState::Live(content)) => content.ssh_metrics(),
+			_ => None,
+		}
+	}
+
+	/// 当前活动标签页是否是挂着资源监控的 SSH 会话（即使首帧样本还没到）。
+	#[must_use]
+	pub fn active_has_ssh_metrics(&self) -> bool {
+		match self.tabs.get(self.active).map(|tab| &tab.state) {
+			Some(TabState::Live(content)) => content.has_ssh_metrics(),
+			_ => false,
+		}
+	}
+
 	/// 连接成功的收尾：建视图、记主机密钥。
 	fn on_connected(
 		&mut self,
 		request_id: u64,
-		conn: Box<SshConnection>,
+		conn: SshConnection,
 		ctx: &egui::Context,
 		store: &Store,
 	) {
@@ -830,8 +878,10 @@ impl SessionManager {
 			return;
 		};
 
+		let metrics = conn.metrics;
 		match TerminalView::attach(ctx, Box::new(conn.shell), &tab.title, scrollback) {
 			Ok(mut view) => {
+				view.set_ssh_metrics(metrics);
 				view.apply_appearance(ctx, palette, font_size);
 				tab.title = view.title().to_owned();
 				tab.state = TabState::Live(TabContent::Terminal(Box::new(view)));

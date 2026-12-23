@@ -2000,12 +2000,15 @@ impl eframe::App for DaisyApp {
 
 		// ---- 状态栏 ----
 		// 最先添加才能横跨整个窗口宽度；晚于侧边栏就只剩右侧那半截。
-		egui::Panel::bottom("status_bar")
+		let status_bar = egui::Panel::bottom("status_bar")
 			.frame(
 				panel_frame(tokens.bg_deep, 12, 5)
 					.stroke(egui::Stroke::new(0.5, tokens.border_soft)),
 			)
 			.show(ui, |ui| {
+				// 状态栏只是读数，不是可编辑文本：关掉标签可选中，
+				// 避免鼠标移上来变成 I 字形文本光标。
+				ui.style_mut().interaction.selectable_labels = false;
 				ui.horizontal(|ui| {
 					// 一个点的信息量比「已加密」四个字更直接：
 					// 一眼就知道加密库开没开
@@ -2045,10 +2048,53 @@ impl eframe::App for DaisyApp {
 					// RTT 刻意不显示：客户端角色下 Windows 主机不发 RTT 测量
 					// 请求，那个读数恒为 0，摆出来比不摆更误导（见 `LinkStats`）。
 					if let Some(link) = self.sessions.active_link_stats() {
-						ui.add_space(design::GAP_MD);
-						let mut text = format!("带宽 {}", link.bandwidth_text());
-						text.push_str(&format!(" · {}", link.fps_text()));
-						design::caption(ui, text, tokens.text_muted);
+						// 与 SSH 资源读数保持同样的空隙与分色风格
+						ui.add_space(design::GAP_MD * 3.0);
+						let bandwidth = ui.label(
+							egui::RichText::new(format!("带宽 {}", link.bandwidth_text()))
+								.size(design::FONT_XS)
+								.color(tokens.success_text),
+						);
+						bandwidth.on_hover_text("RDP 链路实测带宽");
+						design::caption(ui, "·", tokens.text_faint);
+						let fps = ui.label(
+							egui::RichText::new(format!("帧率 {}", link.fps_text()))
+								.size(design::FONT_XS)
+								.color(tokens.accent_text),
+						);
+						fps.on_hover_text("最近一个统计窗口的帧率");
+					}
+
+					// SSH 会话显示远端 CPU / 内存 / 物理网卡吞吐。
+					// 终端空闲时没有输出事件，靠定时重绘等后台采样更新。
+					if self.sessions.active_has_ssh_metrics() {
+						ui.ctx()
+							.request_repaint_after(std::time::Duration::from_secs(1));
+					}
+					if let Some(metrics) = self.sessions.active_ssh_metrics() {
+						// 和左侧「主机 / 代理 / 会话」留出明显的空隙
+						ui.add_space(design::GAP_MD * 3.0);
+						let detail = metrics.detail_text();
+						let cpu = ui.label(
+							egui::RichText::new(metrics.cpu_text())
+								.size(design::FONT_XS)
+								.color(tokens.accent_text),
+						);
+						cpu.on_hover_text(&detail);
+						design::caption(ui, "·", tokens.text_faint);
+						let memory = ui.label(
+							egui::RichText::new(metrics.memory_text())
+								.size(design::FONT_XS)
+								.color(tokens.warn),
+						);
+						memory.on_hover_text(&detail);
+						design::caption(ui, "·", tokens.text_faint);
+						let network = ui.label(
+							egui::RichText::new(metrics.network_text())
+								.size(design::FONT_XS)
+								.color(tokens.success_text),
+						);
+						network.on_hover_text(&detail);
 					}
 
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2095,6 +2141,12 @@ impl eframe::App for DaisyApp {
 					});
 				});
 			});
+		if let Some(pointer) = ui.ctx().pointer_hover_pos()
+			&& status_bar.response.rect.contains(pointer)
+		{
+			// 保持箭头光标：覆盖按钮/文本控件在本区域设的光标图标
+			ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+		}
 
 		// ---- 侧边栏 ----
 		egui::Panel::left("sidebar")
