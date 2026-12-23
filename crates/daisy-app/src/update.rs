@@ -6,7 +6,7 @@
 //! 启动后延迟一次（有 12 小时缓存）/ 设置里手动点
 //!   └─ GET /repos/korialuo/Daisy/releases/latest
 //!        └─ tag 转版本号与 APP_VERSION 比较 → 有新版本才继续
-//!             └─ 按平台挑资产（macOS：.dmg；Windows：-windows-x64.zip）
+//!             └─ 按平台 + 架构挑资产（macOS：.dmg；Windows x64：-windows-x64.zip；Windows ARM64：-windows-arm64.zip）
 //!                  └─ 下载到临时目录，按 API 给的 digest 校验 sha256
 //!                       └─ 替换安装文件 → 拉起新进程 → 旧进程正常退出
 //! ```
@@ -124,19 +124,61 @@ pub struct Release {
 	pub asset: Asset,
 }
 
-/// 这个资产名是不是本平台用的。
+/// 运行平台（系统 + 架构）。更新时按它挑安装包。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Platform {
+	/// macOS（安装包是 dmg）。
+	MacOs,
+	/// Windows x64（`…-windows-x64.zip`）。
+	WindowsX64,
+	/// Windows on ARM（`…-windows-arm64.zip`）。
+	WindowsArm64,
+}
+
+/// 当前运行的平台。
 ///
-/// macOS 挑 `.dmg`；Windows 挑便携 zip（名字带 `windows-x64.zip`）。
-/// 其它平台没有资产，检查会失败但不会影响使用。
-#[must_use]
-fn asset_matches(name: &str) -> bool {
-	let lower = name.to_ascii_lowercase();
+/// 架构是**编译期**就定死的：同一个 exe 不可能既是 x64 又是 ARM64，
+/// 所以直接用 `cfg!` 取值即可，不必运行时探测 PE 头。
+fn current_platform() -> Option<Platform> {
 	if cfg!(target_os = "macos") {
-		lower.ends_with(".dmg")
+		Some(Platform::MacOs)
 	} else if cfg!(target_os = "windows") {
-		lower.ends_with("-windows-x64.zip")
+		if cfg!(target_arch = "aarch64") {
+			Some(Platform::WindowsArm64)
+		} else {
+			Some(Platform::WindowsX64)
+		}
 	} else {
-		false
+		None
+	}
+}
+
+/// 该平台对应的资产名后缀。
+fn platform_asset_suffix(platform: Platform) -> &'static str {
+	match platform {
+		Platform::MacOs => ".dmg",
+		Platform::WindowsX64 => "-windows-x64.zip",
+		Platform::WindowsArm64 => "-windows-arm64.zip",
+	}
+}
+
+/// 这个资产是不是该平台用的。
+///
+/// 架构也要对上：Windows on ARM 上装 x64 的包虽然能靠模拟跑起来，
+/// 但那是「能跑」不是「该装」——原生 ARM64 包才是这台机器该拿的。
+fn asset_matches_for(platform: Option<Platform>, name: &str) -> bool {
+	let Some(platform) = platform else {
+		return false;
+	};
+	let lower = name.to_ascii_lowercase();
+	lower.ends_with(platform_asset_suffix(platform))
+}
+
+/// 当前平台的资产名后缀（报错时告诉用户在找什么）。
+fn asset_hint(platform: Option<Platform>) -> &'static str {
+	match platform {
+		Some(platform) => platform_asset_suffix(platform),
+		None => "当前平台没有对应安装包",
 	}
 }
 
@@ -144,6 +186,11 @@ fn asset_matches(name: &str) -> bool {
 ///
 /// 抽成纯函数是为了能直接测各种坏数据（草稿、预发布、缺资产、缺校验值）。
 pub fn parse_release(json: &Value) -> Result<Release, String> {
+	parse_release_for(json, current_platform())
+}
+
+/// 按指定平台解析 release（单测用；线上走 [`parse_release`]）。
+fn parse_release_for(json: &Value, platform: Option<Platform>) -> Result<Release, String> {
 	if json.get("draft").and_then(Value::as_bool).unwrap_or(false) {
 		return Err("最新 release 还是草稿".to_string());
 	}
@@ -176,7 +223,7 @@ pub fn parse_release(json: &Value) -> Result<Release, String> {
 	let mut found = None;
 	for asset in assets {
 		let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
-		if !asset_matches(name) {
+		if !asset_matches_for(platform, name) {
 			continue;
 		}
 		let url = asset
@@ -198,8 +245,12 @@ pub fn parse_release(json: &Value) -> Result<Release, String> {
 		});
 		break;
 	}
-	let asset =
-		found.ok_or_else(|| format!("release {tag} 里没有适合本平台的安装包（{ASSET_HINT}）"))?;
+	let asset = found.ok_or_else(|| {
+		format!(
+			"release {tag} 里没有适合本平台的安装包（{}）",
+			asset_hint(platform)
+		)
+	})?;
 	Ok(Release {
 		version,
 		tag: tag.to_string(),
@@ -207,14 +258,6 @@ pub fn parse_release(json: &Value) -> Result<Release, String> {
 		asset,
 	})
 }
-
-/// 报错时告诉用户在找哪种资产。
-#[cfg(target_os = "macos")]
-const ASSET_HINT: &str = ".dmg";
-#[cfg(target_os = "windows")]
-const ASSET_HINT: &str = "windows-x64.zip";
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const ASSET_HINT: &str = "当前平台没有对应安装包";
 
 // ==================== 状态 / 事件 ====================
 
@@ -1015,6 +1058,7 @@ mod tests {
 			"body": "  - 新增自动更新  \n",
 			"assets": [
 				{ "name": "Daisy-0.5.0-windows-x64.zip", "browser_download_url": "https://example.com/win.zip", "size": 123, "digest": "sha256:AAAA" },
+				{ "name": "Daisy-0.5.0-windows-arm64.zip", "browser_download_url": "https://example.com/win-arm64.zip", "size": 234, "digest": "sha256:cccc" },
 				{ "name": "Daisy-0.5.0-release.dmg", "browser_download_url": "https://example.com/mac.dmg", "size": 456, "digest": "sha256:bbbb" }
 			]
 		})
@@ -1025,15 +1069,51 @@ mod tests {
 		let release = parse_release(&sample_release_json()).expect("应当解析成功");
 		assert_eq!(release.version, "0.5.0");
 		assert_eq!(release.notes, "- 新增自动更新");
-		if cfg!(target_os = "macos") {
-			assert_eq!(release.asset.name, "Daisy-0.5.0-release.dmg");
-			assert_eq!(release.asset.size, 456);
-			assert_eq!(release.asset.sha256.as_deref(), Some("bbbb"));
-		} else if cfg!(target_os = "windows") {
-			assert_eq!(release.asset.name, "Daisy-0.5.0-windows-x64.zip");
-			assert_eq!(release.asset.size, 123);
-			assert_eq!(release.asset.sha256.as_deref(), Some("aaaa"));
+		match current_platform() {
+			Some(Platform::MacOs) => {
+				assert_eq!(release.asset.name, "Daisy-0.5.0-release.dmg");
+				assert_eq!(release.asset.size, 456);
+				assert_eq!(release.asset.sha256.as_deref(), Some("bbbb"));
+			},
+			Some(Platform::WindowsX64) => {
+				assert_eq!(release.asset.name, "Daisy-0.5.0-windows-x64.zip");
+				assert_eq!(release.asset.size, 123);
+				assert_eq!(release.asset.sha256.as_deref(), Some("aaaa"));
+			},
+			Some(Platform::WindowsArm64) => {
+				assert_eq!(release.asset.name, "Daisy-0.5.0-windows-arm64.zip");
+				assert_eq!(release.asset.size, 234);
+				assert_eq!(release.asset.sha256.as_deref(), Some("cccc"));
+			},
+			None => {},
 		}
+	}
+
+	/// 每个平台只认自己那个包：Windows on ARM 不能被 x64 的包顶替。
+	#[test]
+	fn each_platform_picks_its_own_archive() {
+		let json = sample_release_json();
+		let mac = parse_release_for(&json, Some(Platform::MacOs)).expect("macOS 应有包");
+		assert_eq!(mac.asset.name, "Daisy-0.5.0-release.dmg");
+		let x64 = parse_release_for(&json, Some(Platform::WindowsX64)).expect("Windows x64 应有包");
+		assert_eq!(x64.asset.name, "Daisy-0.5.0-windows-x64.zip");
+		let arm64 =
+			parse_release_for(&json, Some(Platform::WindowsArm64)).expect("Windows ARM64 应有包");
+		assert_eq!(arm64.asset.name, "Daisy-0.5.0-windows-arm64.zip");
+	}
+
+	/// 只有 x64 的包时，ARM64 机器要报错说明缺哪个包，而不是默默拿 x64 的凑合。
+	#[test]
+	fn arm64_without_arm64_asset_reports_what_is_missing() {
+		let mut json = sample_release_json();
+		json["assets"] = json!([
+			{ "name": "Daisy-0.5.0-windows-x64.zip", "browser_download_url": "https://example.com/win.zip", "size": 123 }
+		]);
+		let error = parse_release_for(&json, Some(Platform::WindowsArm64)).unwrap_err();
+		assert!(
+			error.contains("windows-arm64.zip"),
+			"报错要说明缺哪种包：{error}"
+		);
 	}
 
 	#[test]
@@ -1054,14 +1134,23 @@ mod tests {
 		assert!(parse_release(&json).is_err());
 		// 有资产但没有 digest：解析允许（缺校验值时下载会拒绝）
 		let mut no_digest = sample_release_json();
-		no_digest["assets"][1]
+		// 按名字找 dmg 那个资产，别写死下标——资产列表顺序会变
+		let dmg_index = no_digest["assets"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.position(|asset| {
+				asset["name"]
+					.as_str()
+					.is_some_and(|name| name.ends_with(".dmg"))
+			})
+			.expect("样例里应有 dmg 资产");
+		no_digest["assets"][dmg_index]
 			.as_object_mut()
 			.unwrap()
 			.remove("digest");
-		let release = parse_release(&no_digest).expect("应当能解析");
-		if cfg!(target_os = "macos") {
-			assert_eq!(release.asset.sha256, None);
-		}
+		let release = parse_release_for(&no_digest, Some(Platform::MacOs)).expect("应当能解析");
+		assert_eq!(release.asset.sha256, None);
 	}
 
 	#[test]
