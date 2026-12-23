@@ -217,6 +217,43 @@ $probeOut
 }
 Write-Step "C 编译器自检通过"
 
+# ---- ARM64 还需要 clang -------------------------------------------------
+# ring 0.17（rustls 的依赖）在 Windows ARM64 上**强制**用 clang 编 C/汇编：
+#   build.rs: if target.os == WINDOWS && target.arch == AARCH64 && !compiler.is_like_clang()
+#               { c.compiler("clang"); }
+# 所以 clang.exe 必须在 PATH 上。LLVM 安装后默认不会把自己加进 PATH，
+# 必须由脚本补进去，否则报「failed to find tool "clang"」。
+if ($Arch -eq 'arm64') {
+    $clang = $null
+    $cmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $clang = $cmd.Source }
+    if (-not $clang) {
+        $candidates = @()
+        if ($env:LIBCLANG_PATH) { $candidates += (Join-Path $env:LIBCLANG_PATH 'clang.exe') }
+        $candidates += 'C:\Program Files\LLVM\bin\clang.exe'
+        $candidates += (Join-Path $vsInstall 'VC\Tools\Llvm\bin\clang.exe')
+        $candidates += (Join-Path $vsInstall 'VC\Tools\Llvm\arm64\bin\clang.exe')
+        $candidates += (Join-Path $vsInstall 'VC\Tools\Llvm\x64\bin\clang.exe')
+        foreach ($c in $candidates) {
+            if ($c -and (Test-Path $c)) { $clang = $c; break }
+        }
+    }
+    if (-not $clang) {
+        Write-Error @"
+ARM64 目标需要 clang（ring 在 Windows ARM64 上强制用 clang 编译），但没找到 clang.exe。
+
+装 LLVM（自带 clang）：
+  winget install LLVM.LLVM
+或者在 VS Installer 里勾选「C++ Clang Compiler for Windows」组件：
+  .\vs_BuildTools.exe --modify --installPath "$vsInstall" ``
+      --add Microsoft.VisualStudio.Component.VC.Llvm.Clang
+"@
+    }
+    $clangDir = Split-Path -Parent $clang
+    if ($env:Path -notlike "$clangDir;*") { $env:Path = "$clangDir;$env:Path" }
+    Write-Step "clang：$clang"
+}
+
 $cargoArgs = @('build', '-p', 'daisy-app', '--target', $Triple)
 if (-not $DebugBuild) { $cargoArgs += '--release' }
 
