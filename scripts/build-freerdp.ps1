@@ -8,12 +8,12 @@
   我们用不到的重依赖；静态库 + 静态 CRT，让产物只依赖系统 DLL。
 
   与 macOS 版的差异：
-    * OpenSSL 与 zlib 由 vcpkg 提供（静态三元组 x64-windows-static），
+    * OpenSSL 与 zlib 由 vcpkg 提供（静态三元组 <arch>-windows-static），
       不再用 Homebrew；
     * 用 CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded 让 FreeRDP 与 Rust
       使用同一套静态 CRT——混用会导致 LNK2038 / 运行时堆不同源；
-    * 产出目录 vendor\dist\freerdp-windows-x64，与 build.rs 的
-      `freerdp-windows-*` 前缀匹配。
+    * 产出目录 vendor\dist\freerdp-windows-<arch>，与 build.rs 的
+      `freerdp-windows-*` 前缀匹配（build.rs 按目标架构挑目录）。
 
 .PARAMETER Clean
   先删掉构建目录再重来。
@@ -21,9 +21,15 @@
 .PARAMETER ConfigureOnly
   只跑 CMake 配置，验证选项可用，不编译。
 
+.PARAMETER Arch
+  目标架构：x64（默认）或 arm64（Windows on ARM）。
+  arm64 时 vcpkg 用 arm64-windows-static 三元组，并要求 VS 装了
+  「MSVC v143 ARM64 生成工具」组件。
+
 .EXAMPLE
   pwsh -File scripts/build-freerdp.ps1
   pwsh -File scripts/build-freerdp.ps1 -Clean
+  pwsh -File scripts/build-freerdp.ps1 -Arch arm64
 #>
 
 [CmdletBinding()]
@@ -43,13 +49,6 @@ $Build = Join-Path $Root "vendor\build\freerdp-windows-$Arch"
 $Prefix = Join-Path $Root "vendor\dist\freerdp-windows-$Arch"
 # vcpkg 三元组：静态库 + 对应架构
 $Triplet = "$Arch-windows-static"
-# 编译器的目标架构与 vcvars 脚本名
-$VcComponent = if ($Arch -eq 'arm64') {
-    'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
-} else {
-    'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
-}
-$VcVarsName = if ($Arch -eq 'arm64') { 'vcvarsamd64.bat' } else { 'vcvars64.bat' }
 
 function Write-Step([string]$Message) {
     Write-Host ""
@@ -88,32 +87,61 @@ foreach ($tool in @('cmake', 'ninja')) {
 }
 
 # ---- MSVC 环境 ---------------------------------------------------------
-# 两个坑一次解决：
+# 三个坑一次解决：
 #   1) 本脚本用 Ninja 生成器，不走 MSBuild 的自动探测——没有 cl.exe 时
 #      CMake 报的是「No CMAKE_C_COMPILER」，看着像 CMake 装坏了。
 #   2) vcpkg 按 v143（VS2022）找工具集；机器上只有 VS2019 时，编 OpenSSL
 #      会报「could not find v143」，而这句话不会告诉你该改什么。
-# 所以这里先找 vcvars64.bat 把环境导进来，再按 cl.exe 的实际版本钉工具集。
-# 返回 vcvars64.bat 路径 + 该 VS 的**主版本号**（16=2019 / 17=2022 / 18=2026）。
-# 主版本号是唯一能可靠区分工具集的依据：
-#   * 用 cl.exe 的 19.x 小版本号判不出来——VS2022 17.10 之后也发 19.4x，
-#     而它的工具集仍然叫 v143；VS2026 才是 v144。
-#   * `-requires VC.Tools.x86.x64` 会把没装 C++ 工作负载的实例过滤掉，
-#     否则会选中一个连 VC 目录都没有的 VS（本机装 VS2026 时就踩过）。
-function Find-VcVars {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (-not (Test-Path $vswhere)) { return $null }
-    $install = & $vswhere -latest -products * `
-        -requires $VcComponent `
-        -property installationPath
-    if (-not $install) { return $null }
-    $vcvars = Join-Path $install "VC\Auxiliary\Build\$VcVarsName"
-    if (-not (Test-Path $vcvars)) { return $null }
-    $ver = & $vswhere -latest -products * `
-        -requires $VcComponent `
+#   3) **别按目标架构去筛 VS**：ARM64 生成工具是「使用 C++ 的桌面开发」之外的
+#      **单个组件**，只装了桌面开发的机器会被整台判成「找不到 cl.exe」，
+#      可 cl.exe 明明就在那儿（只是 x64 的）。所以先找任意一台带 C++
+#      工具的 VS，再用 `vcvarsall.bat <arch>` 切到目标架构。
+#
+# 用 vcvarsall.bat 的好处：它在 x64 主机上也能切出 ARM64 交叉工具链
+# （VC\Tools\MSVC\<ver>\bin\Hostx64\arm64\cl.exe）。
+$VcArch = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+
+function Get-Vswhere {
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if (-not $base) { continue }
+        $p = Join-Path $base 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+# 找一台带 C++ 生成工具的 VS（**不**按目标架构过滤）。
+function Find-VsWithCpp {
+    $vswhere = Get-Vswhere
+    if (-not $vswhere) { return $null }
+    $installs = @(& $vswhere -all -products * -prerelease `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -property installationPath)
+    if (-not $installs) {
+        $installs = @(& $vswhere -all -products * -prerelease `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+            -property installationPath)
+    }
+    foreach ($install in $installs) {
+        if (-not $install) { continue }
+        if (Test-Path (Join-Path $install 'VC\Auxiliary\Build\vcvarsall.bat')) {
+            return $install
+        }
+    }
+    return $null
+}
+
+# VS 主版本号：16=2019 / 17=2022 / 18=2026。
+# 工具集名跟主版本走，不跟 cl 的小版本走（VS2022 17.10 之后也发 19.4x，
+# 而它的工具集仍然叫 v143；VS2026 才是 v144）。
+function Get-VsMajor {
+    $vswhere = Get-Vswhere
+    if (-not $vswhere) { return 17 }
+    $ver = & $vswhere -latest -products * -prerelease `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
         -property installationVersion
-    $major = if ($ver -match '^(\d+)\.') { [int]$Matches[1] } else { 17 }
-    return [pscustomobject]@{ VcVars = $vcvars; Major = $major; Install = $install }
+    if ($ver -and $ver -match '^(\d+)\.') { return [int]$Matches[1] }
+    return 17
 }
 
 # 用 where.exe 而不是 Get-Command：导入 vcvars 之后 PATH 变了，
@@ -125,37 +153,48 @@ function Find-VcVars {
 function Get-ClPath {
     $p = (& cmd /c 'where cl.exe 2>nul' | Select-Object -First 1)
     if ($p -and (Test-Path $p)) { return $p }
+    # where 找不到时再问一次 PowerShell 的命令发现（有的环境里 PATH 已被别处改过）
+    $cmd = Get-Command cl.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { return $cmd.Source }
     return $null
 }
 
 if (-not (Get-ClPath)) {
-    $found = Find-VcVars
-    if (-not $found) {
+    $install = Find-VsWithCpp
+    if (-not $install) {
         Write-Error @"
-找不到 MSVC 编译器（cl.exe），也没找到带 C++ 生成工具的 Visual Studio。
+找不到可用的 MSVC 编译器（cl.exe），也没找到带 C++ 生成工具的 Visual Studio。
 
-装 VS2022 Build Tools，勾「使用 C++ 的桌面开发」（含 MSVC + Windows SDK）：
-  https://aka.ms/vs/17/release/vs_BuildTools.exe
-
-静默安装（管理员 PowerShell）：
+装 VS2022 Build Tools（管理员 PowerShell）：
+  winget install Microsoft.VisualStudio.2022.BuildTools
   .\vs_BuildTools.exe --quiet --wait --norestart --nocache --installPath C:\BT2022 ``
       --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
 
-装完重开终端再跑本脚本；也可以手动开「x64 Native Tools Command Prompt」执行。
+ARM64 目标还需要额外的「MSVC v143 ARM64 生成工具」**单个组件**：
+  .\vs_BuildTools.exe --modify --installPath C:\BT2022 ``
+      --add Microsoft.VisualStudio.Component.VC.Tools.ARM64
+
+装完重开终端再跑本脚本；也可以手动开「$VcArch Native Tools Command Prompt」执行。
 "@
     }
-    $vcvars = $found.VcVars
-    Write-Step "导入 MSVC 环境：$vcvars（VS 主版本 $($found.Major)）"
-    $lines = & cmd /c "`"$vcvars`" >nul 2>&1 && set"
+    $vcvarsAll = Join-Path $install 'VC\Auxiliary\Build\vcvarsall.bat'
+    Write-Step "导入 MSVC 环境：$vcvarsAll $VcArch"
+    $lines = & cmd /c "`"$vcvarsAll`" $VcArch >nul 2>&1 && set"
     foreach ($line in @($lines)) {
         if ($line -match '^([^=]+)=(.*)$') {
             Set-Item -Path ("env:" + $Matches[1]) -Value $Matches[2] -ErrorAction SilentlyContinue
         }
     }
-    # vcvars64.bat 覆盖了 VCPKG_ROOT（见上面 $VcpkgRoot 的注释），这里改回来
+    # vcvars 会覆盖 VCPKG_ROOT（见上面 $VcpkgRoot 的注释），这里改回来
     $env:VCPKG_ROOT = $VcpkgRoot
-    if (-not (Get-ClPath)) {
-        Write-Error "导入 vcvars64.bat 后仍找不到 cl.exe。请手动在「x64 Native Tools Command Prompt」里运行本脚本。"
+    $clPath = Get-ClPath
+    if (-not $clPath) {
+        Write-Step "vcvarsall 之后仍没有 cl.exe，下面是它的原始输出："
+        & cmd /c "`"$vcvarsAll`" $VcArch"
+        Write-Error "导入 MSVC 环境后仍找不到 cl.exe（目标 $VcArch）。上面是 vcvarsall 的原始报错。"
+    }
+    if ($VcArch -eq 'arm64' -and $clPath -notmatch '\\arm64\\') {
+        Write-Warning "当前 cl.exe 是 $clPath —— 它是 x64 的编译器，不是 ARM64。ARM64 目标需要 VS 的「MSVC v143 ARM64 生成工具」组件。"
     }
 }
 
@@ -165,10 +204,8 @@ if (-not $env:VCPKG_PLATFORM_TOOLSET) {
     if ($clOut -match 'Version\s+19\.(\d+)' -and [int]$Matches[1] -lt 20) {
         Write-Error "检测到 VS2017 或更早的工具集（cl 19.$($Matches[1])）。FreeRDP 3.x 与 Rust 的 msvc 目标都要求 VS2019 及以上。"
     }
-    # 工具集名跟着 VS 主版本走，不跟 cl 的小版本走（见 Find-VcVars 的注释）。
-    # cl.exe 本来就在 PATH 上的情况（从「Native Tools」提示符里跑）也要问一次 vswhere。
-    if (-not $found) { $found = Find-VcVars }
-    $major = if ($found) { $found.Major } else { 17 }
+    # 工具集名跟着 VS 主版本走，不跟 cl 的小版本走（见 Get-VsMajor 的注释）。
+    $major = Get-VsMajor
     $env:VCPKG_PLATFORM_TOOLSET = switch ($major) {
         16 { 'v142' }
         17 { 'v143' }
