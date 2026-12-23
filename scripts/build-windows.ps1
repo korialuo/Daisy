@@ -173,11 +173,17 @@ foreach ($variant in @($TripleKey, $TripleKey.ToUpperInvariant())) {
     Set-Item -Path ("env:AR_{0}" -f $variant) -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
     Set-Item -Path ("env:RANLIB_{0}" -f $variant) -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
 }
+# 再兜一层：cc 在交叉编译时也会看 TARGET_CC / TARGET_AR / TARGET_RANLIB，
+# 这三个只作用于「目标」编译，正好覆盖 vendored OpenSSL 那种活。
+Set-Item -Path 'env:TARGET_CC' -Value $cl -ErrorAction SilentlyContinue
+Set-Item -Path 'env:TARGET_AR' -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
+Set-Item -Path 'env:TARGET_RANLIB' -Value (Join-Path $toolDir 'lib.exe') -ErrorAction SilentlyContinue
 $linker = Join-Path $toolDir 'link.exe'
 if (Test-Path $linker) {
     Set-Item -Path ("env:CARGO_TARGET_{0}_LINKER" -f $TripleKey.ToUpperInvariant()) -Value $linker
 }
 Write-Step "C 编译器：$cl"
+Write-Step ("环境变量：CC_{0} / TARGET_CC / AR / RANLIB 已设置" -f $TripleKey)
 
 $cargoArgs = @('build', '-p', 'daisy-app', '--target', $Triple)
 if (-not $DebugBuild) { $cargoArgs += '--release' }
