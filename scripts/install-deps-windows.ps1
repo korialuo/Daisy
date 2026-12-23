@@ -67,12 +67,83 @@ function Update-SessionPath {
     $env:Path = $merged -join ';'
 }
 
+function Get-Vswhere {
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if (-not $base) { continue }
+        $p = Join-Path $base 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+# 找任意一台装了 C++ 生成工具的 VS（**不**按目标架构过滤：
+# ARM64 生成工具是桌面开发之外的单个组件，按它过滤会把只装了桌面开发
+# 的机器整台判成「没装 C++ 工具」）。
 function Find-VsInstall {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (-not (Test-Path $vswhere)) { return $null }
-    return (& $vswhere -latest -products * `
+    $vswhere = Get-Vswhere
+    if ($vswhere) {
+        $installs = @(& $vswhere -all -products * -prerelease `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath)
+        if (-not $installs) {
+            $installs = @(& $vswhere -all -products * -prerelease `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+                -property installationPath)
+        }
+        foreach ($install in $installs) {
+            if (-not $install) { continue }
+            if (Test-Path (Join-Path $install 'VC\Tools\MSVC')) { return $install }
+        }
+    }
+    # vswhere 找不到就按目录扫一遍
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (-not $base) { continue }
+        $vsRoot = Join-Path $base 'Microsoft Visual Studio'
+        if (-not (Test-Path $vsRoot)) { continue }
+        $ver = Get-ChildItem $vsRoot -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ChildItem (Join-Path $_.FullName 'VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue } |
+            Sort-Object Name -Descending | Select-Object -First 1
+        if ($ver) {
+            $tools = Split-Path -Parent $ver.FullName
+            $vc = Split-Path -Parent $tools
+            return (Split-Path -Parent $vc)
+        }
+    }
+    return $null
+}
+
+# VS 主版本号：16=2019 / 17=2022 / 18=2026。工具集名跟主版本走，
+# 不跟 cl.exe 的 19.x 小版本走（VS2022 17.10 之后也发 19.4x，工具集仍叫 v143）。
+function Get-VsMajor {
+    $vswhere = Get-Vswhere
+    if (-not $vswhere) { return 17 }
+    $ver = & $vswhere -latest -products * -prerelease `
         -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-        -property installationPath)
+        -property installationVersion
+    if ($ver -and $ver -match '^(\d+)\.') { return [int]$Matches[1] }
+    return 17
+}
+
+# 在**磁盘上**找 MSVC 编译器。
+#
+# 关键：cl.exe 只有在 VS 开发者环境里才在 PATH 上，普通 PowerShell（哪怕是
+# 管理员）里 `Get-Command cl.exe` 永远找不到——用 PATH 判断「装没装 C++ 工具」
+# 是错的，会把好机器误报成缺编译器。
+function Find-MsvcCl {
+    $result = @{ X64 = $null; Arm64 = $null; Install = $null }
+    $install = Find-VsInstall
+    if (-not $install) { return $result }
+    $result.Install = $install
+    $msvcRoot = Join-Path $install 'VC\Tools\MSVC'
+    if (-not (Test-Path $msvcRoot)) { return $result }
+    $ver = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending | Select-Object -First 1
+    if (-not $ver) { return $result }
+    $x64 = Join-Path $ver.FullName 'bin\Hostx64\cl.exe'
+    if (Test-Path $x64) { $result.X64 = $x64 }
+    $arm64 = Join-Path $ver.FullName 'bin\Hostx64\arm64\cl.exe'
+    if (Test-Path $arm64) { $result.Arm64 = $arm64 }
+    return $result
 }
 
 # ---- 0. 前置检查 --------------------------------------------------------
@@ -219,31 +290,47 @@ if (-not $SkipVcpkg) {
     Write-Ok "VCPKG_ROOT = $VcpkgRoot（已写入用户环境变量，新终端生效）"
 
     # 工具集跟着实际装的 VS 走：VS2019 只有 v142，不钉住 vcpkg 会去找 v143。
-    $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
-    if ($cl) {
+    #
+    # 注意：**不能**用「PATH 上有没有 cl.exe」判断装没装 C++ 工具——
+    # cl.exe 只在 VS 开发者环境里才在 PATH 上，普通 PowerShell 里永远没有。
+    $msvc = Find-MsvcCl
+    if ($msvc.Install) {
+        Write-Ok "MSVC：$($msvc.Install)"
+        if ($msvc.X64) { Write-Ok "cl.exe (x64)：$($msvc.X64)" }
+        if ($msvc.Arm64) { Write-Ok "cl.exe (ARM64)：$($msvc.Arm64)" }
+        else { Write-Host "  没有 ARM64 编译器（bin\Hostx64\arm64\cl.exe）。要打 ARM64 包需在 VS Installer 里补「MSVC v143 ARM64 生成工具」。" -ForegroundColor Yellow }
+        $major = Get-VsMajor
         if (-not $env:VCPKG_PLATFORM_TOOLSET) {
-            $clOut = & cl 2>&1 | Out-String
-            $minor = if ($clOut -match 'Version\s+19\.(\d+)') { [int]$Matches[1] } else { 30 }
-            $env:VCPKG_PLATFORM_TOOLSET = if ($minor -ge 30) { 'v143' } else { 'v142' }
-            Write-Ok "VCPKG_PLATFORM_TOOLSET = $env:VCPKG_PLATFORM_TOOLSET（cl 19.$minor）"
+            $env:VCPKG_PLATFORM_TOOLSET = switch ($major) {
+                16 { 'v142' }
+                17 { 'v143' }
+                18 { 'v144' }
+                default { 'v143' }
+            }
+            Write-Ok "VCPKG_PLATFORM_TOOLSET = $env:VCPKG_PLATFORM_TOOLSET（VS 主版本 $major）"
         }
         Write-Step "安装 openssl / zlib 静态库（首次约 5-10 分钟）"
-        & $vcpkgExe install 'openssl:x64-windows-static' 'zlib:x64-windows-static'
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "  vcpkg install 失败；build-freerdp.ps1 首次构建时会重试（它在 vcvars 环境里跑）" -ForegroundColor Yellow
-        } else {
-            Write-Ok "openssl / zlib 静态库就绪"
+        $triplets = @('x64-windows-static')
+        if ($msvc.Arm64) { $triplets += 'arm64-windows-static' }
+        foreach ($triplet in $triplets) {
+            & $vcpkgExe install "openssl:$triplet" "zlib:$triplet"
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  vcpkg install $triplet 失败；build-freerdp.ps1 首次构建时会重试（它在 vcvars 环境里跑）" -ForegroundColor Yellow
+            } else {
+                Write-Ok "openssl / zlib 静态库就绪（$triplet）"
+            }
         }
     } else {
-        Write-Host "  当前会话没有 cl.exe（没在 VS 开发者环境里），跳过 openssl/zlib 安装。" -ForegroundColor Yellow
-        Write-Host "  不影响：scripts\build-freerdp.ps1 首次运行会自动装（它会导入 vcvars64）。" -ForegroundColor Yellow
+        Write-Host "  没找到带 C++ 生成工具的 Visual Studio（磁盘上找不到 cl.exe）。" -ForegroundColor Yellow
+        Write-Host "  先装「使用 C++ 的桌面开发」，再跑一次本脚本装 openssl / zlib。" -ForegroundColor Yellow
     }
 }
 
 # ---- 6. 体检 ------------------------------------------------------------
 Write-Step "体检"
+$msvcInfo = Find-MsvcCl
 $checks = @(
-    @{ Name = 'cl.exe (MSVC)'; Test = { (Get-Command cl.exe -ErrorAction SilentlyContinue) -ne $null } },
+    @{ Name = 'cl.exe (MSVC x64，磁盘上)'; Test = { $msvcInfo.X64 -ne $null } },
     @{ Name = 'rc.exe (资源编译)'; Test = {
             $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
             (Test-Path $sdkRoot) -and (Get-ChildItem $sdkRoot -Recurse -Filter rc.exe -ErrorAction SilentlyContinue | Select-Object -First 1) -ne $null
@@ -268,6 +355,17 @@ foreach ($c in $checks) {
     if (& $c.Test) { Write-Ok $c.Name } else { Write-Bad $c.Name; $missing += $c.Name }
 }
 
+# ARM64 生成工具是可选的：只打 x64 包时不需要，打 ARM64 包时才是硬依赖。
+if ($msvcInfo.Arm64) {
+    Write-Ok "cl.exe (MSVC ARM64)：$($msvcInfo.Arm64)"
+} else {
+    Write-Host "  [缺]   cl.exe (MSVC ARM64) —— 只影响 ARM64 包；x64 构建不需要" -ForegroundColor Yellow
+}
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    Write-Host "  提示：当前不在 VS 开发者环境里，PATH 上没有 cl.exe —— 不影响构建，" -ForegroundColor Yellow
+    Write-Host "        构建脚本会自己用 vcvarsall.bat 导入环境。" -ForegroundColor Yellow
+}
+
 Write-Step "结果"
 if ($missing.Count -eq 0) {
     Write-Host "  全部就绪。" -ForegroundColor Green
@@ -281,6 +379,7 @@ if ($missing.Count -eq 0) {
 } else {
     Write-Host ("  还缺 {0} 项：{1}" -f $missing.Count, ($missing -join ', ')) -ForegroundColor Red
     Write-Host "  多数情况是「装完但 PATH 没刷新」——重开一个终端再跑一次本脚本。" -ForegroundColor Yellow
-    Write-Host "  cl.exe 缺失通常是 VS 没勾「使用 C++ 的桌面开发」，或不在 VS 开发者环境里。" -ForegroundColor Yellow
+    Write-Host "  cl.exe 缺失 = VS 没勾「使用 C++ 的桌面开发」（磁盘上就找不到它）；" -ForegroundColor Yellow
+    Write-Host "  PATH 上没有 cl.exe 只是没开开发者环境，不影响构建。" -ForegroundColor Yellow
     exit 1
 }
