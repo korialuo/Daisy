@@ -510,8 +510,19 @@ fn configure_windows(manifest: &Path, root: &Path, out_dir: &Path) {
 	}
 
 	// FreeRDP 静态库自身的外部依赖：OpenSSL 与 zlib。
-	// Windows 上这两样由 vcpkg 提供静态版（scripts/build-freerdp.ps1 会装）。
+	// zlib 由 vcpkg 提供静态版（scripts/build-freerdp.ps1 会装）。
 	// `VCPKG_ROOT` 是 vcpkg 的标准安装位置变量；没设就提示，不猜路径。
+	//
+	// **OpenSSL 不链接 vcpkg 的那份**：rusqlite 的
+	// `bundled-sqlcipher-vendored-openssl` 已经通过 `openssl-sys` 在
+	// OUT_DIR 里静态编译并链接了一份 OpenSSL 3.6.3。如果再链接 vcpkg 的
+	// `libssl.lib` / `libcrypto.lib`，同一个 exe 里就会出现两份同名符号、
+	// 但编译选项/结构体布局不一致的 OpenSSL，链接器会把 FreeRDP 与
+	// openssl-sys 的调用混着解析到不同副本上。Windows ARM64 上实测表现为
+	// TLS 握手刚进 ServerHello 解析就在 `tls_parse_all_extensions` 里解引用
+	// 出错的 `s->cert`（0xc0000005）；x64 只是碰巧两套布局一致没炸。
+	// 现在删掉这两行，FreeRDP 的 ssl/crypto 符号会由 openssl-sys 那份
+	// 统一提供（OpenSSL 3.x 保证 ABI 兼容，编译期头文件仍来自 vcpkg）。
 	match env::var("VCPKG_ROOT") {
 		Ok(root) => {
 			let vcpkg_lib = PathBuf::from(root)
@@ -521,14 +532,10 @@ fn configure_windows(manifest: &Path, root: &Path, out_dir: &Path) {
 			println!("cargo:rustc-link-search=native={}", vcpkg_lib.display());
 		},
 		Err(_) => println!(
-			"cargo:warning=未设置 VCPKG_ROOT，OpenSSL / zlib 的库目录找不到；\
-			 若链接报 ssl / crypto / zlib 相关符号缺失，先设这个环境变量"
+			"cargo:warning=未设置 VCPKG_ROOT，zlib 的库目录找不到；\
+			 若链接报 zlib 相关符号缺失，先设这个环境变量"
 		),
 	}
-	// 同样 `-bundle`：理由见上面 freerdp3 那段。这三份也在 vcpkg 的静态目录里，
-	// 打包进 rlib 一样会丢符号。
-	println!("cargo:rustc-link-lib=static:-bundle=libssl");
-	println!("cargo:rustc-link-lib=static:-bundle=libcrypto");
 	// 注意库名：vcpkg 的 zlib 1.4 起把静态库改名成 `libzs.lib`（旧的 vcpkg
 	// 与自编 zlib 是 `zlib.lib`），照旧写死 `zlib` 会在真机上得到
 	// `LNK1104: cannot open file 'zlib.lib'`。按目录里实际存在的挑一个。
