@@ -1485,6 +1485,33 @@ impl RdpClient {
 		})
 	}
 
+	/// 取最新一帧并**直接转成 RGBA**（不先克隆原始帧缓冲）。
+	///
+	/// 与 `latest_frame().and_then(|(seq, f)| to_rgba(&f))` 结果相同，但省掉
+	/// 一次整屏 `FrameBuffer` 拷贝：1280×800 一帧 4 MB，每帧多拷一次纯属浪费。
+	pub fn latest_frame_rgba(&self) -> Option<(u64, crate::render::RgbaFrame)> {
+		let guard = self.state.frame.lock().ok()?;
+		let seq = self
+			.state
+			.frame_seq
+			.load(std::sync::atomic::Ordering::Acquire);
+		let frame = guard.as_ref()?;
+		let rgba =
+			crate::render::to_rgba_parts(frame.width, frame.height, frame.stride, &frame.data);
+		if rgba.is_none() {
+			// 转不出来（缓冲不完整，通常发生在分辨率刚变那一瞬）就整帧跳过：
+			// 推半张空白画面比丢一帧难看得多——真机上表现为画面被撕成两半。
+			tracing::debug!(
+				"画面帧不完整（{}x{} stride={} 数据 {} 字节），跳过这一帧",
+				frame.width,
+				frame.height,
+				frame.stride,
+				frame.data.len()
+			);
+		}
+		rgba.map(|rgba| (seq, rgba))
+	}
+
 	/// 取最新一张光标位图与它的序号（拷贝）。
 	///
 	/// 序号让界面只在**形状变了**时重传纹理——光标位图很小，但鼠标移动很频繁，

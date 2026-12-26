@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 
 use daisy_rdp::{
-	ConnectionParams, CursorSprite, InputEvent, InputWaker, NetStats, RdpClient, RgbaFrame, to_rgba,
+	ConnectionParams, CursorSprite, InputEvent, InputWaker, NetStats, RdpClient, RgbaFrame,
 };
 
 /// 事件泵单次等待时长（毫秒）。
@@ -1024,36 +1024,20 @@ fn run(
 			shared.ui.wake();
 		}
 
-		// **先比序号再取帧**：`latest_frame()` 会把整块帧缓冲克隆一份
-		// （1280×800×4 = 4 MB）。原写法把它放在条件链第一位，等于**每一轮
-		// 循环都做一次 4 MB 拷贝**——传文件时虚拟通道 1600 字节一个包，
-		// 吞吐直接被测成 0.7 MB/s（帧明明没变，拷贝却照做）。序号是原子量，
-		// 先读它，没变就一字节都不碰。
+		// **先比序号再取帧**：`latest_frame_rgba()` 会整屏转一次 RGBA
+		// （1280×800×4 = 4 MB），没变就一字节都不碰。它直接在锁内转换、
+		// 不再先克隆一份原始帧缓冲——以前每帧要多拷一次 4 MB。
 		if client.frame_seq() != last_seq
-			&& let Some((seq, frame)) = client.latest_frame()
+			&& let Some((seq, rgba)) = client.latest_frame_rgba()
 			&& seq != last_seq
 		{
 			last_seq = seq;
-			// 在这里就转成 RGBA：`FrameBuffer` 的 XRGB32 行宽语义留在协议层，
-			// 跨线程传的是已规整的紧凑像素。
-			//
-			// 转不出来（缓冲不完整，通常发生在分辨率刚变那一瞬）就**整帧跳过**：
-			// 推半张空白画面比丢一帧难看得多——真机上表现为画面被撕成两半。
-			match to_rgba(&frame) {
-				// **先压着，不立刻推**：拖动窗口时服务端会连发好几个 UPDATE
-				// PDU，每个 PDU 结束都会触发一次 EndPaint，我们的快照就落在
-				// 「这一批里的中间状态」上——真机看到的就是窗口已到新位置、
-				// 旧位置还留着残影。合并到下一拍再推，推出去的是这一拍内
-				// **所有** PDU 处理完之后的最新状态，中间态就没人看见。
-				Some(rgba) => pending_frame = Some((seq, rgba)),
-				None => tracing::debug!(
-					"画面帧不完整（{}x{} stride={} 数据 {} 字节），跳过这一帧",
-					frame.width,
-					frame.height,
-					frame.stride,
-					frame.data.len()
-				),
-			}
+			// **先压着，不立刻推**：拖动窗口时服务端会连发好几个 UPDATE
+			// PDU，每个 PDU 结束都会触发一次 EndPaint，我们的快照就落在
+			// 「这一批里的中间状态」上——真机看到的就是窗口已到新位置、
+			// 旧位置还留着残影。合并到下一拍再推，推出去的是这一拍内
+			// **所有** PDU 处理完之后的最新状态，中间态就没人看见。
+			pending_frame = Some((seq, rgba));
 		}
 
 		// 距离上一次推帧够久了才把压着的那一帧交出去（上限约 60fps）。

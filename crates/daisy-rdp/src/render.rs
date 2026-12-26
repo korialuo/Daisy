@@ -43,50 +43,59 @@ impl RgbaFrame {
 /// 行数据不足通常发生在分辨率刚变、`gdi` 缓冲正在重建的那一瞬。
 #[must_use]
 pub fn to_rgba(frame: &FrameBuffer) -> Option<RgbaFrame> {
-	let width = frame.width as usize;
-	let height = frame.height as usize;
-	let row_bytes = width * 4;
-	let stride = frame.stride as usize;
+	to_rgba_parts(frame.width, frame.height, frame.stride, &frame.data)
+}
 
-	if width == 0 || height == 0 {
+/// 同 [`to_rgba`]，但直接吃裸的 XRGB32 像素缓冲——调用方不必先把
+/// [`FrameBuffer`] 克隆一份（大屏一帧 4-8 MB，每帧克隆一次纯属浪费）。
+///
+/// 按 32 位整数处理像素：XRGB32 小端内存序是 `[X, R, G, B]`，读成 `u32`
+/// 右移 8 位再或上 `0xFF00_0000`，得到的正是 `[R, G, B, 255]`。
+/// 比逐字节搬运少四分之三的读写指令。
+#[must_use]
+pub fn to_rgba_parts(width: u32, height: u32, stride: u32, data: &[u8]) -> Option<RgbaFrame> {
+	let width_px = width as usize;
+	let height_px = height as usize;
+	let row_bytes = width_px * 4;
+	let stride = stride as usize;
+
+	if width_px == 0 || height_px == 0 {
 		return Some(RgbaFrame {
-			width: frame.width,
-			height: frame.height,
+			width,
+			height,
 			pixels: Vec::new(),
 		});
 	}
 	// 整块数据不够就整帧作废（不要分段画）
 	let needed = stride
-		.checked_mul(height - 1)
+		.checked_mul(height_px - 1)
 		.and_then(|head| head.checked_add(row_bytes))?;
-	if stride < row_bytes || frame.data.len() < needed {
+	if stride < row_bytes || data.len() < needed {
 		return None;
 	}
 
-	let mut pixels = vec![0u8; row_bytes * height];
-	for y in 0..height {
+	let mut pixels = vec![0u8; row_bytes * height_px];
+	for y in 0..height_px {
 		let src_start = y * stride;
-		let src_row = &frame.data[src_start..src_start + row_bytes];
+		let src_row = &data[src_start..src_start + row_bytes];
 		let dst_start = y * row_bytes;
 		let dst_row = &mut pixels[dst_start..dst_start + row_bytes];
 
-		// as_chunks 而不是 chunks_exact：长度在类型上已知，省掉每次迭代的边界检查
+		// as_chunks 而不是 chunks_exact：长度在类型上已知，省掉边界检查
 		for (src_px, dst_px) in src_row
 			.as_chunks::<4>()
 			.0
 			.iter()
 			.zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
 		{
-			dst_px[0] = src_px[1];
-			dst_px[1] = src_px[2];
-			dst_px[2] = src_px[3];
-			dst_px[3] = 255;
+			let value = u32::from_le_bytes(*src_px);
+			*dst_px = (0xFF00_0000 | (value >> 8)).to_le_bytes();
 		}
 	}
 
 	Some(RgbaFrame {
-		width: frame.width,
-		height: frame.height,
+		width,
+		height,
 		pixels,
 	})
 }

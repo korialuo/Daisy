@@ -30,7 +30,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 directories = "6.0"
-eframe = "0.36"
+eframe = { version = "0.36", features = ["glow"] }
 egui = "0.36"
 tokio = { version = "1.53", features = [
     "rt-multi-thread",

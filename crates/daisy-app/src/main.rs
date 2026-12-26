@@ -58,6 +58,7 @@ mod fonts;
 mod pasteboard_files;
 mod placement;
 mod rdp_session;
+mod render_select;
 mod session_mgr;
 mod sftp_session;
 mod store;
@@ -310,6 +311,10 @@ fn main() -> eframe::Result {
 
 	let options = eframe::NativeOptions {
 		viewport,
+		renderer: match render_select::choose_renderer() {
+			render_select::Choice::Glow => eframe::Renderer::Glow,
+			render_select::Choice::Wgpu => eframe::Renderer::Wgpu,
+		},
 		..Default::default()
 	};
 
