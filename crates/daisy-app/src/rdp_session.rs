@@ -265,6 +265,9 @@ struct UiWake {
 	ctx: std::sync::OnceLock<egui::Context>,
 	/// 最近一次绘制这条会话的时刻（`ui()` 每帧调用 `attach` 刷新）。
 	last_paint: std::sync::Mutex<Option<std::time::Instant>>,
+	/// 画面是否已独立到单独窗口。独立窗口不受标签页可见性影响，
+	/// 即使切到别的标签页，也只能靠它的帧持续叫醒界面。
+	detached: std::sync::atomic::AtomicBool,
 }
 
 /// 多久没被绘制就认为 RDP 标签页已切走，不再用它的帧叫醒界面。
@@ -275,6 +278,7 @@ impl Default for UiWake {
 		Self {
 			ctx: std::sync::OnceLock::new(),
 			last_paint: std::sync::Mutex::new(None),
+			detached: std::sync::atomic::AtomicBool::new(false),
 		}
 	}
 }
@@ -288,13 +292,29 @@ impl UiWake {
 		}
 	}
 
-	/// 有新内容时叫醒界面（视图最近没画过则忽略）。
-	fn wake(&self) {
-		let visible = match self.last_paint.lock() {
+	/// 标记画面是否在独立窗口里（独立窗口时无条件允许叫醒）。
+	fn set_detached(&self, detached: bool) {
+		self.detached
+			.store(detached, std::sync::atomic::Ordering::Release);
+	}
+
+	/// 这条会话当前是否允许叫醒界面：
+	/// 独立窗口始终允许；否则要求视图最近刚被绘制过（标签页还在前台）。
+	fn is_wake_allowed(&self) -> bool {
+		if self.detached.load(std::sync::atomic::Ordering::Acquire) {
+			return true;
+		}
+		match self.last_paint.lock() {
 			Ok(last) => last.is_some_and(|at| at.elapsed() < VISIBLE_WINDOW),
 			Err(_) => false,
-		};
-		if visible && let Some(ctx) = self.ctx.get() {
+		}
+	}
+
+	/// 有新内容时叫醒界面（视图最近没画过且不在独立窗口则忽略）。
+	fn wake(&self) {
+		if self.is_wake_allowed()
+			&& let Some(ctx) = self.ctx.get()
+		{
 			ctx.request_repaint();
 		}
 	}
@@ -413,6 +433,12 @@ impl RdpSession {
 	/// 「最近可见」时间，标签切走后后台帧不再驱动整个窗口重绘。
 	pub fn attach_ui_context(&self, ctx: &egui::Context) {
 		self.ui.attach(ctx);
+	}
+
+	/// 标记画面是否已独立到单独窗口：独立窗口不受标签页切换影响，
+	/// 新帧始终要能叫醒界面（否则切到别的标签页后独立窗口会定格）。
+	pub fn set_ui_detached(&self, detached: bool) {
+		self.ui.set_detached(detached);
 	}
 
 	/// 实测带宽（kbps）。`None` 表示还没连上，或服务端尚未发过测量窗口。
@@ -1222,10 +1248,21 @@ mod tests {
 		wake.wake();
 		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-		// 超过可见窗口没被绘制：不再叫醒
+		// 超过可见窗口没被绘制：不再允许叫醒
 		*wake.last_paint.lock().expect("锁不应中毒") =
 			Some(std::time::Instant::now() - VISIBLE_WINDOW - std::time::Duration::from_secs(1));
-		wake.wake();
-		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+		assert!(!wake.is_wake_allowed());
+
+		// 独立窗口不受标签页可见性影响：即使很久没画过，仍要能叫醒
+		wake.set_detached(true);
+		assert!(wake.is_wake_allowed());
+
+		// 收回标签页后恢复可见性判定
+		wake.set_detached(false);
+		assert!(!wake.is_wake_allowed());
+
+		// 重新画一帧后恢复允许
+		wake.attach(&ctx);
+		assert!(wake.is_wake_allowed());
 	}
 }

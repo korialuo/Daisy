@@ -1268,6 +1268,7 @@ impl RdpView {
 		// 把界面上下文交给会话线程：新帧/状态/光标到达时由它叫醒重绘，
 		// 静态桌面不需要每帧轮询（也顺带刷新「这条视图最近画过」的时间）。
 		self.session.attach_ui_context(ui.ctx());
+		self.session.set_ui_detached(self.detached);
 		self.poll(ui.ctx());
 		// 每帧重置：只有这一帧真的画了远端光标，才藏本机光标
 		self.hide_local_cursor = false;
@@ -1385,6 +1386,8 @@ impl RdpView {
 	/// **按钮栏不跟着搬**：独立窗口里只留纯桌面。缩放/分辨率/全屏仍在标签页
 	/// 的工具栏上，另加 F11 快捷键，所以窗口里一像素界面元素都不会压住远端。
 	fn show_detached(&mut self, ctx: &egui::Context) {
+		// 独立窗口不受标签页可见性影响：切到别的标签页时也要靠新帧叫醒重绘
+		self.session.set_ui_detached(true);
 		let builder = egui::ViewportBuilder::default()
 			.with_title(format!("{} — Daisy", self.title))
 			.with_app_id("daisy-rdp")
@@ -1436,6 +1439,7 @@ impl RdpView {
 	/// 收起独立窗口，回到标签页里显示。
 	fn detach_back(&mut self) {
 		self.detached = false;
+		self.session.set_ui_detached(false);
 		self.detached_fullscreen = false;
 		// 下次再独立时重新下发一次全屏状态（窗口是新的，旧记录不作数）
 		self.detached_fullscreen_sent = None;
