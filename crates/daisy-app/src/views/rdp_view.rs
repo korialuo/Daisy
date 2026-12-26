@@ -1263,10 +1263,19 @@ impl RdpView {
 		None
 	}
 
+	/// 标记这条会话是否是当前激活标签页：只有激活（或已独立窗口）时
+	/// 才允许新帧叫醒界面，后台标签页的帧不该驱动整个窗口重绘。
+	///
+	/// 由 `SessionManager::paint_tabs` 每帧按活动标签页同步；不能靠
+	/// 「多久没画过」推断可见性（静态桌面本来就不画）。
+	pub fn set_active(&mut self, active: bool) {
+		self.session.set_ui_active(active);
+	}
+
 	/// 绘制画面并处理新帧。返回本帧产生的动作（若有）。
 	pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<RdpAction> {
 		// 把界面上下文交给会话线程：新帧/状态/光标到达时由它叫醒重绘，
-		// 静态桌面不需要每帧轮询（也顺带刷新「这条视图最近画过」的时间）。
+		// 静态桌面不需要每帧轮询。
 		self.session.attach_ui_context(ui.ctx());
 		self.session.set_ui_detached(self.detached);
 		self.poll(ui.ctx());
@@ -1345,9 +1354,10 @@ impl RdpView {
 			}
 			// 画面帧/光标/状态由会话线程主动唤醒（见 `attach_ui_context`），
 			// 静止桌面不再按帧轮询——虚拟机软件渲染下那等于持续烧 CPU。
-			// 这里只留一个低频心跳，驱动剪贴板本地轮询（CLIPBOARD_POLL_INTERVAL）
-			// 与「远端复制无反应」这类按时间判定的逻辑。
-			ui.ctx().request_repaint_after(CLIPBOARD_POLL_INTERVAL);
+			// 剪贴板本地轮询（CLIPBOARD_POLL_INTERVAL）的心跳由会话线程每
+			// 500ms 叫醒一次驱动，不在这里用 `request_repaint_after` 续帧：
+			// 那种延迟回调在 egui 多跑 pass 时会被 eframe 判过期丢掉，丢一次
+			// 界面就睡到下一次用户输入，表现为画面卡住 1-2 秒。
 		}
 
 		// **本机光标的最后一句话由这里说**：egui 的 `set_cursor_icon`

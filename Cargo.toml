@@ -14,7 +14,7 @@ members = [
 exclude = ["spike", "vendor"]
 
 [workspace.package]
-version = "0.50.1"
+version = "0.50.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -88,3 +88,11 @@ russh = { version = "0.64", default-features = false, features = [
 
 # S7 代理
 tokio-socks = "0.5"
+
+# egui 0.36.2 的重绘请求合并有缺陷：一个在 outstanding > 0 时开始的
+# pass 会把 repaint_delay 留在 ZERO，之后所有 delay < repaint_delay
+# 的请求都不再触发回调，后台线程（RDP 新帧/心跳）叫不醒界面线程，
+# 表现为画面卡住直到用户动鼠标。vendor/egui 是基于 egui 0.36.2 打了
+# 最小补丁的副本（见 vendor/egui/src/context.rs 里的 Daisy patch 注释）。
+[patch.crates-io]
+egui = { path = "vendor/egui" }

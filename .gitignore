@@ -29,7 +29,9 @@ id_ed25519*
 /logs/
 
 # 构建产物
-/vendor/
+# vendor 下只有打过补丁的 egui 副本需要入库
+/vendor/*
+!/vendor/egui/
 /spike/**/build/
 /spike/**/target*/
 /build/out/

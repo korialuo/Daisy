@@ -34,6 +34,12 @@ use daisy_rdp::{
 /// 小一点让断开指令响应更及时，代价是空转时多几次系统调用。
 const PUMP_WAIT_MS: u32 = 30;
 
+/// 会话线程叫醒界面的心跳间隔。
+///
+/// 驱动剪贴板本地轮询这类按时间推进的逻辑；静止桌面没有画面帧时，
+/// 靠它让界面每 500ms 醒来一次。
+const UI_HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// 两次推帧之间的最小间隔：跟着显示器刷新率走（60Hz ≈ 16.7ms、120Hz ≈ 8.3ms）。
 ///
 /// 拖动窗口时服务端会连发多个 UPDATE PDU，`EndPaint` 每个 PDU 结束都触发
@@ -256,40 +262,45 @@ pub struct RdpSession {
 ///
 /// 以前 RDP 视图靠 `request_repaint_after(帧间隔)` 每帧轮询，桌面静止时也在
 /// 以显示器刷新率空转重绘——虚拟机软件渲染下直接烧 CPU。改成事件驱动后，
-/// 静止桌面零重绘，有新内容才醒。
+/// 静止桌面只留会话线程发起的低频心跳（驱动剪贴板轮询等按时间推进的逻辑），
+/// 有新内容立刻醒。
 ///
-/// **只有「最近刚绘制过」的视图才允许叫醒界面**：标签页切到 SSH 后，后台
-/// RDP 会话仍会收到画面帧，那些帧不该驱动前台的整个窗口重绘。
+/// **只有当前激活的标签页（或已独立成单独窗口）才允许叫醒界面**：标签页
+/// 切到 SSH 后，后台 RDP 会话仍会收到画面帧，那些帧不该驱动整个窗口重绘。
+///
+/// 激活状态由 [`crate::session_mgr::SessionManager`] 每帧显式同步。不能按
+/// 「多久没画过」推断可见性：桌面静止时本来就不画，一超时就会把可见视图
+/// 误判成后台，随后新帧叫不醒界面，画面卡到用户下一次动鼠标。
 struct UiWake {
 	/// 界面上下文（首次 `attach` 时设置，之后只读）。
 	ctx: std::sync::OnceLock<egui::Context>,
-	/// 最近一次绘制这条会话的时刻（`ui()` 每帧调用 `attach` 刷新）。
-	last_paint: std::sync::Mutex<Option<std::time::Instant>>,
-	/// 画面是否已独立到单独窗口。独立窗口不受标签页可见性影响，
+	/// 这条会话是否是当前激活标签页。
+	active: std::sync::atomic::AtomicBool,
+	/// 画面是否已独立到单独窗口。独立窗口不受标签页切换影响，
 	/// 即使切到别的标签页，也只能靠它的帧持续叫醒界面。
 	detached: std::sync::atomic::AtomicBool,
 }
-
-/// 多久没被绘制就认为 RDP 标签页已切走，不再用它的帧叫醒界面。
-const VISIBLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Default for UiWake {
 	fn default() -> Self {
 		Self {
 			ctx: std::sync::OnceLock::new(),
-			last_paint: std::sync::Mutex::new(None),
+			active: std::sync::atomic::AtomicBool::new(false),
 			detached: std::sync::atomic::AtomicBool::new(false),
 		}
 	}
 }
 
 impl UiWake {
-	/// 挂上界面上下文并记一次「刚画过」。幂等，可每帧调用。
+	/// 挂上界面上下文。幂等，可每帧调用。
 	fn attach(&self, ctx: &egui::Context) {
 		let _ = self.ctx.set(ctx.clone());
-		if let Ok(mut last) = self.last_paint.lock() {
-			*last = Some(std::time::Instant::now());
-		}
+	}
+
+	/// 标记这条会话是否是当前激活标签页。
+	fn set_active(&self, active: bool) {
+		self.active
+			.store(active, std::sync::atomic::Ordering::Release);
 	}
 
 	/// 标记画面是否在独立窗口里（独立窗口时无条件允许叫醒）。
@@ -298,24 +309,24 @@ impl UiWake {
 			.store(detached, std::sync::atomic::Ordering::Release);
 	}
 
-	/// 这条会话当前是否允许叫醒界面：
-	/// 独立窗口始终允许；否则要求视图最近刚被绘制过（标签页还在前台）。
+	/// 这条会话当前是否允许叫醒界面：激活标签页或已独立成单独窗口。
 	fn is_wake_allowed(&self) -> bool {
-		if self.detached.load(std::sync::atomic::Ordering::Acquire) {
-			return true;
-		}
-		match self.last_paint.lock() {
-			Ok(last) => last.is_some_and(|at| at.elapsed() < VISIBLE_WINDOW),
-			Err(_) => false,
-		}
+		self.active.load(std::sync::atomic::Ordering::Acquire)
+			|| self.detached.load(std::sync::atomic::Ordering::Acquire)
 	}
 
-	/// 有新内容时叫醒界面（视图最近没画过且不在独立窗口则忽略）。
+	/// 有新内容时叫醒界面（后台标签页且未独立窗口则忽略）。
 	fn wake(&self) {
 		if self.is_wake_allowed()
 			&& let Some(ctx) = self.ctx.get()
 		{
-			ctx.request_repaint();
+			// 用非零延迟请求（1ms 会再减去一帧的预测时长，实际立即重绘）：
+			// 零延迟请求会把 egui 的 `outstanding` 置 1，平白多跑一轮 pass。
+			// 更要紧的是 egui 0.36.2 原版在消费 `outstanding` 时会把
+			// `repaint_delay` 留在 ZERO，后续所有 `delay < repaint_delay`
+			// 的请求都不触发回调，界面线程再也醒不过来——这一点已在
+			// `vendor/egui` 的补丁里修正，这里从调用侧也避免制造额外 pass。
+			ctx.request_repaint_after(std::time::Duration::from_millis(1));
 		}
 	}
 }
@@ -429,10 +440,15 @@ impl RdpSession {
 
 	/// 挂上界面上下文：新帧、状态或光标到达时由会话线程主动请求重绘。
 	///
-	/// 幂等，每帧调用无副作用；视图在标签页里真的被绘制时会顺手刷新
-	/// 「最近可见」时间，标签切走后后台帧不再驱动整个窗口重绘。
+	/// 幂等，每帧调用无副作用。
 	pub fn attach_ui_context(&self, ctx: &egui::Context) {
 		self.ui.attach(ctx);
+	}
+
+	/// 标记这条会话是否是当前激活标签页：只有激活（或已独立窗口）时
+	/// 才允许新帧叫醒界面，后台标签页的帧不该驱动整个窗口重绘。
+	pub fn set_ui_active(&self, active: bool) {
+		self.ui.set_active(active);
 	}
 
 	/// 标记画面是否已独立到单独窗口：独立窗口不受标签页切换影响，
@@ -803,6 +819,8 @@ fn run(
 	let mut pending_frame: Option<(u64, RgbaFrame)> = None;
 	// 上一次真正把帧交给界面的时刻
 	let mut last_push_at = std::time::Instant::now() - frame_min_interval();
+	// 上一次界面心跳的时刻
+	let mut last_ui_heartbeat = std::time::Instant::now();
 	let mut last_cursor_seq = u64::MAX; // 与任何真实序号都不同，保证首次必推
 	// disp 通道是否已经连上（只回报一次）。
 	let mut display_ready = false;
@@ -1004,6 +1022,18 @@ fn run(
 		}
 		if should_stop {
 			break;
+		}
+
+		// 界面心跳：会话线程每 500ms 主动叫醒一次界面（仅激活标签页或
+		// 独立窗口会真的重绘），驱动剪贴板本地轮询这类按时间推进的逻辑。
+		//
+		// 不靠 egui 的 `request_repaint_after` 定时回调：eframe 的
+		// `UserEvent::RequestRepaint` 会丢弃「落后两个 pass」的请求，
+		// 延迟回调在持续推帧期间会被判过期丢掉；由会话线程直接叫醒
+		// 才稳定。
+		if last_ui_heartbeat.elapsed() >= UI_HEARTBEAT {
+			last_ui_heartbeat = std::time::Instant::now();
+			shared.ui.wake();
 		}
 
 		// 帧要等一拍再推，见下面的「帧合并」；没有待推帧时按正常节奏等。
@@ -1227,10 +1257,10 @@ mod tests {
 	}
 
 	/// 事件驱动重绘的两条底线：
-	/// ① 挂上界面上下文之前/之后推帧能叫醒界面；
-	/// ② 视图长时间没被绘制（标签切到 SSH）后，后台帧不再叫醒前台窗口。
+	/// ① 挂上界面上下文且激活时才允许叫醒界面；
+	/// ② 标签切到 SSH 后，后台帧不再叫醒前台窗口；独立窗口不受影响。
 	#[test]
-	fn ui_wake_requires_a_recently_painted_view() {
+	fn ui_wake_requires_active_tab_or_detached_window() {
 		let ctx = egui::Context::default();
 		let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		let counter = Arc::clone(&hits);
@@ -1243,26 +1273,30 @@ mod tests {
 		wake.wake();
 		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-		// attach 等于「刚画过一帧」：此时有新帧应当叫醒界面
+		// 激活标签页：有新帧应当叫醒界面
 		wake.attach(&ctx);
+		wake.set_active(true);
 		wake.wake();
 		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-		// 超过可见窗口没被绘制：不再允许叫醒
-		*wake.last_paint.lock().expect("锁不应中毒") =
-			Some(std::time::Instant::now() - VISIBLE_WINDOW - std::time::Duration::from_secs(1));
+		// 静态桌面很久没画过也照样允许叫醒——可见性不能按时间推断
+		std::thread::sleep(std::time::Duration::from_millis(5));
+		assert!(wake.is_wake_allowed());
+
+		// 切到后台标签页：不再允许叫醒
+		wake.set_active(false);
 		assert!(!wake.is_wake_allowed());
 
-		// 独立窗口不受标签页可见性影响：即使很久没画过，仍要能叫醒
+		// 独立窗口不受标签页可见性影响：切到后台后仍要能叫醒
 		wake.set_detached(true);
 		assert!(wake.is_wake_allowed());
 
-		// 收回标签页后恢复可见性判定
+		// 收回标签页后恢复按激活状态判定
 		wake.set_detached(false);
 		assert!(!wake.is_wake_allowed());
 
-		// 重新画一帧后恢复允许
-		wake.attach(&ctx);
+		// 重新激活标签页后恢复允许
+		wake.set_active(true);
 		assert!(wake.is_wake_allowed());
 	}
 }

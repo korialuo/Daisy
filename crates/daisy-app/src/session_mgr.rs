@@ -108,8 +108,9 @@ impl TabContent {
 
 	/// 当前标签页是否活动——非活动 SSH 会话暂停远端采样。
 	fn set_metrics_active(&mut self, active: bool) {
-		if let Self::Terminal(view) = self {
-			view.set_metrics_active(active);
+		match self {
+			Self::Terminal(view) => view.set_metrics_active(active),
+			Self::Rdp(view) => view.set_active(active),
 		}
 	}
 
@@ -678,8 +679,8 @@ impl SessionManager {
 				self.move_tab(from, to);
 			}
 		});
-		// 只有当前活动标签页需要远端资源采样；切走/断开后暂停，
-		// 把每分钟的 exec 次数压到最低。
+		// 只有当前活动标签页需要远端资源采样 / 允许新帧叫醒界面；
+		// 切走后 SSH 暂停采样、RDP 不再驱动整个窗口重绘。
 		for (index, tab) in self.tabs.iter_mut().enumerate() {
 			if let TabState::Live(content) = &mut tab.state {
 				content.set_metrics_active(index == self.active);
