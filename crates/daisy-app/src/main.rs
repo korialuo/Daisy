@@ -321,6 +321,10 @@ fn main() -> eframe::Result {
 			// 中文字体必须在第一帧之前装好，否则界面会出现方块。
 			// 终端字体先按默认装；配置里若指定了别的，`apply_config` 会再换一次。
 			fonts::install_fonts(&cc.egui_ctx, None, None);
+			// 实际选中的 wgpu 适配器：软件光栅化时开启降档（见函数说明）
+			if let Some(render_state) = &cc.wgpu_render_state {
+				log_wgpu_adapter(render_state);
+			}
 			Ok(Box::new(DaisyApp::new(smoke_after, paths, logging)))
 		}),
 	);
@@ -338,6 +342,41 @@ fn executable_path() -> String {
 	std::env::current_exe()
 		.map(|path| path.display().to_string())
 		.unwrap_or_else(|_| "路径未知".to_string())
+}
+
+/// 记录 wgpu 实际选中的适配器，并在软件光栅化时开启降档。
+///
+/// 虚拟机（尤其没有 3D 加速的 Windows ARM64）里 wgpu 拿不到硬件适配器，
+/// 会落到 `Microsoft Basic Render Driver`（WARP）——每帧都在 CPU 上整窗
+/// 栅格化，是「没怎么操作 CPU 却 80-90%」的根因。软件渲染时把帧间隔
+/// 下限抬到 20fps，配合 RDP 的事件驱动重绘，CPU 占用能降一个量级。
+fn log_wgpu_adapter(render_state: &eframe::egui_wgpu::RenderState) {
+	let info = render_state.adapter.get_info();
+	tracing::info!(
+		"[渲染] wgpu 适配器：{}（backend={:?}, device_type={:?}）",
+		info.name,
+		info.backend,
+		info.device_type
+	);
+	for adapter in &render_state.available_adapters {
+		let other = adapter.get_info();
+		tracing::debug!(
+			"[渲染] 可用适配器：{}（backend={:?}, device_type={:?}）",
+			other.name,
+			other.backend,
+			other.device_type
+		);
+	}
+	let software = info.device_type == eframe::wgpu::DeviceType::Cpu
+		|| display_refresh::is_software_adapter_name(&info.name);
+	display_refresh::set_software_renderer(software);
+	if software {
+		tracing::warn!(
+			"[渲染] 使用软件光栅化（{}），帧率上限降到 {}fps 以降低 CPU 占用；如虚拟机支持 3D 加速请开启，或尝试以 WGPU_BACKEND=dx11 启动",
+			info.name,
+			display_refresh::software_fps_cap()
+		);
+	}
 }
 
 fn window_title() -> String {

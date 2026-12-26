@@ -245,8 +245,59 @@ pub struct RdpSession {
 	/// 输入唤醒事件：每次往 `commands` 里塞东西后置位，叫醒阻塞在
 	/// `pump_with_wake` 里的会话线程，输入不必再等 30ms 超时。
 	wake: Option<Arc<InputWaker>>,
+	/// 界面唤醒（反方向）：会话线程有新帧/状态/光标时主动请求重绘，
+	/// 界面不再需要按显示器刷新率每帧轮询。见 [`UiWake`]。
+	ui: Arc<UiWake>,
 	/// 线程句柄。`Drop` 时 join，确保 FreeRDP 上下文在正确的线程里释放。
 	join: Option<JoinHandle<()>>,
+}
+
+/// 界面唤醒：会话线程有帧/状态/光标变化时主动叫醒 egui 重绘。
+///
+/// 以前 RDP 视图靠 `request_repaint_after(帧间隔)` 每帧轮询，桌面静止时也在
+/// 以显示器刷新率空转重绘——虚拟机软件渲染下直接烧 CPU。改成事件驱动后，
+/// 静止桌面零重绘，有新内容才醒。
+///
+/// **只有「最近刚绘制过」的视图才允许叫醒界面**：标签页切到 SSH 后，后台
+/// RDP 会话仍会收到画面帧，那些帧不该驱动前台的整个窗口重绘。
+struct UiWake {
+	/// 界面上下文（首次 `attach` 时设置，之后只读）。
+	ctx: std::sync::OnceLock<egui::Context>,
+	/// 最近一次绘制这条会话的时刻（`ui()` 每帧调用 `attach` 刷新）。
+	last_paint: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// 多久没被绘制就认为 RDP 标签页已切走，不再用它的帧叫醒界面。
+const VISIBLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Default for UiWake {
+	fn default() -> Self {
+		Self {
+			ctx: std::sync::OnceLock::new(),
+			last_paint: std::sync::Mutex::new(None),
+		}
+	}
+}
+
+impl UiWake {
+	/// 挂上界面上下文并记一次「刚画过」。幂等，可每帧调用。
+	fn attach(&self, ctx: &egui::Context) {
+		let _ = self.ctx.set(ctx.clone());
+		if let Ok(mut last) = self.last_paint.lock() {
+			*last = Some(std::time::Instant::now());
+		}
+	}
+
+	/// 有新内容时叫醒界面（视图最近没画过则忽略）。
+	fn wake(&self) {
+		let visible = match self.last_paint.lock() {
+			Ok(last) => last.is_some_and(|at| at.elapsed() < VISIBLE_WINDOW),
+			Err(_) => false,
+		};
+		if visible && let Some(ctx) = self.ctx.get() {
+			ctx.request_repaint();
+		}
+	}
 }
 
 /// 光标位图的跨线程槽：**只留最新一张，旧的被新来的直接覆盖**。
@@ -288,6 +339,8 @@ impl RdpSession {
 		// 光标是覆盖式槽而不是通道：形状是状态，丢一次切换就永远停在错的光标上
 		let cursors = Arc::new(CursorSlot::default());
 		let clipboard = Arc::new(daisy_rdp::Clipboard::new());
+		// 界面唤醒：`ui()` 首帧调用 `attach_ui_context` 后才会真正叫醒
+		let ui = Arc::new(UiWake::default());
 
 		// 仅调试构建：往剪贴板状态里塞一条假的大文件清单，用来验证
 		// 「大文件待确认」横幅能不能正常画出来（真实场景由远端广播触发，
@@ -321,6 +374,7 @@ impl RdpSession {
 					cursors: Arc::clone(&cursors),
 					clipboard: Arc::clone(&clipboard),
 					net: Arc::clone(&net),
+					ui: Arc::clone(&ui),
 				};
 				move || {
 					run(
@@ -348,8 +402,17 @@ impl RdpSession {
 			clipboard,
 			net,
 			wake,
+			ui,
 			join: Some(join),
 		}
+	}
+
+	/// 挂上界面上下文：新帧、状态或光标到达时由会话线程主动请求重绘。
+	///
+	/// 幂等，每帧调用无副作用；视图在标签页里真的被绘制时会顺手刷新
+	/// 「最近可见」时间，标签切走后后台帧不再驱动整个窗口重绘。
+	pub fn attach_ui_context(&self, ctx: &egui::Context) {
+		self.ui.attach(ctx);
 	}
 
 	/// 实测带宽（kbps）。`None` 表示还没连上，或服务端尚未发过测量窗口。
@@ -634,6 +697,8 @@ struct Shared {
 	clipboard: Arc<daisy_rdp::Clipboard>,
 	/// 链路读数（带宽）。由会话线程连上后填一次。
 	net: Arc<std::sync::OnceLock<Arc<NetStats>>>,
+	/// 界面唤醒：线程侧推帧/状态/光标后主动叫醒界面重绘。
+	ui: Arc<UiWake>,
 }
 
 /// 线程主体：连接、泵事件、把帧与状态送回 UI。
@@ -646,10 +711,15 @@ fn run(
 	shared: &Shared,
 	wake: Option<Arc<InputWaker>>,
 ) {
+	// 状态变更（连上/断开/失败/分辨率）要立刻叫醒界面：静态桌面不再定时重绘
+	let send_status = |status: RdpStatus| {
+		let _ = statuses.send(status);
+		shared.ui.wake();
+	};
 	let mut client = match RdpClient::new() {
 		Ok(client) => client,
 		Err(error) => {
-			let _ = statuses.send(RdpStatus::Ended(format!("初始化失败：{error}")));
+			send_status(RdpStatus::Ended(format!("初始化失败：{error}")));
 			return;
 		},
 	};
@@ -668,7 +738,7 @@ fn run(
 	// 证书校验必须在连接**之前**把期望值交给回调：握手一开始就会问
 	client.trust_certificate(expected_cert.as_deref());
 	if let Err(error) = client.connect(&params) {
-		let _ = statuses.send(RdpStatus::Ended(error.to_string()));
+		send_status(RdpStatus::Ended(error.to_string()));
 		return;
 	}
 
@@ -682,7 +752,7 @@ fn run(
 					observation.port,
 					daisy_rdp::format_fingerprint(&observation.fingerprint)
 				);
-				let _ = statuses.send(RdpStatus::CertificateFirstSeen {
+				send_status(RdpStatus::CertificateFirstSeen {
 					host: observation.host,
 					port: observation.port,
 					fingerprint: observation.fingerprint,
@@ -697,7 +767,7 @@ fn run(
 			daisy_rdp::Verdict::Changed { .. } => {},
 		}
 	}
-	let _ = statuses.send(RdpStatus::Connected {
+	send_status(RdpStatus::Connected {
 		width: params.width,
 		height: params.height,
 	});
@@ -875,7 +945,7 @@ fn run(
 							tracing::debug!("[分辨率] {width}×{height} 暂缓：显示通道还没就绪");
 						} else {
 							tracing::warn!("[分辨率] {width}×{height} 请求失败：{error}");
-							let _ = statuses.send(RdpStatus::ResizeFailed(error.to_string()));
+							send_status(RdpStatus::ResizeFailed(error.to_string()));
 						}
 					}
 				},
@@ -922,11 +992,11 @@ fn run(
 		match client.pump_with_wake(pump_wait, wake.as_deref()) {
 			Ok(true) => {},
 			Ok(false) => {
-				let _ = statuses.send(RdpStatus::Ended("会话已结束".to_string()));
+				send_status(RdpStatus::Ended("会话已结束".to_string()));
 				return;
 			},
 			Err(error) => {
-				let _ = statuses.send(RdpStatus::Ended(error.to_string()));
+				send_status(RdpStatus::Ended(error.to_string()));
 				return;
 			},
 		}
@@ -936,7 +1006,7 @@ fn run(
 		// 界面据此点亮分辨率控件。
 		if !display_ready && client.display_connected() {
 			display_ready = true;
-			let _ = statuses.send(RdpStatus::DisplayReady);
+			send_status(RdpStatus::DisplayReady);
 		}
 
 		// 光标位图：形状变了才推。位置**不进通道**——界面直接用自己记的
@@ -950,6 +1020,8 @@ fn run(
 		{
 			last_cursor_seq = seq;
 			shared.cursors.put(seq, cursor);
+			// 形状变了要重绘：静止桌面没有新帧，不叫醒界面光标会停在旧形状
+			shared.ui.wake();
 		}
 
 		// **先比序号再取帧**：`latest_frame()` 会把整块帧缓冲克隆一份
@@ -990,6 +1062,9 @@ fn run(
 			if last_push_at.elapsed() >= frame_min_interval() {
 				if frames.try_send((seq, rgba)).is_err() {
 					tracing::debug!("画面帧被丢弃（UI 侧尚未取走上一帧）");
+				} else {
+					// 事件驱动重绘：画面到了才叫醒界面，不再每帧轮询
+					shared.ui.wake();
 				}
 				last_push_at = std::time::Instant::now();
 			} else {
@@ -999,7 +1074,7 @@ fn run(
 	}
 
 	// 主动断开走这里，不算错误
-	let _ = statuses.send(RdpStatus::Ended("已断开".to_string()));
+	send_status(RdpStatus::Ended("已断开".to_string()));
 }
 
 #[cfg(test)]
@@ -1139,5 +1214,34 @@ mod tests {
 				usize::from(got.width) * usize::from(got.height) * 4
 			);
 		}
+	}
+
+	/// 事件驱动重绘的两条底线：
+	/// ① 挂上界面上下文之前/之后推帧能叫醒界面；
+	/// ② 视图长时间没被绘制（标签切到 SSH）后，后台帧不再叫醒前台窗口。
+	#[test]
+	fn ui_wake_requires_a_recently_painted_view() {
+		let ctx = egui::Context::default();
+		let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counter = Arc::clone(&hits);
+		ctx.set_request_repaint_callback(move |_| {
+			counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		});
+
+		let wake = UiWake::default();
+		// 还没 attach：不能叫醒（也绝不能 panic）
+		wake.wake();
+		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+		// attach 等于「刚画过一帧」：此时有新帧应当叫醒界面
+		wake.attach(&ctx);
+		wake.wake();
+		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+		// 超过可见窗口没被绘制：不再叫醒
+		*wake.last_paint.lock().expect("锁不应中毒") =
+			Some(std::time::Instant::now() - VISIBLE_WINDOW - std::time::Duration::from_secs(1));
+		wake.wake();
+		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 	}
 }

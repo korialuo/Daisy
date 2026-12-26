@@ -1265,6 +1265,9 @@ impl RdpView {
 
 	/// 绘制画面并处理新帧。返回本帧产生的动作（若有）。
 	pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<RdpAction> {
+		// 把界面上下文交给会话线程：新帧/状态/光标到达时由它叫醒重绘，
+		// 静态桌面不需要每帧轮询（也顺带刷新「这条视图最近画过」的时间）。
+		self.session.attach_ui_context(ui.ctx());
 		self.poll(ui.ctx());
 		// 每帧重置：只有这一帧真的画了远端光标，才藏本机光标
 		self.hide_local_cursor = false;
@@ -1339,8 +1342,11 @@ impl RdpView {
 			} else {
 				self.paint_frame(ui, true);
 			}
-			// 帧在别的线程到达，不续帧就看不到更新
-			ui.ctx().request_repaint_after(repaint_interval());
+			// 画面帧/光标/状态由会话线程主动唤醒（见 `attach_ui_context`），
+			// 静止桌面不再按帧轮询——虚拟机软件渲染下那等于持续烧 CPU。
+			// 这里只留一个低频心跳，驱动剪贴板本地轮询（CLIPBOARD_POLL_INTERVAL）
+			// 与「远端复制无反应」这类按时间判定的逻辑。
+			ui.ctx().request_repaint_after(CLIPBOARD_POLL_INTERVAL);
 		}
 
 		// **本机光标的最后一句话由这里说**：egui 的 `set_cursor_icon`
@@ -1418,7 +1424,7 @@ impl RdpView {
 			if self.hide_local_cursor {
 				ui.ctx().set_cursor_icon(egui::CursorIcon::None);
 			}
-			ui.ctx().request_repaint_after(repaint_interval());
+			// 新帧由会话线程叫醒主窗口重绘，这里不再自申请每帧重绘
 		});
 
 		if closed {

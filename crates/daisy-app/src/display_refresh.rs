@@ -8,6 +8,7 @@
 //! 一律回落到 60Hz，不让探测本身影响功能。
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// 探测失败时的刷新率。
@@ -17,6 +18,52 @@ const FALLBACK_HZ: u32 = 60;
 /// 至少 60Hz，低于 60 一律按 60 结算。上限防止探测值异常烧 CPU。
 const MIN_HZ: u32 = 60;
 const MAX_HZ: u32 = 240;
+
+/// 软件光栅化时的帧间隔下限（20fps）。
+///
+/// 虚拟机（尤其没有 3D 加速的 Windows ARM64）里 wgpu 拿不到硬件适配器，
+/// 会落到 WARP 软件光栅化——每重绘一帧都是整窗在 CPU 上重新栅格化。
+/// 不设上限的话，远端画面一来就按显示器刷新率（60-240fps）持续重绘，
+/// 4 核也能烧到 80-90%。20fps 对远端桌面操作够用，CPU 占用能降一个量级。
+const SOFTWARE_MIN_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 当前渲染器是否为软件光栅化（由启动时探测到的 wgpu 适配器决定）。
+static SOFTWARE_RENDERER: AtomicBool = AtomicBool::new(false);
+
+/// 标记渲染器是否为软件光栅化。
+pub fn set_software_renderer(software: bool) {
+	SOFTWARE_RENDERER.store(software, Ordering::Relaxed);
+}
+
+/// 渲染器是否为软件光栅化。
+#[must_use]
+pub fn is_software_renderer() -> bool {
+	SOFTWARE_RENDERER.load(Ordering::Relaxed)
+}
+
+/// 软件光栅化下调低后的帧率上限（fps）——仅用于日志展示。
+#[must_use]
+pub fn software_fps_cap() -> u32 {
+	u32::try_from(1000 / SOFTWARE_MIN_INTERVAL.as_millis()).unwrap_or(20)
+}
+
+/// 适配器名字看起来像软件光栅化（WARP / SwiftShader / llvmpipe）。
+///
+/// `DeviceType::Cpu` 是主判据；名字兜底那些报成 `Other` 的虚拟显卡软件实现。
+#[must_use]
+pub fn is_software_adapter_name(name: &str) -> bool {
+	let lower = name.to_ascii_lowercase();
+	[
+		"microsoft basic render",
+		"microsoft basic display",
+		"swiftshader",
+		"llvmpipe",
+		"softpipe",
+		"warp",
+	]
+	.iter()
+	.any(|needle| lower.contains(needle))
+}
 
 /// 把刷新率换算成一帧的间隔（夹进合理范围）。
 #[must_use]
@@ -37,15 +84,24 @@ pub fn refresh_hz() -> u32 {
 }
 
 /// 一帧的目标间隔。首次调用时记一条日志，方便真机确认探测值。
+///
+/// 软件光栅化时把间隔下限抬到 [`SOFTWARE_MIN_INTERVAL`]（20fps）：探测定在
+/// 启动早期、适配器信息在创建窗口后才拿到，所以这里不缓存结果、每次按当前
+/// 标志现算，软件渲染的降档才能立刻生效。
 #[must_use]
 pub fn frame_interval() -> Duration {
-	static CACHED: OnceLock<Duration> = OnceLock::new();
-	*CACHED.get_or_init(|| {
-		let hz = refresh_hz();
-		let interval = frame_interval_for(hz);
-		tracing::info!("[显示] 主显示器刷新率 {hz}Hz，帧/重绘间隔 {:?}", interval);
-		interval
-	})
+	static LOGGED: OnceLock<()> = OnceLock::new();
+	let hz = refresh_hz();
+	let base = frame_interval_for(hz);
+	let interval = if is_software_renderer() {
+		base.max(SOFTWARE_MIN_INTERVAL)
+	} else {
+		base
+	};
+	LOGGED.get_or_init(|| {
+		tracing::info!("[显示] 主显示器刷新率 {hz}Hz，帧/重绘间隔 {base:?}");
+	});
+	interval
 }
 
 #[cfg(target_os = "macos")]
@@ -111,5 +167,23 @@ mod tests {
 		// Windows RDP 虚拟显示会报 32Hz：不能照单全收把节奏拖慢
 		assert_eq!(frame_interval_for(32), frame_interval_for(60));
 		assert_eq!(frame_interval_for(10_000), frame_interval_for(MAX_HZ));
+	}
+
+	#[test]
+	fn software_adapter_names_are_detected() {
+		assert!(is_software_adapter_name("Microsoft Basic Render Driver"));
+		assert!(is_software_adapter_name("llvmpipe (LLVM 17.0.6, 128 bits)"));
+		assert!(is_software_adapter_name("SwiftShader Device"));
+		assert!(!is_software_adapter_name("Apple M4"));
+		assert!(!is_software_adapter_name(
+			"Parallels Display Adapter (WDDM)"
+		));
+	}
+
+	#[test]
+	fn software_cap_is_slower_than_any_refresh_rate() {
+		// 软件渲染的下限必须不低于最高刷新率对应间隔，否则高刷机上还会烧 CPU
+		assert!(SOFTWARE_MIN_INTERVAL >= frame_interval_for(MAX_HZ));
+		assert_eq!(software_fps_cap(), 20);
 	}
 }
