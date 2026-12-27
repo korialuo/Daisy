@@ -646,6 +646,11 @@ struct DaisyApp {
 	terminal_font: Option<(Option<String>, Option<String>)>,
 	/// 系统像素密度基准。界面缩放是相对它的倍率。
 	scale_base: ScaleBase,
+	/// 最近一帧视口的 `pixels_per_point`（含显示器缩放与界面缩放）。
+	///
+	/// 新建 RDP 会话时用它决定远端 DPI 缩放（Retina 上 200%）：连接发生在
+	/// 事件回调里，拿不到 `ctx`，所以每帧在 `logic` / `bootstrap` 里存一份。
+	viewport_ppp: f32,
 	/// 主机缓存。每次增删改后从库里重读，保证与落库内容一致。
 	hosts: Vec<Host>,
 	/// 分组缓存。同上。
@@ -763,6 +768,7 @@ impl DaisyApp {
 			terminal_font: Some((None, None)),
 			// 真值在 bootstrap 里（要等 ctx）填；此处先给 1.0 占位
 			scale_base: ScaleBase::new(1.0),
+			viewport_ppp: 1.0,
 			hosts: Vec::new(),
 			groups: Vec::new(),
 			proxies: Vec::new(),
@@ -835,6 +841,8 @@ impl DaisyApp {
 		// 必须在任何 set_pixels_per_point 之前取
 		self.scale_base = ScaleBase::capture(ctx);
 		self.apply_config(ctx);
+		// 要在 apply_config（可能改 ui_scale → pixels_per_point）之后再记
+		self.viewport_ppp = ctx.pixels_per_point();
 
 		// 启动即有一个本地终端：既有内容可看，也顺带验证 PTY 链路
 		self.sessions.open_local(ctx);
@@ -1839,6 +1847,7 @@ impl DaisyApp {
 					host.id,
 					host.display,
 					expected_cert,
+					self.viewport_ppp,
 				);
 			},
 			ConnectionPlan::Jump {
@@ -2029,6 +2038,8 @@ impl DaisyApp {
 impl eframe::App for DaisyApp {
 	/// 每帧绘制之前的非绘制逻辑。
 	fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+		// 新建 RDP 会话靠它决定远端 DPI 缩放（重连/切显示器后也跟着变）
+		self.viewport_ppp = ctx.pixels_per_point();
 		// 每帧对齐/轮询本机 CapsLock 状态：macOS 对齐监听基准，Windows
 		// 比较前后帧状态变化；失焦期间在别处切过的不算。
 		caps_lock::sync_state(ctx);
@@ -2898,9 +2909,13 @@ fn build_rdp_plan(store: &Store, host: &Host) -> Result<ConnectionPlan, String> 
 	let (width, height) = match host.display.resolution {
 		Resolution::Fixed { width, height } => (width, height),
 		// 记住了上一次跟随目标就直接用它建连——首帧即正确分辨率，
-		// 没有「1280×800 首帧 → disp 收口」的跳变（用户报的「跳回去」）
-		Resolution::FitWindowAt { width, height } => (width, height),
-		Resolution::FitWindow => (FIT_WINDOW_START_WIDTH, FIT_WINDOW_START_HEIGHT),
+		// 没有「1280×800 首帧 → disp 收口」的跳变（用户报的「跳回去」）。
+		// 自动 DPI 存的是物理像素目标，兼容模式存的是逻辑点目标。
+		Resolution::FitWindowAt { width, height }
+		| Resolution::FitWindowCompatAt { width, height } => (width, height),
+		Resolution::FitWindow | Resolution::FitWindowCompat => {
+			(FIT_WINDOW_START_WIDTH, FIT_WINDOW_START_HEIGHT)
+		},
 	};
 
 	let params = ConnectionParams::new(target.hostname(), user, password.as_str())

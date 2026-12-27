@@ -81,38 +81,90 @@ const SCALE_MODES: [(ScaleMode, &str); 4] = [
 	(ScaleMode::Custom, "自定义"),
 ];
 
-/// 自动适应本机 DPI 的目标分辨率 = 可用区域的**逻辑点**尺寸。
+/// 「跟随窗口」的目标分辨率（像素）= 可用区域（逻辑点）× `scale`。
 ///
-/// MobaXterm 式自动适应：远端按逻辑尺寸渲染（物理像素 ÷ 本机 DPI 缩放），
-/// 本机按画布 DPI 放大铺满。例如 2x Retina 上物理 1920×1080 的窗口，
-/// 可用区域是 960×540 逻辑点，就请求远端 960×540，再由本机放大 2 倍；
-/// 远端文字看起来和本地 UI 一样大，而不是在 Retina 上缩成一半。
+/// - 自动 DPI 模式（本会话远端已按本机 DPI 缩放渲染）传 `pixels_per_point`：
+///   Retina 上请求的就是窗口**物理像素**（1280×800 逻辑点 → 2560×1600）。
+///   远端以 200% 渲染后返回 2560×1600 的帧，本机 `scale_geometry` 的
+///   「适应窗口」把它贴进 1280×800 逻辑点 = 2560×1600 设备像素，逐像素 1:1，
+///   文字与本地界面一样锐利（与 Stacio 的做法一致，2026-12-27 真机验证）。
+/// - 兼容模式（远端不兑现 DPI 缩放，或普通屏）传 `1.0`：按逻辑点请求，
+///   由本机放大铺满（旧行为 —— 字的大小对，但放大后略软）。
 ///
 /// 结果夹在 disp 允许的范围内，并**向下取偶数**——奇数宽高在某些
 /// 服务端上会算出一半像素的偏移，画面整体错半列。
-///
-/// 不能乘 `pixels_per_point`：Retina 上那会得到一个两倍大的桌面，
-/// 而远端（Windows Server）按 100% 渲染它——每个字只有十几物理像素，
-/// 小到看不清，而且客户端的 DPI 缩放四条路（GCC / disp / 注册表 /
-/// GUI）在这台机器上全部实测无效（2026-11-15）。
-///
-/// 按逻辑点请求后，远端 100% 渲染 1410×897，本机再按 2 倍设备像素
-/// 铺满画布：文字视觉大小与本地界面一致（略软，但可读），这也是
-/// 所有远程桌面客户端在 HiDPI 上的实际做法。
-fn follow_target(avail: egui::Vec2) -> (u32, u32) {
+fn follow_target(avail: egui::Vec2, scale: f32) -> (u32, u32) {
+	let scale = if scale.is_finite() && scale > 0.0 {
+		scale
+	} else {
+		1.0
+	};
 	let clamp = |value: f32| {
-		let px = value.round().max(0.0) as u32;
+		let px = (value * scale).round().max(0.0) as u32;
 		px.clamp(RESOLUTION_MIN, RESOLUTION_MAX) & !1
 	};
 	(clamp(avail.x), clamp(avail.y))
+}
+
+/// 判定「高像素密度屏」的像素密度阈值。
+///
+/// 实测（korialuo-dev，Win10 19044，2026-12-27）只有 100% 与 200% 两档可靠：
+/// `150/140`（设备因子已合法）也不生效。macOS 的 backing scale 常规是
+/// 1.0 / 2.0，叠加界面缩放后是 2.0×倍数的更大值；取 1.75 作阈值，只有
+/// Retina 量级的屏才把远端 DPI 升到 200。
+const HIDPI_PPP_THRESHOLD: f32 = 1.75;
+
+/// 远端会话应使用的 DPI 缩放百分比（GCC `DesktopScaleFactor`）。
+///
+/// 只有「自动（适应本机 DPI）」且本机是高像素密度屏时才让远端按 200% 渲染；
+/// 固定分辨率与兼容模式一律 100——保持原有行为，也避免给不兑现 DPI 缩放的
+/// 旧版 Windows / Server 发一个它们会忽略（甚至导致 disp 请求失效）的值。
+/// 远端 200% 是会话级属性（连接时经 GCC 确定，disp 布局改不了），所以切换
+/// 到/离开自动 DPI 模式且期望值变化时，界面会自动重连一次。
+fn desired_remote_dpi(follow: bool, compat: bool, pixels_per_point: f32) -> u32 {
+	if follow && !compat && pixels_per_point.is_finite() && pixels_per_point >= HIDPI_PPP_THRESHOLD
+	{
+		200
+	} else {
+		100
+	}
+}
+
+/// 「跟随窗口」目标的像素倍率：自动 DPI 会话（远端 200%）按本机像素密度
+/// 请求物理像素；兼容模式 / 远端 100% 时按逻辑点（1.0）请求。
+fn follow_scale(remote_dpi: u32, pixels_per_point: f32) -> f32 {
+	if remote_dpi >= 150 && pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+		pixels_per_point
+	} else {
+		1.0
+	}
+}
+
+/// 落库的 `Resolution` 是否属于「跟随窗口」（自动 DPI 或兼容模式）。
+fn is_follow_resolution(resolution: daisy_core::model::Resolution) -> bool {
+	matches!(
+		resolution,
+		daisy_core::model::Resolution::FitWindow
+			| daisy_core::model::Resolution::FitWindowAt { .. }
+			| daisy_core::model::Resolution::FitWindowCompat
+			| daisy_core::model::Resolution::FitWindowCompatAt { .. }
+	)
+}
+
+/// 落库的 `Resolution` 是否是「自动（兼容模式）」（逻辑点 + 本机放大）。
+fn is_compat_resolution(resolution: daisy_core::model::Resolution) -> bool {
+	matches!(
+		resolution,
+		daisy_core::model::Resolution::FitWindowCompat
+			| daisy_core::model::Resolution::FitWindowCompatAt { .. }
+	)
 }
 
 /// 把「界面想要的目标尺寸」换算成**发给远端的尺寸**。
 ///
 /// 「放大」折算远端分辨率的模式（适应窗口 / 铺满）：150% 表示「远端渲染出来的
 /// 东西在本机显示时放大 1.5 倍」，因此远端桌面要**缩小**到 1/1.5，绘制层再放大
-/// 铺满画布。远端（Windows Server）不兑现 disp/GCC 里的 DPI 字段，这是让字号
-/// 真的变大、同时整屏仍可见的通道；100% 时原样返回，完全向后兼容。
+/// 铺满画布。这是让字号真的变大、同时整屏仍可见的通道；100% 时原样返回。
 /// 原始大小 / 自定义不调用这里的除法，见 [`remote_zoom_percent`]。
 fn scaled_size(size: (u32, u32), scale_percent: u32) -> (u32, u32) {
 	let scale = scale_percent.max(100) as f32 / 100.0;
@@ -167,12 +219,12 @@ const RESOLUTION_PRESETS: [((u32, u32), &str, &str); 7] = [
 	((3840, 2160), "3840×2160", "16:9"),
 ];
 
-/// 分辨率下拉弹层的高度：「跟随窗口 + 7 个预设 + 分隔线 + 自定义」共 9 行，
-/// 一屏放全，末行不该被裁进内部滚动区（半行最难点中）。
+/// 分辨率下拉弹层的高度：「跟随窗口（自动 DPI + 兼容模式）+ 7 个预设 +
+/// 分隔线 + 自定义」共 10 行，一屏放全，末行不该被裁进内部滚动区（半行最难点中）。
 /// 与设置页字体下拉同理，高度只走 [`design::select_pill`] 的 `menu_height`——
 /// 在菜单内容里 `set_max_height` 会和它的滚动区打架。留了余量，
 /// 内容不足时只是底部多一小段空白。
-const RESOLUTION_MENU_HEIGHT: f32 = 324.0;
+const RESOLUTION_MENU_HEIGHT: f32 = 360.0;
 
 /// 分辨率防抖窗口。
 ///
@@ -198,6 +250,9 @@ struct Resolution {
 	custom: (u32, u32),
 	/// 跟随窗口：按可用区域自动算，优先于 `preset`。
 	follow: bool,
+	/// 跟随窗口的**兼容模式**：按逻辑点请求 + 本机放大（旧行为），不要求
+	/// 远端兑现 DPI 缩放。仅 `follow` 为真时有意义。
+	compat: bool,
 	/// 待发送的目标与起始时刻（防抖）。
 	pending: Option<((u32, u32), std::time::Instant)>,
 	/// 上一次真正发出去的目标——避免拖动时把同一个尺寸重发。
@@ -221,6 +276,7 @@ impl Resolution {
 				.find(|size| *size == initial),
 			custom: initial,
 			follow: false,
+			compat: false,
 			pending: None,
 			last_sent: Some(initial),
 			ready: false,
@@ -276,10 +332,18 @@ impl Resolution {
 			daisy_core::model::Resolution::FitWindow
 			| daisy_core::model::Resolution::FitWindowAt { .. } => {
 				state.follow = true;
+				state.compat = false;
+				state.preset = None;
+			},
+			daisy_core::model::Resolution::FitWindowCompat
+			| daisy_core::model::Resolution::FitWindowCompatAt { .. } => {
+				state.follow = true;
+				state.compat = true;
 				state.preset = None;
 			},
 			daisy_core::model::Resolution::Fixed { width, height } => {
 				state.follow = false;
+				state.compat = false;
 				state.custom = (width, height);
 				state.preset = RESOLUTION_PRESETS
 					.iter()
@@ -297,7 +361,16 @@ impl Resolution {
 	fn settings(&self) -> daisy_core::model::Resolution {
 		if self.follow {
 			// 把最近一次实际目标一起记下：下次**建连**直接用它，
-			// 首帧就是正确分辨率，不再有「1280×800 → disp 收口」的跳变
+			// 首帧就是正确分辨率，不再有「1280×800 → disp 收口」的跳变。
+			// 自动 DPI 存的是物理像素目标，兼容模式存的是逻辑点目标。
+			if self.compat {
+				return match self.last_sent {
+					Some((width, height)) => {
+						daisy_core::model::Resolution::FitWindowCompatAt { width, height }
+					},
+					None => daisy_core::model::Resolution::FitWindowCompat,
+				};
+			}
 			return match self.last_sent {
 				Some((width, height)) => {
 					daisy_core::model::Resolution::FitWindowAt { width, height }
@@ -831,12 +904,18 @@ pub struct RdpView {
 	reported_resolution: daisy_core::model::Resolution,
 	/// 内容放大倍数（百分比）。默认 100% = 原样。
 	///
-	/// - 适应窗口 / 铺满：远端按 1/倍数 渲染，绘制层放大铺满画布
-	///   （远端 Windows Server 不兑现 disp/GCC 的 DPI 字段，见 `scaled_size`）；
+	/// - 适应窗口 / 铺满：远端按 1/倍数 渲染，绘制层放大铺满画布；
 	/// - 原始大小 / 自定义：保持所选远端分辨率，绘制层直接按倍数放大画面。
 	dpi: u32,
 	/// 上次已落库的 DPI 值——变化检测的基准（与 `reported_resolution` 同理）。
 	reported_dpi: u32,
+	/// 本次会话下发给远端的 DPI 缩放百分比（GCC `DesktopScaleFactor`）。
+	///
+	/// 只有 100（不缩放）和 200（自动 DPI 模式在 Retina 上）两种取值；
+	/// 它决定「跟随窗口」的目标是物理像素还是逻辑点，以及每次 disp 分辨率
+	/// 请求里带的缩放字段。远端 DPI 在连接时经 GCC 确定，disp 改不了，
+	/// 所以它和期望值不一致时界面会重连一次（见 `desired_remote_dpi`）。
+	remote_dpi: u32,
 	/// 帧率统计器（窗口累计，见 [`FpsMeter`]）。
 	fps: FpsMeter,
 	/// 上一帧画面可用区域的逻辑尺寸——「跟随窗口」按它算目标分辨率。
@@ -846,10 +925,8 @@ pub struct RdpView {
 	avail: egui::Vec2,
 	/// 当前窗口的像素密度（Retina 上 2.0）。
 	///
-	/// 用来算下发给远端的 **DPI 缩放**（`DesktopScaleFactor`）：
-	/// 分辨率按设备像素给，缩放按这个值给——只给分辨率不给缩放，
-	/// 远端就会按 100% 渲染一个超大桌面，字小到看不清。
-	///
+	/// 两个用途：自动 DPI 模式下把可用区域换算成**物理像素**（目标分辨率、
+	/// 逐像素清晰）；以及 `scale_geometry` 里原始大小 / 自定义的比例基准。
 	/// 每帧在 [`Self::poll`] 开头刷新：`flush_resolution` 手里没有 `ctx`。
 	pixels_per_point: f32,
 	/// 画面是否独立到了单独窗口。
@@ -1151,6 +1228,7 @@ impl RdpView {
 		host_id: Option<i64>,
 		display: daisy_core::model::DisplaySettings,
 		expected_cert: Option<String>,
+		pixels_per_point: f32,
 	) -> Self {
 		// 先把尺寸取出来——`params` 马上要交给会话线程（留一份给重连）
 		// 顺手把过期的剪贴板缓存清掉（每次进程只跑一次）。
@@ -1158,6 +1236,13 @@ impl RdpView {
 		let scale = smoke_scale().unwrap_or(display.scale);
 		let dpi = smoke_dpi().unwrap_or(display.dpi);
 		let resolution = display.resolution;
+		// 远端 DPI 缩放：只有自动 DPI 模式在高像素密度屏上才让远端按 200% 渲染。
+		// 必须在建连前写进参数（GCC 只在连接时发一次；disp 改不了会话 DPI）。
+		let remote_dpi = desired_remote_dpi(
+			is_follow_resolution(resolution),
+			is_compat_resolution(resolution),
+			pixels_per_point,
+		);
 		// 建连尺寸同样按倍数缩小：否则首帧是「100% 大小」的桌面，
 		// disp 收口后才变成本意尺寸——用户会看到画面先小后大跳一次。
 		let start = scaled_size(
@@ -1167,6 +1252,7 @@ impl RdpView {
 		let mut params = params;
 		params.width = start.0;
 		params.height = start.1;
+		params.dpi_scale = remote_dpi;
 		let frame_size = [params.width, params.height];
 		let session = RdpSession::spawn(params.clone(), expected_cert.clone());
 		// Windows：mstsc 同款延迟渲染——收到描述表只存清单，粘贴时才拉字节。
@@ -1209,7 +1295,7 @@ impl RdpView {
 			pushed_file_paths: None,
 			last_clip_poll: std::time::Instant::now(),
 			warned_no_remote_clip: false,
-			pixels_per_point: 1.0,
+			pixels_per_point,
 			hide_local_cursor: false,
 			user_tried_remote_copy: false,
 			copy_attempt_at: None,
@@ -1233,6 +1319,7 @@ impl RdpView {
 			reported_resolution: resolution,
 			dpi,
 			reported_dpi: dpi,
+			remote_dpi,
 			fps: FpsMeter::new(),
 			avail: egui::Vec2::ZERO,
 			detached: false,
@@ -1315,6 +1402,23 @@ impl RdpView {
 		self.session.attach_ui_context(ui.ctx());
 		self.session.set_ui_detached(self.detached);
 		self.poll(ui.ctx());
+		// 远端 DPI 只在建连时经 GCC 生效（disp 改不了会话 DPI）：期望值
+		// （分辨率模式 / 像素密度）与当前会话不一致时立刻重连一次换过去。
+		// 覆盖：工具栏切到/离开自动 DPI、拖动窗口到不同像素密度的显示器。
+		// 连接中状态也检查：ppp 在握手期间变化时按新值重来一次。
+		let desired_dpi = desired_remote_dpi(
+			self.resolution.follow,
+			self.resolution.compat,
+			self.pixels_per_point,
+		);
+		if desired_dpi != self.remote_dpi && !matches!(self.state, ViewState::Ended { .. }) {
+			tracing::info!(
+				"[分辨率] 远端 DPI 缩放 {}% → {}%，自动重连",
+				self.remote_dpi,
+				desired_dpi
+			);
+			self.reconnect();
+		}
 		// 每帧重置：只有这一帧真的画了远端光标，才藏本机光标
 		self.hide_local_cursor = false;
 		// 放在这里而不是 `poll` 的新帧分支里：桌面静止时不再有新帧到达，
@@ -1631,11 +1735,28 @@ impl RdpView {
 	/// 改过尺寸，而 `self.params` 还是建连时那一份——照原样重连等于
 	/// 把刚调好的分辨率丢掉。
 	fn reconnect(&mut self) {
-		tracing::info!("按用户请求重新连接远程桌面「{}」", self.title);
+		tracing::info!("重新连接远程桌面「{}」", self.title);
 		let settings = self.resolution.settings();
+		// 远端 DPI 也是会话级参数（GCC）：按当前模式与像素密度重算，
+		// 这样「固定 / 兼容模式 ↔ 自动 DPI」切换后的重连能带上正确的缩放。
+		let remote_dpi = desired_remote_dpi(
+			self.resolution.follow,
+			self.resolution.compat,
+			self.pixels_per_point,
+		);
+		if remote_dpi != self.remote_dpi {
+			tracing::info!(
+				"[分辨率] 远端 DPI 缩放 {}% → {}%",
+				self.remote_dpi,
+				remote_dpi
+			);
+		}
+		self.remote_dpi = remote_dpi;
+		self.params.dpi_scale = remote_dpi;
 		match settings {
 			daisy_core::model::Resolution::Fixed { width, height }
-			| daisy_core::model::Resolution::FitWindowAt { width, height } => {
+			| daisy_core::model::Resolution::FitWindowAt { width, height }
+			| daisy_core::model::Resolution::FitWindowCompatAt { width, height } => {
 				// 记录里存的是「界面目标」，建连要按当前倍数缩
 				let start = scaled_size(
 					(width, height),
@@ -1644,7 +1765,8 @@ impl RdpView {
 				self.params.width = start.0;
 				self.params.height = start.1;
 			},
-			daisy_core::model::Resolution::FitWindow => {},
+			daisy_core::model::Resolution::FitWindow
+			| daisy_core::model::Resolution::FitWindowCompat => {},
 		}
 		// 旧会话已经结束，`Drop` 里的 join 会立刻返回
 		self.session = RdpSession::spawn(self.params.clone(), self.expected_cert.clone());
@@ -1757,16 +1879,26 @@ impl RdpView {
 			let custom_resolution = !self.resolution.follow && self.resolution.preset.is_none();
 			// 自定义档会在后面露出宽高输入框，这时省掉标签给输入框腾位置
 			if !custom_resolution {
-				design::toolbar_label(ui, "分辨率").on_hover_text(
-					"自动（适应本机 DPI）：按窗口逻辑尺寸（物理像素 ÷ 本机 DPI 缩放）请求远端分辨率，再放大铺满窗口",
-				);
+				let tip = if self.resolution.follow && self.resolution.compat {
+					"自动（兼容模式）：按窗口逻辑尺寸请求远端分辨率，再放大铺满窗口。\
+					 兼容不兑现 DPI 缩放的旧版 Windows / Server（略软但字不会变小）"
+				} else {
+					"自动（适应本机 DPI）：按窗口物理像素请求远端分辨率，并让远端按本机 \
+					 DPI 缩放渲染（Retina 上 200%），画面逐像素清晰。需要 Windows 10/11；\
+					 旧版服务器若显示过小请改用兼容模式"
+				};
+				design::toolbar_label(ui, "分辨率").on_hover_text(tip);
 				ui.add_space(design::GAP_XS);
 			}
 			ui.add_enabled_ui(ready, |ui| {
-				// 自动 DPI 优先：选中它时按窗口逻辑尺寸自动算远端分辨率，
+				// 自动 DPI 优先：选中它时按窗口尺寸自动算远端分辨率，
 				// 预设保持不动，用户切回来还是原来那档
 				let label = if self.resolution.follow {
-					"自动 DPI".to_string()
+					if self.resolution.compat {
+						"自动（兼容）".to_string()
+					} else {
+						"自动 DPI".to_string()
+					}
 				} else {
 					match self.resolution.preset {
 						Some((width, height)) => format!("{width}×{height}"),
@@ -1783,17 +1915,26 @@ impl RdpView {
 					RESOLUTION_MENU_HEIGHT,
 					|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
-						let follow = design::menu_option(
-							ui,
-							"自动（适应本机 DPI）",
-							None,
-							self.resolution.follow,
-						);
-						if follow.clicked() && !self.resolution.follow {
+						let auto_dpi_selected = self.resolution.follow && !self.resolution.compat;
+						if design::menu_option(ui, "自动（适应本机 DPI）", None, auto_dpi_selected)
+							.clicked() && !auto_dpi_selected
+						{
 							self.resolution.follow = true;
+							self.resolution.compat = false;
 							self.resolution.preset = None;
 							self.resolution.error = None;
-							// 立刻算一次，不用等下一帧的可用区域
+							// 立刻算一次，不用等下一帧的可用区域；若远端 DPI
+							// 需要改变，下一帧开头会自动重连（见 `ui`）
+							self.queue_follow_resize();
+						}
+						let compat_selected = self.resolution.follow && self.resolution.compat;
+						if design::menu_option(ui, "自动（兼容模式）", None, compat_selected)
+							.clicked() && !compat_selected
+						{
+							self.resolution.follow = true;
+							self.resolution.compat = true;
+							self.resolution.preset = None;
+							self.resolution.error = None;
 							self.queue_follow_resize();
 						}
 						for (size, name, ratio) in RESOLUTION_PRESETS {
@@ -1801,6 +1942,7 @@ impl RdpView {
 								!self.resolution.follow && self.resolution.preset == Some(size);
 							if design::menu_option(ui, name, Some(ratio), selected).clicked() {
 								self.resolution.follow = false;
+								self.resolution.compat = false;
 								self.resolution.preset = Some(size);
 								self.resolution.error = None;
 								self.resolution.want(size);
@@ -1811,6 +1953,7 @@ impl RdpView {
 							!self.resolution.follow && self.resolution.preset.is_none();
 						if design::menu_option(ui, "自定义", None, custom_selected).clicked() {
 							self.resolution.follow = false;
+							self.resolution.compat = false;
 							self.resolution.preset = None;
 							self.resolution.error = None;
 							self.resolution.want(self.resolution.custom);
@@ -1982,12 +2125,18 @@ impl RdpView {
 		if self.avail.x < 1.0 || self.avail.y < 1.0 {
 			return;
 		}
-		let target = follow_target(self.avail);
+		// 自动 DPI（远端 200%）：按窗口物理像素请求 → 逐设备像素 1:1；
+		// 兼容模式（远端 100%）：按逻辑点请求，本机放大（旧行为）。
+		let target = follow_target(
+			self.avail,
+			follow_scale(self.remote_dpi, self.pixels_per_point),
+		);
 		tracing::debug!(
-			"[分辨率] 跟随目标：avail={}×{}（ppp={}）→ {}×{}",
+			"[分辨率] 跟随目标：avail={}×{}（ppp={}，远端 DPI {}%）→ {}×{}",
 			self.avail.x,
 			self.avail.y,
 			self.pixels_per_point,
+			self.remote_dpi,
 			target.0,
 			target.1
 		);
@@ -2001,18 +2150,17 @@ impl RdpView {
 		};
 		self.resolution.error = None;
 		// 「放大」在适应窗口 / 铺满下折算远端分辨率：请求给远端的桌面按
-		// 倍数缩小，再由绘制层放大铺满画布（远端 Windows Server 不兑现
-		// disp/GCC 里的 DPI 字段，2026-11-15 四条路实测见
-		// docs/PENDING-TESTS.md）。原始大小 / 自定义保持实际分辨率，
-		// 放大只作用于本机绘制尺寸。
+		// 倍数缩小，再由绘制层放大铺满画布。原始大小 / 自定义保持实际
+		// 分辨率，放大只作用于本机绘制尺寸。
 		let scaled = scaled_size(size, remote_zoom_percent(self.scale.mode, self.dpi));
 		tracing::info!(
-			"[分辨率] 请求远端 {}×{}（内容放大 {}%）",
+			"[分辨率] 请求远端 {}×{}（内容放大 {}%，远端 DPI {}%）",
 			scaled.0,
 			scaled.1,
-			self.dpi
+			self.dpi,
+			self.remote_dpi
 		);
-		self.session.resize(scaled.0, scaled.1);
+		self.session.resize(scaled.0, scaled.1, self.remote_dpi);
 	}
 
 	fn poll(&mut self, ctx: &egui::Context) {
@@ -2724,6 +2872,7 @@ impl RdpView {
 		if spec.trim() == "follow" {
 			tracing::info!("无人值守分辨率钩子：切到跟随窗口");
 			self.resolution.follow = true;
+			self.resolution.compat = false;
 			self.resolution.preset = None;
 			return;
 		}
@@ -2737,6 +2886,7 @@ impl RdpView {
 		};
 		tracing::info!("无人值守分辨率钩子：请求 {width}×{height}");
 		self.resolution.follow = false;
+		self.resolution.compat = false;
 		self.resolution.preset = RESOLUTION_PRESETS
 			.iter()
 			.map(|(size, _, _)| *size)
@@ -4272,25 +4422,89 @@ mod tests {
 
 	// ---- 远端分辨率（S8-64） ----
 
-	/// 「跟随窗口」按**逻辑点**取目标，夹进 disp 允许范围并取偶数。
+	/// 「跟随窗口」= 可用区域 × 倍率：自动 DPI 传 `pixels_per_point` 得物理像素，
+	/// 兼容模式传 1.0 得逻辑点；都夹进 disp 范围并取偶数。
 	///
 	/// 取偶数是必须的：奇数宽高在部分服务端上会算出半像素偏移，
 	/// 整幅画面错半列（表现为右侧一条彩色竖线）。
-	///
-	/// 不乘 `pixels_per_point`：Retina 上那会请求两倍大的桌面，远端按
-	/// 100% 渲染后字只有十几物理像素——用户报「字太小」就是这么来的。
-	/// 放大交给本机绘制（逻辑点 → 设备像素），视觉大小才和本地一致。
 	#[test]
-	fn follow_target_uses_logical_points_and_stays_even() {
-		// 2 倍屏上的 1410×897 逻辑点 → 仍是 1410×896（不翻倍，只取偶）
-		assert_eq!(follow_target(egui::vec2(1410.0, 897.0)), (1410, 896));
-		assert_eq!(follow_target(egui::vec2(1280.0, 800.0)), (1280, 800));
+	fn follow_target_scales_by_factor_and_stays_even() {
+		// 自动 DPI（Retina，ppp=2）：1410×897 逻辑点 → 2820×1794 物理像素
+		assert_eq!(follow_target(egui::vec2(1410.0, 897.0), 2.0), (2820, 1794));
+		assert_eq!(follow_target(egui::vec2(1280.0, 800.0), 2.0), (2560, 1600));
+		// 兼容模式 / 普通屏：按逻辑点请求（旧行为）
+		assert_eq!(follow_target(egui::vec2(1410.0, 897.0), 1.0), (1410, 896));
+		assert_eq!(follow_target(egui::vec2(1280.0, 800.0), 1.0), (1280, 800));
 		// 奇数向下取偶
-		assert_eq!(follow_target(egui::vec2(801.0, 601.0)), (800, 600));
+		assert_eq!(follow_target(egui::vec2(801.0, 601.0), 1.0), (800, 600));
 		// 太小被夹到下限（仍是偶数）
-		assert_eq!(follow_target(egui::vec2(10.0, 10.0)), (200, 200));
-		// 太大被夹到上限
-		assert_eq!(follow_target(egui::vec2(9000.0, 9000.0)), (8192, 8192));
+		assert_eq!(follow_target(egui::vec2(10.0, 10.0), 1.0), (200, 200));
+		// 太大被夹到上限（物理像素翻倍后更容易顶到上限）
+		assert_eq!(follow_target(egui::vec2(9000.0, 9000.0), 1.0), (8192, 8192));
+		assert_eq!(follow_target(egui::vec2(5000.0, 3000.0), 2.0), (8192, 6000));
+		// 非法倍率退回 1.0，不让目标变成 0 / NaN
+		assert_eq!(
+			follow_target(egui::vec2(1280.0, 800.0), f32::NAN),
+			(1280, 800)
+		);
+		assert_eq!(follow_target(egui::vec2(1280.0, 800.0), 0.0), (1280, 800));
+	}
+
+	/// 只有「自动（适应本机 DPI）」在高像素密度屏上才把远端 DPI 升到 200。
+	///
+	/// 兼容模式、固定分辨率一律 100：既能回退到旧行为，也避免给不兑现
+	/// DPI 缩放的旧版 Windows / Server 乱发缩放字段。
+	#[test]
+	fn remote_dpi_only_for_auto_dpi_on_hidpi() {
+		// Retina（ppp=2.0）
+		assert_eq!(super::desired_remote_dpi(true, false, 2.0), 200);
+		// 界面缩放 1.25 后 ppp=2.5，仍算高密度屏
+		assert_eq!(super::desired_remote_dpi(true, false, 2.5), 200);
+		// 普通屏
+		assert_eq!(super::desired_remote_dpi(true, false, 1.0), 100);
+		assert_eq!(super::desired_remote_dpi(true, false, 1.0), 100);
+		// 兼容模式恒 100（即使 Retina）
+		assert_eq!(super::desired_remote_dpi(true, true, 2.0), 100);
+		// 固定分辨率恒 100
+		assert_eq!(super::desired_remote_dpi(false, false, 2.0), 100);
+		// 非法 ppp 不升级
+		assert_eq!(super::desired_remote_dpi(true, false, f32::NAN), 100);
+	}
+
+	/// 自动 DPI 会话请求物理像素，兼容模式 / 远端 100% 请求逻辑点。
+	#[test]
+	fn follow_scale_follows_remote_dpi_mode() {
+		assert_eq!(super::follow_scale(200, 2.0), 2.0);
+		assert_eq!(super::follow_scale(200, 2.5), 2.5);
+		assert_eq!(super::follow_scale(100, 2.0), 1.0);
+		assert_eq!(super::follow_scale(100, 1.0), 1.0);
+		assert_eq!(super::follow_scale(200, f32::NAN), 1.0);
+		assert_eq!(super::follow_scale(200, 0.0), 1.0);
+	}
+
+	/// Retina 自动 DPI 的整条清晰链路：默认 ppp 下按 avail×ppp 请求，
+	/// 「适应窗口」绘制时逻辑尺寸 × ppp 恰好等于远端帧像素（逐设备像素 1:1）。
+	#[test]
+	fn auto_dpi_fit_maps_remote_frame_one_to_one_on_retina() {
+		let avail = egui::vec2(1280.0, 800.0);
+		let remote = follow_target(avail, super::follow_scale(200, 2.0));
+		assert_eq!(remote, (2560, 1600), "请求的是窗口物理像素");
+		let geometry = scale_geometry(
+			ScaleMode::Fit,
+			1.0,
+			f32::from(u16::try_from(remote_zoom_percent(ScaleMode::Fit, 100)).unwrap_or(100))
+				/ 100.0,
+			egui::vec2(remote.0 as f32, remote.1 as f32),
+			avail,
+			2.0,
+		);
+		assert_eq!(geometry.size, avail, "填满可用区域（逻辑点）");
+		assert_eq!(
+			geometry.size.x * 2.0,
+			remote.0 as f32,
+			"设备像素数 = 远端帧像素数，1:1 不放大"
+		);
+		assert_eq!(geometry.size.y * 2.0, remote.1 as f32);
 	}
 
 	/// 「缩放」是内容放大倍数：100% 原样，150% 请求缩到 2/3，且往返可逆。
@@ -4392,6 +4606,23 @@ mod tests {
 		assert_eq!(state.preset, None);
 		assert_eq!(state.custom, (1500, 800));
 		assert_eq!(state.settings(), custom);
+
+		// 兼容模式（逻辑点 + 本机放大）：与自动 DPI 是两个独立选项，
+		// 落库后必须仍回到「兼容模式」，不能悄悄变回自动 DPI
+		let state = Resolution::from_settings(Stored::FitWindowCompat, (1410, 896));
+		assert!(state.follow && state.compat, "记录是兼容模式");
+		assert_eq!(
+			state.settings(),
+			Stored::FitWindowCompatAt {
+				width: 1410,
+				height: 896
+			}
+		);
+		let remembered = Stored::fit_window_compat_at(1410, 896).expect("合法尺寸");
+		let state = Resolution::from_settings(remembered, (1410, 896));
+		assert!(state.follow && state.compat);
+		assert_eq!(state.settings(), remembered);
+		assert!(!Resolution::from_settings(Stored::FitWindow, (1410, 896)).compat);
 	}
 
 	/// 剪贴板提示只说结果：单文件报名字，多文件报个数。
@@ -5063,6 +5294,7 @@ mod tests {
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
+			1.0,
 		);
 
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -5123,6 +5355,7 @@ mod tests {
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
+			1.0,
 		);
 
 		// 伪造断开前的那一刻：有画面、有远端光标、指针停在画面里
@@ -5193,6 +5426,7 @@ mod tests {
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
+			1.0,
 		);
 
 		// 有画面、有远端光标、指针停在画面正中
@@ -5254,6 +5488,7 @@ mod tests {
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
+			1.0,
 		);
 
 		let image = egui::ColorImage::new([64, 64], vec![egui::Color32::RED; 64 * 64]);
@@ -5334,6 +5569,7 @@ mod tests {
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
+			1.0,
 		);
 
 		let image = egui::ColorImage::new([64, 64], vec![egui::Color32::RED; 64 * 64]);
@@ -5425,6 +5661,7 @@ mod tests {
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
+			1.0,
 		);
 
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);

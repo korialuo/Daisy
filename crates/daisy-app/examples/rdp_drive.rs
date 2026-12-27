@@ -398,7 +398,7 @@ fn main() {
 				let (w, h) = spec.split_once(['x', 'X']).unwrap_or((spec, "768"));
 				let width: u32 = w.trim().parse().unwrap_or(1024);
 				let height: u32 = h.trim().parse().unwrap_or(768);
-				match client.resize_desktop(width, height) {
+				match client.resize_desktop(width, height, 100) {
 					Ok(()) => println!("    已请求 {width}×{height}"),
 					Err(error) => println!("    改分辨率失败：{error}"),
 				}

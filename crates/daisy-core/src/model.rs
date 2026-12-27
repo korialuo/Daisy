@@ -141,19 +141,32 @@ impl AuthMethod {
 /// 远端桌面分辨率来源。
 ///
 /// 序列化为字符串以匹配 `hosts.resolution` 列：
-/// `"fit-window"`、`"fit-window:2820x1794"` 或 `"1920x1080"`。
+/// `"fit-window"`、`"fit-window:2820x1794"`、`"fit-window-compat"`、
+/// `"fit-window-compat:1410x897"` 或 `"1920x1080"`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(try_from = "String", into = "String")]
 pub enum Resolution {
-	/// 跟随本地窗口尺寸（配合防抖动态下发给远端）。
+	/// 跟随本地窗口尺寸（自动 DPI）：按窗口物理像素请求，并让远端按本机 DPI 缩放渲染。
 	#[default]
 	FitWindow,
-	/// 跟随窗口，且记着上一次的实际目标。
+	/// 跟随窗口（自动 DPI），且记着上一次的实际目标（物理像素）。
 	///
 	/// **建连尺寸直接用它**——否则每次连接都先以 1280×800 建会话、
 	/// disp 再收口到目标，用户看到分辨率「跳一次」。View 每次跟随
 	/// 下发后回写这个值，下次连接首帧就是正确尺寸。
 	FitWindowAt {
+		/// 宽度。
+		width: u32,
+		/// 高度。
+		height: u32,
+	},
+	/// 跟随窗口（兼容模式）：按窗口逻辑点请求、本机放大，不依赖远端 DPI 缩放。
+	///
+	/// 用于不兑现 DPI 缩放的旧版 Windows / Server：请求的分辨率与
+	/// `FitWindow` 不同，是逻辑点而非物理像素。
+	FitWindowCompat,
+	/// 跟随窗口（兼容模式），记着上一次的实际目标（逻辑点）。
+	FitWindowCompatAt {
 		/// 宽度。
 		width: u32,
 		/// 高度。
@@ -173,6 +186,12 @@ impl Resolution {
 	pub fn fit_window_at(width: u32, height: u32) -> Result<Self> {
 		Self::validate_size(width, height)?;
 		Ok(Self::FitWindowAt { width, height })
+	}
+
+	/// 记住兼容模式的跟随目标（逻辑点），并校验取值范围。
+	pub fn fit_window_compat_at(width: u32, height: u32) -> Result<Self> {
+		Self::validate_size(width, height)?;
+		Ok(Self::FitWindowCompatAt { width, height })
 	}
 
 	/// 校验宽高在 disp 允许范围内（跟随目标与固定分辨率共用）。
@@ -213,6 +232,10 @@ impl fmt::Display for Resolution {
 		match self {
 			Self::FitWindow => f.write_str("fit-window"),
 			Self::FitWindowAt { width, height } => write!(f, "fit-window:{width}x{height}"),
+			Self::FitWindowCompat => f.write_str("fit-window-compat"),
+			Self::FitWindowCompatAt { width, height } => {
+				write!(f, "fit-window-compat:{width}x{height}")
+			},
 			Self::Fixed { width, height } => write!(f, "{width}x{height}"),
 		}
 	}
@@ -225,8 +248,17 @@ impl FromStr for Resolution {
 		if raw == "fit-window" {
 			return Ok(Self::FitWindow);
 		}
+		if raw == "fit-window-compat" {
+			return Ok(Self::FitWindowCompat);
+		}
 
-		if let Some(size) = raw.strip_prefix("fit-window:") {
+		let target = if let Some(size) = raw.strip_prefix("fit-window:") {
+			Some((size, false))
+		} else {
+			raw.strip_prefix("fit-window-compat:")
+				.map(|size| (size, true))
+		};
+		if let Some((size, compat)) = target {
 			let (width, height) = size.split_once('x').ok_or_else(|| {
 				CoreError::InvalidConfig(format!("跟随窗口目标需为 fit-window:宽x高，收到 {raw}"))
 			})?;
@@ -239,7 +271,11 @@ impl FromStr for Resolution {
 				.parse::<u32>()
 				.map_err(|e| CoreError::InvalidConfig(format!("高度不是整数：{height}（{e}）")))?;
 			Self::validate_size(width, height)?;
-			return Ok(Self::FitWindowAt { width, height });
+			return if compat {
+				Ok(Self::FitWindowCompatAt { width, height })
+			} else {
+				Ok(Self::FitWindowAt { width, height })
+			};
 		}
 
 		let (width, height) = raw.split_once('x').ok_or_else(|| {
@@ -371,9 +407,8 @@ pub struct DisplaySettings {
 	pub resolution: Resolution,
 	/// 本地缩放。
 	pub scale: ScaleSettings,
-	/// 远端 DPI 缩放（百分比，100–500）。走 disp 通道的
-	/// `DesktopScaleFactor` / `DeviceScaleFactor`，**影响远端怎么渲染**，
-	/// 与只影响本地显示的 [`ScaleSettings`] 是两回事。
+	/// 内容放大倍数（100–500，只影响本机显示/请求尺寸，不是远端 DPI）。
+	/// 兼容旧库字段名 `dpi`，默认 100。
 	#[serde(default = "default_dpi")]
 	pub dpi: u32,
 }
@@ -543,7 +578,10 @@ impl Host {
 			Resolution::FitWindowAt { width, height } => {
 				Resolution::fit_window_at(width, height)?;
 			},
-			Resolution::FitWindow => {},
+			Resolution::FitWindowCompatAt { width, height } => {
+				Resolution::fit_window_compat_at(width, height)?;
+			},
+			Resolution::FitWindow | Resolution::FitWindowCompat => {},
 		}
 		self.display.scale.validate()?;
 		validate_dpi(self.display.dpi)?;
@@ -621,8 +659,10 @@ mod tests {
 	fn resolution_round_trip() {
 		let cases = [
 			Resolution::FitWindow,
+			Resolution::FitWindowCompat,
 			Resolution::fixed(1920, 1080).unwrap(),
 			Resolution::fit_window_at(2820, 1794).unwrap(),
+			Resolution::fit_window_compat_at(1410, 896).unwrap(),
 		];
 
 		for value in cases {
@@ -665,6 +705,29 @@ mod tests {
 			"跟随目标越界应被拒绝"
 		);
 		assert!("fit-window:".parse::<Resolution>().is_err());
+		// 兼容模式（逻辑点）另有一套字符串，不能与自动 DPI 模式混读
+		assert_eq!(Resolution::FitWindowCompat.to_string(), "fit-window-compat");
+		assert_eq!(
+			Resolution::FitWindowCompatAt {
+				width: 1410,
+				height: 896
+			}
+			.to_string(),
+			"fit-window-compat:1410x896"
+		);
+		assert_eq!(
+			"fit-window-compat".parse::<Resolution>().unwrap(),
+			Resolution::FitWindowCompat
+		);
+		assert_eq!(
+			"fit-window-compat:1410x896".parse::<Resolution>().unwrap(),
+			Resolution::FitWindowCompatAt {
+				width: 1410,
+				height: 896
+			}
+		);
+		assert!("fit-window-compat:100x720".parse::<Resolution>().is_err());
+		assert!("fit-window-compat:".parse::<Resolution>().is_err());
 		assert_eq!(
 			Resolution::fixed(1920, 1080).unwrap().to_string(),
 			"1920x1080"

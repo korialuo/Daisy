@@ -266,6 +266,12 @@ pub struct ConnectionParams {
 	/// 对应 mstsc 连接前的「剪贴板」勾选项。为 false 时连 `cliprdr`
 	/// 通道都不安装——不装就不会有协议往返，比装了再忽略更干净。
 	pub clipboard: bool,
+	/// 远端会话 DPI 缩放百分比（100 = 不缩放；200 = Retina 上让远端按 200% 渲染）。
+	///
+	/// 写进 GCC 的 `desktopScaleFactor`；`deviceScaleFactor` 由
+	/// [`crate::display::device_scale_factor`] 推导（只能是 100/140/180）。
+	/// 只有「自动（适应本机 DPI）」模式在 Retina 上才填 200。
+	pub dpi_scale: u32,
 }
 
 impl ConnectionParams {
@@ -286,6 +292,7 @@ impl ConnectionParams {
 			height: 768,
 			// 剪贴板默认开：远程桌面的主要用途就是跨机搬文本
 			clipboard: true,
+			dpi_scale: 100,
 		}
 	}
 
@@ -293,6 +300,13 @@ impl ConnectionParams {
 	#[must_use]
 	pub fn with_clipboard(mut self, clipboard: bool) -> Self {
 		self.clipboard = clipboard;
+		self
+	}
+
+	/// 指定远端 DPI 缩放百分比（100–500）。
+	#[must_use]
+	pub fn with_dpi_scale(mut self, dpi_scale: u32) -> Self {
+		self.dpi_scale = dpi_scale;
 		self
 	}
 
@@ -322,6 +336,7 @@ impl std::fmt::Debug for ConnectionParams {
 			.field("domain", &self.domain)
 			.field("width", &self.width)
 			.field("height", &self.height)
+			.field("dpi_scale", &self.dpi_scale)
 			.field("password", &"<已脱敏>")
 			.finish()
 	}
@@ -734,20 +749,20 @@ impl RdpClient {
 	/// `params.password` 只在写入 settings 期间短暂存在，函数返回后
 	/// 本地 CString 立即释放（密码不复用）。
 	pub fn connect(&mut self, params: &ConnectionParams) -> Result<()> {
-		// GCC 的缩放**恒 100**：服务端收到但不兑现——不会让会话真按该比例
-		// 渲染。`gcc.c:1511` 证明这个字段确实编进了 Client Core Data，且
-		// `gcc_write_client_core_data` 尾部是**无条件**写入，不存在「没发出去」。
+		// GCC 的 `desktopScaleFactor` / `deviceScaleFactor` 决定**新会话的 DPI**。
 		//
-		// 2026-12-12 在 Win10 19044 上三组实测（注销后全新登录，读
-		// `HKCU\Control Panel\Desktop\WindowMetrics\AppliedDPI`）：发 100 → 96；
-		// disp 与 GCC 齐发 150 → 仍 96；再把物理尺寸按缩放自洽 → 仍 96。
-		// 同一轮还验证了 **150 不影响 disp 布局**：1280×800 → 1024×768 →
-		// 1280×800 来回都成功。原先「非 100 会让服务端丢弃所有 disp 布局」
-		// 是 Server 2019 上观察到的，Win10 复现不出来——**该平台差异未复验，
-		// 保守起见仍填 100**。
+		// 关键在 `deviceScaleFactor` 只能取 100 / 140 / 180：规范规定两个
+		// 字段任一非法时整组缩放都会被服务端忽略。以前把两者填成同一个值
+		//（例如 150/150、200/200）实测「怎么都不生效」，据此得出的「远端
+		// DPI 驱动不了」结论是错的。2026-12-27 在 korialuo-dev（Win10
+		// 19044）复测：`200/180`、`200/140`、`200/100` 都让会话真的进入
+		// 200%（任务栏 40→80px，新登录与重连均生效）；`200/200` 与
+		// `150/140` 仍退回 100%。因此这里用 `dpi_scale` + 合法设备因子下发。
 		//
-		// 会话内放大由客户端兑现（请求更小的桌面 + 本机放大）。
-		const GCC_SCALE: u32 = 100;
+		// 默认仍是 100（固定分辨率、兼容模式），只有「自动（适应本机 DPI）」
+		// 模式在 Retina 上才用 200，见 `rdp_view::desired_remote_dpi`。
+		// 物理尺寸填原始 96DPI 折算值即可（与 0/0 同样生效，实测无影响）。
+		let dpi_scale = params.dpi_scale.clamp(100, 500);
 		// 存一份给 `enable_clipboard` 用（它必须在 connect 之前调用）
 		self.connect_params = Some(params.clone());
 
@@ -804,19 +819,16 @@ impl RdpClient {
 				ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight,
 				params.height,
 			) != 0
-			// **GCC 的缩放必须保持 100**。真机（Server 2019）实测：这里填
-			// 非 100 时，服务端把之后**所有** disp 显示器布局（连分辨率
-			// 变更一起）静默丢弃；而 GCC 的缩放本身又不会让会话真按它
-			// 渲染。DPI 缩放唯一可靠的通道是 disp 布局（见
-			// `DisplayControl::set_size`），物理尺寸与它自洽。
+			// 远端 DPI 缩放：DeviceScaleFactor 必须由 device_scale_factor 推导
+			//（只能是 100/140/180），不能与 DesktopScaleFactor 填同一个值。
 			&& ffi::freerdp_settings_set_uint32(
 				settings,
 				ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopScaleFactor,
-				GCC_SCALE,
+				dpi_scale,
 			) != 0 && ffi::freerdp_settings_set_uint32(
 				settings,
 				ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_DeviceScaleFactor,
-				GCC_SCALE,
+				crate::display::device_scale_factor(dpi_scale),
 			) != 0 && ffi::freerdp_settings_set_uint32(
 				settings,
 				ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopPhysicalWidth,
@@ -1284,15 +1296,16 @@ impl RdpClient {
 
 	/// 请求远端切换桌面分辨率（S8-64）。
 	///
+	/// `dpi_scale` 与建连时 GCC 的 `DesktopScaleFactor` 保持一致（默认 100）。
 	/// **必须在会话线程调**：`DispClientContext` 不是 `Send`，和剪贴板同理。
 	/// 通道没连上时返回错误，调用方据此提示，而不是静默吞掉。
-	pub fn resize_desktop(&self, width: u32, height: u32) -> Result<()> {
+	pub fn resize_desktop(&self, width: u32, height: u32, dpi_scale: u32) -> Result<()> {
 		let Some(display) = self.display.clone() else {
 			return Err(RdpError::Gdi(
 				"没有启用动态分辨率（先在 connect 之前调 enable_display）".to_string(),
 			));
 		};
-		display.set_size(width, height)
+		display.set_size(width, height, dpi_scale)
 	}
 
 	/// 动态分辨率通道是否已连上。

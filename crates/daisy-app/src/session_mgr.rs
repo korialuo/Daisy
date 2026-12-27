@@ -375,8 +375,16 @@ impl SessionManager {
 		host_id: Option<i64>,
 		display: daisy_core::model::DisplaySettings,
 		expected_cert: Option<String>,
+		pixels_per_point: f32,
 	) {
-		let view = RdpView::new(title.clone(), params, host_id, display, expected_cert);
+		let view = RdpView::new(
+			title.clone(),
+			params,
+			host_id,
+			display,
+			expected_cert,
+			pixels_per_point,
+		);
 		self.place(
 			None,
 			title,

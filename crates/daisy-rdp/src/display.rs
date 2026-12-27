@@ -192,23 +192,26 @@ impl DisplayControl {
 		true
 	}
 
-	/// 请求远端把桌面切成 `width × height`。
+	/// 请求远端把桌面切成 `width × height`，并带上远端 DPI 缩放 `dpi_scale`（百分比）。
 	///
-	/// 布局里的 `DesktopScaleFactor` / `DeviceScaleFactor` **固定 100**：
-	/// Windows 对这两个字段一律忽略（纯 DPI 变更、随分辨率变更一起改、
-	/// 以及 GCC 里的同名字段，2026-11-14/15 与 12-12 全部实测无效；
-	/// 后者还排除了策略键、capability 位与物理尺寸不自洽三种可能）。
-	/// 在 Server 2019 上填非 100 还会让服务端把整个布局静默丢弃，Win10
-	/// 19044 上没复现出来——**该平台的差异未复验**（生产机禁止扰动），
-	/// 故保守填 100。会话内放大改由客户端兑现（请求更小的桌面 + 本机
-	/// 放大，见 `rdp_view::scaled_size`）。
+	/// `dpi_scale` 默认 100；「自动（适应本机 DPI）」模式在 Retina 上经 GCC
+	/// 以 200 建立会话，之后的每次 disp 请求也带同一组比例，与 GCC 保持一致
+	/// （对齐 Stacio / ironrdp 的做法）。
 	///
-	/// 通道还没连上时返回错误——UI 侧据此提示「远端还没准备好」，
-	/// 而不是静默吞掉（那种"点了没反应"最难查）。
+	/// 关键约束：`DeviceScaleFactor` 只能是 **100 / 140 / 180**。规范规定
+	/// 两个缩放字段任一非法时整组缩放都会被服务端忽略——2026-12-27 在
+	/// korialuo-dev（Win10 19044）实测：`200/180` 生效（会话 200%），
+	/// `200/100`、`200/140` 也生效，而 `200/200` 与 `150/140` 都退回 100%；
+	/// 所以必须经 [`device_scale_factor`] 推导，不能把两者填成同一个值。
+	///
+	/// 实测同一会话里**只改 disp 布局的缩放字段不会改变 DPI**（任务栏高度
+	/// 不变），DPI 在连接时由 GCC 决定；这里仍按同一比例下发，避免服务端
+	/// 看到与 GCC 不一致的字段。
+	///
 	/// 通道还没连上时返回 [`RdpError::DisplayNotReady`]——**不当作故障**。
 	/// 动态通道要等服务端在握手后才接受，连接初期请求必然早于它就绪，
 	/// 上层收到这个变体应当静默重试（等 `DisplayReady` 之后重发）。
-	pub fn set_size(&self, width: u32, height: u32) -> Result<()> {
+	pub fn set_size(&self, width: u32, height: u32, dpi_scale: u32) -> Result<()> {
 		let disp = self.disp.load(Ordering::Acquire);
 		if disp.is_null() {
 			return Err(RdpError::DisplayNotReady);
@@ -220,21 +223,7 @@ impl DisplayControl {
 			});
 		};
 
-		/// 布局里的缩放字段一律 100（见 `set_size` 的说明）。
-		const SCALE: u32 = 100;
-		let to_mm = physical_mm;
-		let mut layout = ffi::DISPLAY_CONTROL_MONITOR_LAYOUT {
-			Flags: MONITOR_PRIMARY,
-			Left: 0,
-			Top: 0,
-			Width: width,
-			Height: height,
-			PhysicalWidth: to_mm(width),
-			PhysicalHeight: to_mm(height),
-			Orientation: 0, // 横向
-			DesktopScaleFactor: SCALE,
-			DeviceScaleFactor: SCALE,
-		};
+		let mut layout = monitor_layout(width, height, dpi_scale);
 		// SAFETY: disp 非空；layout 在调用期间有效。
 		let rc = unsafe { send(disp, 1, &mut layout) };
 		if rc != 0 {
@@ -242,8 +231,45 @@ impl DisplayControl {
 				reason: format!("发送分辨率请求失败（返回 {rc}）"),
 			});
 		}
-		tracing::info!("[分辨率] 已请求远端切到 {width}×{height}");
+		tracing::info!(
+			"[分辨率] 已请求远端切到 {width}×{height}（DPI {}%）",
+			layout.DesktopScaleFactor
+		);
 		Ok(())
+	}
+}
+
+/// `DesktopScaleFactor` → 规范允许的 `DeviceScaleFactor`（100 / 140 / 180）。
+///
+/// 设备因子是硬件基线：低于 140 → 100，低于 180 → 140，其余 → 180
+/// （与 ironrdp `DeviceScaleFactor::from_desktop_scale_factor` 一致）。
+pub(crate) fn device_scale_factor(desktop_scale_percent: u32) -> u32 {
+	if desktop_scale_percent >= 180 {
+		180
+	} else if desktop_scale_percent >= 140 {
+		140
+	} else {
+		100
+	}
+}
+
+/// 构造单显示器（主屏、横向）的 disp 布局。
+///
+/// 物理尺寸按 96 DPI 基准从像素折算；2026-12-27 实测它与缩放是否被兑现
+/// 无关（填 0/0 或原始毫米都生效），保留自洽的值。
+fn monitor_layout(width: u32, height: u32, dpi_scale: u32) -> ffi::DISPLAY_CONTROL_MONITOR_LAYOUT {
+	let dpi_scale = dpi_scale.clamp(100, 500);
+	ffi::DISPLAY_CONTROL_MONITOR_LAYOUT {
+		Flags: MONITOR_PRIMARY,
+		Left: 0,
+		Top: 0,
+		Width: width,
+		Height: height,
+		PhysicalWidth: physical_mm(width),
+		PhysicalHeight: physical_mm(height),
+		Orientation: 0, // 横向
+		DesktopScaleFactor: dpi_scale,
+		DeviceScaleFactor: device_scale_factor(dpi_scale),
 	}
 }
 
@@ -337,12 +363,47 @@ unsafe extern "C" fn on_channel_connected_trampoline(
 mod tests {
 	use super::*;
 
-	/// 物理尺寸按 96 DPI 基准折算（布局里的缩放恒 100，必须与之自洽）。
+	/// 物理尺寸按 96 DPI 基准折算。
 	#[test]
 	fn physical_size_uses_96_dpi() {
 		assert_eq!(physical_mm(1920), 508);
 		assert_eq!(physical_mm(1280), 339);
 		assert_eq!(physical_mm(732), 194);
+	}
+
+	/// `DeviceScaleFactor` 只能落进规范允许的 100 / 140 / 180。
+	///
+	/// 两者填成同一个值（如 200/200）会被 Windows 当成非法组合整组忽略，
+	/// 这正是之前「DPI 字段无效」的根因（2026-12-27 真机复测）。
+	#[test]
+	fn device_factor_is_derived_from_desktop_factor() {
+		assert_eq!(device_scale_factor(100), 100);
+		assert_eq!(device_scale_factor(139), 100);
+		assert_eq!(device_scale_factor(140), 140);
+		assert_eq!(device_scale_factor(179), 140);
+		assert_eq!(device_scale_factor(180), 180);
+		assert_eq!(device_scale_factor(200), 180);
+		assert_eq!(device_scale_factor(500), 180);
+	}
+
+	/// 布局里的缩放字段随请求下发，且始终是一对合法组合。
+	#[test]
+	fn monitor_layout_carries_dpi_scale() {
+		let natural = monitor_layout(2560, 1600, 100);
+		assert_eq!(
+			(natural.DesktopScaleFactor, natural.DeviceScaleFactor),
+			(100, 100)
+		);
+		let retina = monitor_layout(2560, 1600, 200);
+		assert_eq!(
+			(retina.DesktopScaleFactor, retina.DeviceScaleFactor),
+			(200, 180)
+		);
+		assert_eq!((retina.Width, retina.Height), (2560, 1600));
+		// 越界值夹进 100..=500，不会把非法缩放写进布局
+		let clamped = monitor_layout(1280, 800, 900);
+		assert_eq!(clamped.DesktopScaleFactor, 500);
+		assert_eq!(clamped.DeviceScaleFactor, 180);
 	}
 
 	/// provider 只回答 disp，别的名字一律「不认识」。
@@ -389,7 +450,7 @@ mod tests {
 		let display = DisplayControl::new();
 		assert!(!display.is_connected());
 		assert!(
-			display.set_size(1280, 800).is_err(),
+			display.set_size(1280, 800, 100).is_err(),
 			"通道没连上就该报错，让界面能提示"
 		);
 	}

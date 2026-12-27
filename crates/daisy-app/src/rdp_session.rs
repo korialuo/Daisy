@@ -96,6 +96,8 @@ enum Command {
 		width: u32,
 		/// 目标高度（像素）。
 		height: u32,
+		/// 远端 DPI 缩放百分比（与建连 GCC 一致，默认 100）。
+		dpi_scale: u32,
 	},
 }
 
@@ -575,9 +577,13 @@ impl RdpSession {
 	/// 请求远端切换桌面分辨率（S8-64）。
 	///
 	/// **不阻塞**：交给会话线程发。失败经 [`RdpStatus::ResizeFailed`] 回来。
-	pub fn resize(&self, width: u32, height: u32) {
+	pub fn resize(&self, width: u32, height: u32, dpi_scale: u32) {
 		// 通道断了也只是这条指令没人收，界面不需要为此做特殊处理
-		let _ = self.dispatch(Command::Resize { width, height });
+		let _ = self.dispatch(Command::Resize {
+			width,
+			height,
+			dpi_scale,
+		});
 	}
 
 	/// 服务端有没有主动广播过剪贴板变化（远端 → 本地方向是否可用）。
@@ -977,8 +983,12 @@ fn run(
 					// 粘贴动作确实落到了能接收文本的窗口上。
 					verify_forward_paste(&client, &pushed);
 				},
-				Ok(Command::Resize { width, height }) => {
-					if let Err(error) = client.resize_desktop(width, height) {
+				Ok(Command::Resize {
+					width,
+					height,
+					dpi_scale,
+				}) => {
+					if let Err(error) = client.resize_desktop(width, height, dpi_scale) {
 						// **「通道还没就绪」不是故障**：动态通道要等服务端在
 						// 握手后才接受，界面一出来就把「跟随窗口」的尺寸排进
 						// 队列，必然早于它就绪。这种情形只记 debug，不回报
