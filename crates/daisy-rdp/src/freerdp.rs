@@ -181,8 +181,12 @@ unsafe fn ext_slot(context: *mut ffi::rdpContext) -> &'static ClientExt {
 /// 由 [`RdpClient`] 持有、经 trampoline 传给回调。回调在 FreeRDP 工作线程
 /// 执行，读写在原子量 / `Mutex` 上。
 struct ClientState {
-	/// 最新一帧的像素数据（`stride * height` 字节，XRGB32 内存序）。
-	frame: std::sync::Mutex<Option<FrameBuffer>>,
+	/// 最新一帧的像素数据（`stride * height` 字节，XRGB32 内存序）与
+	/// 自上次取走以来累积的脏矩形。
+	///
+	/// 两者放在同一把锁里：`end_paint` 更新画面并并集脏区、`take_frame_update`
+	/// 原子地取走脏区，避免「新脏区 + 旧画面」或漏掉更新的竞态。
+	frame: std::sync::Mutex<FrameState>,
 	/// 帧序号，每次 `EndPaint` 递增。
 	///
 	/// 界面靠它区分「真有新帧」与「还是上一帧」——一帧 1080p 就是 8 MB，
@@ -216,10 +220,21 @@ struct ClientState {
 /// 六万多个下标就是 2 GB。
 const CURSOR_CACHE_MAX: usize = 256;
 
+/// [`ClientState::frame`] 的锁内状态。
+#[derive(Default)]
+struct FrameState {
+	/// 最新一帧的整屏像素（XRGB32，带 stride）。
+	frame: Option<FrameBuffer>,
+	/// 自上次 [`RdpClient::take_frame_update`] 起累积的脏矩形。
+	///
+	/// 只关心包围盒：远端一批更新里改了好几块，合并成一个矩形一次转换/上传。
+	dirty: Option<crate::render::PixelRect>,
+}
+
 impl ClientState {
 	fn new() -> Self {
 		Self {
-			frame: std::sync::Mutex::new(None),
+			frame: std::sync::Mutex::new(FrameState::default()),
 			frame_seq: std::sync::atomic::AtomicU64::new(0),
 			resized: std::sync::atomic::AtomicBool::new(false),
 			cursor: std::sync::Mutex::new(None),
@@ -1485,7 +1500,7 @@ impl RdpClient {
 			.state
 			.frame_seq
 			.load(std::sync::atomic::Ordering::Acquire);
-		guard.as_ref().map(|f| {
+		guard.frame.as_ref().map(|f| {
 			(
 				seq,
 				FrameBuffer {
@@ -1508,7 +1523,7 @@ impl RdpClient {
 			.state
 			.frame_seq
 			.load(std::sync::atomic::Ordering::Acquire);
-		let frame = guard.as_ref()?;
+		let frame = guard.frame.as_ref()?;
 		let rgba =
 			crate::render::to_rgba_parts(frame.width, frame.height, frame.stride, &frame.data);
 		if rgba.is_none() {
@@ -1523,6 +1538,48 @@ impl RdpClient {
 			);
 		}
 		rgba.map(|rgba| (seq, rgba))
+	}
+
+	/// 取走自上次调用以来累积的脏矩形，并把它转成预乘 RGBA（`u32`）更新。
+	///
+	/// 只转换/返回脏矩形那块像素（典型交互是几百×几百，而非整屏 1800×1382），
+	/// 是界面「流畅度」的关键路径：整屏转换在 debug 构建里一次就要十几毫秒。
+	/// 没有新画面 / 没有可转换的脏区返回 `None`。
+	///
+	/// 缓冲不完整（分辨率刚变的那一瞬）时把脏矩形**放回去**，不丢更新——
+	/// 下一帧 `end_paint` 会把它与新脏区合并。
+	pub fn take_frame_update(&self) -> Option<crate::render::FrameUpdate> {
+		let mut guard = self.state.frame.lock().ok()?;
+		let rect = guard.dirty.take()?;
+		let prepared = {
+			let frame = guard.frame.as_ref()?;
+			let full = rect.covers(frame.width, frame.height);
+			crate::render::to_rgba_u32_rect(
+				frame.width,
+				frame.height,
+				frame.stride,
+				&frame.data,
+				rect,
+			)
+			.map(|pixels| crate::render::FrameUpdate {
+				seq: self
+					.state
+					.frame_seq
+					.load(std::sync::atomic::Ordering::Acquire),
+				width: frame.width,
+				height: frame.height,
+				rect: rect.clamp_to(frame.width, frame.height),
+				full,
+				pixels,
+			})
+		};
+		if prepared.is_none() {
+			// 转换失败（缓冲不完整，通常发生在分辨率刚变那一瞬）：
+			// 脏区放回去，下一帧与新脏区合并后再试，绝不丢像素。
+			guard.dirty = Some(rect);
+			tracing::debug!("画面帧不完整，脏区 {:?} 暂缓到下一帧", rect);
+		}
+		prepared
 	}
 
 	/// 取最新一张光标位图与它的序号（拷贝）。
@@ -2139,16 +2196,46 @@ unsafe extern "C" fn end_paint_trampoline(context: *mut ffi::rdpContext) -> ffi:
 	// SAFETY: state 由我们创建，指针有效。
 	let state = unsafe { state_of(context) };
 
+	let width = width as u32;
+	let height = height as u32;
 	let bytes = (stride as usize).saturating_mul(height as usize);
 	// SAFETY: primary_buffer 指向 stride*height 字节的可读内存。
-	let data = unsafe { std::slice::from_raw_parts(buffer, bytes) }.to_vec();
+	let data = unsafe { std::slice::from_raw_parts(buffer, bytes) };
+	// FreeRDP 在 BeginPaint 时把 invalid 清零、每次绘制时并集进去
+	//（官方 Mac 客户端同样靠它判断重绘范围）。读它拿本次的脏矩形。
+	let invalid = unsafe { invalid_rect(gdi) };
 
 	if let Ok(mut guard) = state.frame.lock() {
-		*guard = Some(FrameBuffer {
-			width: width as u32,
-			height: height as u32,
-			stride,
-			data,
+		let same_shape = guard.frame.as_ref().is_some_and(|f| {
+			f.width == width && f.height == height && f.stride == stride && f.data.len() == bytes
+		});
+		if same_shape {
+			// 复用整屏缓冲：只做一次 memcpy，不再每帧 alloc 10 MB
+			if let Some(frame) = guard.frame.as_mut() {
+				frame.data.copy_from_slice(data);
+			}
+		} else {
+			guard.frame = Some(FrameBuffer {
+				width,
+				height,
+				stride,
+				data: data.to_vec(),
+			});
+		}
+
+		// 首次 / 换尺寸：整屏都是新的。否则用 invalid 区域（拿不到就按整屏，
+		// 宁可多传一块也不能漏像素）。
+		let rect = if same_shape {
+			invalid
+				.map(|rect| rect.clamp_to(width, height))
+				.filter(|rect| !rect.is_empty())
+				.unwrap_or_else(|| crate::render::PixelRect::full(width, height))
+		} else {
+			crate::render::PixelRect::full(width, height)
+		};
+		guard.dirty = Some(match guard.dirty {
+			Some(older) => older.union(rect),
+			None => rect,
 		});
 		// 序号在锁内递增：界面比对序号与读帧之间不能有窗口，
 		// 否则可能读到「新序号 + 旧帧」而漏掉一帧
@@ -2157,6 +2244,50 @@ unsafe extern "C" fn end_paint_trampoline(context: *mut ffi::rdpContext) -> ffi:
 			.fetch_add(1, std::sync::atomic::Ordering::Release);
 	}
 	1
+}
+
+/// 从 GDI 的 invalid 区域读本次绘制的脏矩形（像素坐标，已扩 1px 保险）。
+///
+/// `gdi->primary->hdc->hwnd->invalid` 由 FreeRDP 的绘制函数并集维护；
+/// `null != 0` 或指针缺失时返回 `None`。坐标是 GDI 闭区间，这里按
+/// `[x, x+w)` 处理并左右各扩 1px——多画一条边无害，漏画会留残影。
+unsafe fn invalid_rect(gdi: *const ffi::rdpGdi) -> Option<crate::render::PixelRect> {
+	// SAFETY: 调用方保证 gdi 有效；下面逐个判空。
+	unsafe {
+		let gdi = &*gdi;
+		let primary = gdi.primary;
+		if primary.is_null() {
+			return None;
+		}
+		let hdc = (*primary).hdc;
+		if hdc.is_null() {
+			return None;
+		}
+		let hwnd = (*hdc).hwnd;
+		if hwnd.is_null() {
+			return None;
+		}
+		let rgn = (*hwnd).invalid;
+		if rgn.is_null() {
+			return None;
+		}
+		let rgn = &*rgn;
+		if rgn.null != 0 || rgn.w <= 0 || rgn.h <= 0 {
+			return None;
+		}
+		let x = (i64::from(rgn.x) - 1).max(0);
+		let y = (i64::from(rgn.y) - 1).max(0);
+		let right = i64::from(rgn.x) + i64::from(rgn.w) + 1;
+		let bottom = i64::from(rgn.y) + i64::from(rgn.h) + 1;
+		let w = (right - x).try_into().ok()?;
+		let h = (bottom - y).try_into().ok()?;
+		Some(crate::render::PixelRect {
+			x: x.try_into().ok()?,
+			y: y.try_into().ok()?,
+			w,
+			h,
+		})
+	}
 }
 
 /// `DesktopResize`：服务端分辨率变更，重建 GDI 缓冲。

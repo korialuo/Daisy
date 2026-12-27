@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 
 use daisy_rdp::{
-	ConnectionParams, CursorSprite, InputEvent, InputWaker, NetStats, RdpClient, RgbaFrame,
+	ConnectionParams, CursorSprite, FrameUpdate, InputEvent, InputWaker, NetStats, RdpClient,
 };
 
 /// 事件泵单次等待时长（毫秒）。
@@ -232,8 +232,9 @@ pub struct RdpSession {
 	commands: Sender<Command>,
 	/// 状态事件（不丢）。
 	statuses: Receiver<RdpStatus>,
-	/// 最新帧（容量 1，满了丢旧的——由线程侧 `try_send` 决定）。
-	frames: Receiver<(u64, RgbaFrame)>,
+	/// 最新画面更新（整屏或脏矩形）。容量 1：会话线程在通道满时**暂存并重试**，
+	/// 局部更新不能像整屏快照那样丢弃（丢了那块像素就永远缺着）。
+	frames: Receiver<FrameUpdate>,
 	/// 最新光标位图（覆盖式槽，见 [`CursorSlot`]）。
 	cursors: Arc<CursorSlot>,
 	/// 剪贴板通道（S8-63）。装不装得上由服务端决定，失败不影响会话。
@@ -475,7 +476,7 @@ impl RdpSession {
 	///
 	/// 循环取空：容量 1 的通道里最多一条，但语义上是"取到没有为止"，
 	/// 免得将来改容量时这里悄悄落后。
-	pub fn take_frame(&self) -> Option<(u64, RgbaFrame)> {
+	pub fn take_frame(&self) -> Option<FrameUpdate> {
 		let mut latest = None;
 		while let Ok(frame) = self.frames.try_recv() {
 			latest = Some(frame);
@@ -755,7 +756,7 @@ fn run(
 	expected_cert: Option<String>,
 	commands: Receiver<Command>,
 	statuses: Sender<RdpStatus>,
-	frames: SyncSender<(u64, RgbaFrame)>,
+	frames: SyncSender<FrameUpdate>,
 	shared: &Shared,
 	wake: Option<Arc<InputWaker>>,
 ) {
@@ -820,9 +821,10 @@ fn run(
 		height: params.height,
 	});
 
-	let mut last_seq = 0;
-	// 压着待推的帧（帧合并，见主循环里的说明）
-	let mut pending_frame: Option<(u64, RgbaFrame)> = None;
+	// 通道满（界面还没取走上一帧）时暂存的更新：下一轮重试，绝不丢
+	let mut undelivered: Option<FrameUpdate> = None;
+	// 上一次取走更新时的帧序号（用来决定空闲等待要不要缩短到推帧节拍）
+	let mut last_fetched_seq = 0u64;
 	// 上一次真正把帧交给界面的时刻
 	let mut last_push_at = std::time::Instant::now() - frame_min_interval();
 	// 上一次界面心跳的时刻
@@ -1048,10 +1050,15 @@ fn run(
 
 		// 帧要等一拍再推，见下面的「帧合并」；没有待推帧时按正常节奏等。
 		// 两者都会被输入唤醒事件提前打断（见 pump_with_wake）。
-		let pump_wait = if pending_frame.is_some() {
-			u32::try_from(frame_min_interval().as_millis())
-				.unwrap_or(8)
-				.max(1)
+		let pump_wait = if undelivered.is_some() {
+			// 上一帧还没交出去：很快回来重试，别让界面多等
+			2
+		} else if client.frame_seq() != last_fetched_seq {
+			// 脏区在攒着等节拍：最多等到下一次允许推帧的时刻
+			let interval = frame_min_interval();
+			let remaining =
+				(last_push_at + interval).saturating_duration_since(std::time::Instant::now());
+			u32::try_from(remaining.as_millis()).unwrap_or(8).max(1)
 		} else {
 			PUMP_WAIT_MS
 		};
@@ -1090,35 +1097,41 @@ fn run(
 			shared.ui.wake();
 		}
 
-		// **先比序号再取帧**：`latest_frame_rgba()` 会整屏转一次 RGBA
-		// （1280×800×4 = 4 MB），没变就一字节都不碰。它直接在锁内转换、
-		// 不再先克隆一份原始帧缓冲——以前每帧要多拷一次 4 MB。
-		if client.frame_seq() != last_seq
-			&& let Some((seq, rgba)) = client.latest_frame_rgba()
-			&& seq != last_seq
-		{
-			last_seq = seq;
-			// **先压着，不立刻推**：拖动窗口时服务端会连发好几个 UPDATE
-			// PDU，每个 PDU 结束都会触发一次 EndPaint，我们的快照就落在
-			// 「这一批里的中间状态」上——真机看到的就是窗口已到新位置、
-			// 旧位置还留着残影。合并到下一拍再推，推出去的是这一拍内
-			// **所有** PDU 处理完之后的最新状态，中间态就没人看见。
-			pending_frame = Some((seq, rgba));
-		}
-
-		// 距离上一次推帧够久了才把压着的那一帧交出去（上限约 60fps）。
-		// 没有这条，界面会被中间态刷得发抖；有这条，最坏只是迟到 16ms。
-		if let Some((seq, rgba)) = pending_frame.take() {
-			if last_push_at.elapsed() >= frame_min_interval() {
-				if frames.try_send((seq, rgba)).is_err() {
-					tracing::debug!("画面帧被丢弃（UI 侧尚未取走上一帧）");
-				} else {
-					// 事件驱动重绘：画面到了才叫醒界面，不再每帧轮询
+		// **整屏快照 → 脏矩形增量**：`take_frame_update()` 只把累积的脏区
+		// 从最新整屏里转成预乘 RGBA（u32）。等待节拍期间 EndPaint 记下的
+		// 多个脏区会合并成一个包围盒，一次取走——以前每帧整屏转换，
+		// 1800×1382 在 debug 构建里一次就要二十毫秒，远端 200% DPI 后
+		// 直接把界面拖到个位数帧率。
+		if let Some(update) = undelivered.take() {
+			// 通道里上一帧还没被取走：先把手上这块送出去，不能丢
+			match frames.try_send(update) {
+				Ok(()) => {
+					last_push_at = std::time::Instant::now();
 					shared.ui.wake();
-				}
-				last_push_at = std::time::Instant::now();
-			} else {
-				pending_frame = Some((seq, rgba));
+				},
+				Err(mpsc::TrySendError::Full(update)) => undelivered = Some(update),
+				Err(mpsc::TrySendError::Disconnected(_)) => {},
+			}
+		} else if last_push_at.elapsed() >= frame_min_interval() {
+			let taken = client.take_frame_update();
+			match taken {
+				Some(update) => {
+					last_fetched_seq = update.seq;
+					match frames.try_send(update) {
+						Ok(()) => {
+							last_push_at = std::time::Instant::now();
+							shared.ui.wake();
+						},
+						// UI 还没取走上一帧：暂存，下一轮重试（局部更新丢了会缺块）
+						Err(mpsc::TrySendError::Full(update)) => undelivered = Some(update),
+						Err(mpsc::TrySendError::Disconnected(_)) => {},
+					}
+				},
+				None => {
+					// 没有脏区 / 缓冲暂不完整：按当前序号算「已跟上」，
+					// 别让等待时间缩成 1ms 空转
+					last_fetched_seq = client.frame_seq();
+				},
 			}
 		}
 	}

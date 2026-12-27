@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use daisy_core::model::{MAX_SCALE_FACTOR, MIN_SCALE_FACTOR, ScaleMode, ScaleSettings};
 use daisy_rdp::{
-	ConnectionParams, InputEvent, Key as RdpKey, PointerButton as RdpPointerButton, RgbaFrame,
+	ConnectionParams, FrameUpdate, InputEvent, Key as RdpKey, PointerButton as RdpPointerButton,
 	WHEEL_DELTA, WheelAxis,
 };
 
@@ -205,6 +205,23 @@ fn unscaled_size(size: (u32, u32), scale_percent: u32) -> (u32, u32) {
 /// 整张贴图的 UV 区间。
 fn full_uv() -> egui::Rect {
 	egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+}
+
+/// 把 `FrameUpdate::pixels`（预乘 RGBA，每像素一个小端 `u32`）零拷贝成
+/// `egui::Color32` 数组。
+///
+/// 两边都是 4 字节、4 字节对齐，内存布局同为 `[R, G, B, A]`，且
+/// `daisy-rdp` 保证 alpha 恒为 255（预乘后即原色）。`egui` 的
+/// `ColorImage::from_rgba_unmultiplied` 会逐像素重算一次，debug 构建下
+/// 1800×1382 要 ~90ms，是之前「不流畅」的最大单点；这里只搬指针。
+fn color_pixels(pixels: Vec<u32>) -> Vec<egui::Color32> {
+	const {
+		assert!(std::mem::size_of::<egui::Color32>() == std::mem::size_of::<u32>());
+		assert!(std::mem::align_of::<egui::Color32>() == std::mem::align_of::<u32>());
+	}
+	// SAFETY: 尺寸与对齐由上方 const 断言保证；Color32 是 [u8; 4] 的包裹，
+	// 任意 4 字节都是合法值，且释放时全局分配器按同一布局回收。
+	unsafe { std::mem::transmute::<Vec<u32>, Vec<egui::Color32>>(pixels) }
 }
 
 /// 远端分辨率预设（S8-64）。顺序即下拉里的顺序。
@@ -2238,10 +2255,10 @@ impl RdpView {
 			}
 		}
 
-		// 取走最新一帧并立刻上传，不保留像素副本（1080p 一帧 8 MB）
-		if let Some((seq, frame)) = self.session.take_frame() {
+		// 取走最新画面更新（整屏或脏矩形）并立刻上传；脏矩形只传那一小块
+		if let Some(update) = self.session.take_frame() {
 			let now = std::time::Instant::now();
-			self.upload(ctx, seq, &frame);
+			self.upload_update(ctx, update);
 			// 帧率按「被画上屏的帧」算，所以记账点在取到帧之后、
 			// 而不是在服务的推帧处
 			self.count_frame(now);
@@ -3072,20 +3089,49 @@ impl RdpView {
 		}
 	}
 
-	/// 上传一帧到纹理。
-	fn upload(&mut self, ctx: &egui::Context, seq: u64, frame: &RgbaFrame) {
+	/// 把一块画面更新（整屏或脏矩形）上传到纹理。
+	///
+	/// 整屏走 `set`（首次、换分辨率）；局部更新走 `set_partial`，只重传
+	/// 脏矩形那一块——远端 200% DPI 后整屏 1800×1382 约 10 MB，每帧整张
+	/// 上传会把界面拖慢。像素由 `daisy-rdp` 直接给出预乘 RGBA 的 `u32`，
+	/// 这里零拷贝成 `egui::Color32`，不再经过 `from_rgba_unmultiplied`
+	/// 那次逐像素（debug 构建里 2.5M 像素要 ~90ms）的转换。
+	fn upload_update(&mut self, ctx: &egui::Context, update: FrameUpdate) {
+		let seq = update.seq;
 		// 同一帧不重复上传（会话层已过滤，这里是防御）
 		if seq == self.uploaded_seq && self.texture.is_some() {
 			return;
 		}
-
-		let image = egui::ColorImage::from_rgba_unmultiplied(
-			[frame.width as usize, frame.height as usize],
-			&frame.pixels,
-		);
-		self.set_frame_size([frame.width, frame.height]);
-
+		let FrameUpdate {
+			width,
+			height,
+			rect,
+			full,
+			pixels,
+			..
+		} = update;
+		let size_matches = self.texture.is_some() && self.frame_size == [width, height];
+		if !full && !size_matches {
+			// 局部更新必须贴在已有、同尺寸的纹理上；没对上就丢这一块，
+			// 下一个整屏更新（换分辨率/首帧）会重建纹理
+			tracing::warn!(
+				"[画面] 收到 {}×{} 的局部更新 {:?}，但纹理状态不匹配，已忽略",
+				width,
+				height,
+				rect
+			);
+			return;
+		}
+		self.set_frame_size([width, height]);
+		let image = egui::ColorImage::new([rect.w as usize, rect.h as usize], color_pixels(pixels));
 		match &mut self.texture {
+			Some(handle) if !full => {
+				handle.set_partial(
+					[rect.x as usize, rect.y as usize],
+					image,
+					egui::TextureOptions::LINEAR,
+				);
+			},
 			Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
 			None => {
 				self.texture =
@@ -4505,6 +4551,18 @@ mod tests {
 			"设备像素数 = 远端帧像素数，1:1 不放大"
 		);
 		assert_eq!(geometry.size.y * 2.0, remote.1 as f32);
+	}
+
+	/// 预乘 RGBA 的 u32 零拷贝成 egui Color32 后字节不变（内存序 R,G,B,A）。
+	#[test]
+	fn color_pixels_keeps_rgba_bytes() {
+		let raw = vec![
+			u32::from_le_bytes([1, 2, 3, 255]),
+			u32::from_le_bytes([200, 100, 50, 255]),
+		];
+		let colors = super::color_pixels(raw);
+		assert_eq!(colors[0].to_array(), [1, 2, 3, 255]);
+		assert_eq!(colors[1].to_array(), [200, 100, 50, 255]);
 	}
 
 	/// 「缩放」是内容放大倍数：100% 原样，150% 请求缩到 2/3，且往返可逆。
