@@ -15,6 +15,7 @@ use daisy_rdp::{
 	WHEEL_DELTA, WheelAxis,
 };
 
+use crate::caps_lock;
 use crate::design;
 use crate::rdp_session::{RdpSession, RdpStatus};
 
@@ -3103,6 +3104,19 @@ impl RdpView {
 			return;
 		}
 
+		// 大小写切换不经过 egui 事件（egui 没有 CapsLock 变体）：
+		// 由 [`caps_lock`] 在应用层捕获后记下待转发次数，这里补发按下/抬起。
+		// 放在焦点门控之后、且要求本窗口是活动窗口：焦点在本地输入框
+		// 或别的窗口时按 CapsLock 不该切到远端。
+		let toggles = caps_lock::take_toggles();
+		if toggles > 0 && ui.ctx().input(|input| input.focused) {
+			tracing::info!("[输入] CapsLock 切换 {toggles} 次 → 转发到远端");
+			for _ in 0..toggles {
+				self.session.send_input(key_event(RdpKey::CapsLock, true));
+				self.session.send_input(key_event(RdpKey::CapsLock, false));
+			}
+		}
+
 		// 焦点锁：Tab / 方向键 / Esc 不再被 egui 拿去遍历控件或取消焦点。
 		// 不锁的话远端收不到这几个键——对 Windows 桌面来说 Tab 是刚需。
 		ui.ctx().memory_mut(|memory| {
@@ -3766,7 +3780,8 @@ fn should_forward_key(
 /// 否则这些键会整个丢掉。
 ///
 /// egui 没有 CapsLock / NumLock / PrintScreen / Pause / 菜单键的变体，
-/// 所以它们发不出去；小键盘也与主键盘数字共用变体，无法区分。
+/// 它们不走 [`rdp_key`]（CapsLock 由 [`crate::caps_lock`] 在应用层转发）；
+/// 小键盘也与主键盘数字共用变体，无法区分。
 fn rdp_key(key: egui::Key) -> Option<RdpKey> {
 	use RdpKey as R;
 	Some(match key {

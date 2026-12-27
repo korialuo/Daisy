@@ -45,6 +45,7 @@ use daisy_rdp::{ConnectionParams, RdpTarget};
 use daisy_ssh::{AuthSpec, HostKeyPolicy, RsaSigningPolicy, SshParams, SshTarget, TrustedHostKey};
 use daisy_store::HostSecrets;
 
+mod caps_lock;
 mod connect;
 #[cfg(target_os = "macos")]
 mod deferred_clipboard_mac;
@@ -285,6 +286,14 @@ fn main() -> eframe::Result {
 			AppConfig::default()
 		},
 	};
+	tracing::info!(
+		"[窗口] 启动配置几何：{}×{} @ {:?} fullscreen={} maximized={}",
+		startup_config.window.width,
+		startup_config.window.height,
+		startup_config.window.position,
+		startup_config.window.fullscreen,
+		startup_config.window.maximized,
+	);
 
 	let viewport = if smoke_after.is_some() {
 		// 烟雾测试要求可复现：固定位置与尺寸，便于自动化截图比对
@@ -302,8 +311,15 @@ fn main() -> eframe::Result {
 			// 全屏时不再传入保存的位置——对全屏窗口调用 set_outer_position
 			// 没意义，某些平台还会干扰全屏状态；位置留着退出全屏后再用。
 			builder = builder.with_fullscreen(true);
-		} else if let Some(position) = initial_window_position(&startup_config) {
-			builder = builder.with_position(position);
+		} else {
+			// Windows 上最常见的是最大化后关闭；必须把最大化状态也还原，
+			// 否则只剩「最后一次正常几何」，用户看到的就是窗口大小没记住。
+			if startup_config.window.maximized {
+				builder = builder.with_maximized(true);
+			}
+			if let Some(position) = initial_window_position(&startup_config) {
+				builder = builder.with_position(position);
+			}
 		}
 		builder
 	}
@@ -323,6 +339,10 @@ fn main() -> eframe::Result {
 		options,
 		Box::new(move |cc| {
 			configure_style(&cc.egui_ctx);
+			// CapsLock 在应用层捕获：macOS 装本机监听（winit 不产这个键的事件），
+			// Windows 由每帧状态轮询补上；必须在第一帧前装好，否则一开始的
+			// CapsLock 切换会丢。
+			caps_lock::install(&cc.egui_ctx);
 			// 中文字体必须在第一帧之前装好，否则界面会出现方块。
 			// 终端字体先按默认装；配置里若指定了别的，`apply_config` 会再换一次。
 			fonts::install_fonts(&cc.egui_ctx, None, None);
@@ -685,6 +705,15 @@ struct DaisyApp {
 	smoke_term_at: Option<Instant>,
 	/// 观察到但还没落盘的窗口几何（尺寸 + 位置），以及它从哪一刻开始稳定。
 	window_geometry_pending: Option<(WindowGeometry, Instant)>,
+	/// 最近一次处于**正常状态**（非最大化、非全屏）时看到的窗口几何。
+	///
+	/// 最大化/全屏时整屏尺寸不能写进配置；但用户可能「拖完就最大化然后
+	/// 直接关窗口」，600ms 防抖还没等到，所以退出最大化/关闭时必须能从
+	/// 这里把最后一次正常几何补进配置。
+	last_normal_geometry: Option<WindowGeometry>,
+	/// `remember_window_geometry` 跑过的帧数。用于启动后的头两帧不急着把
+	/// `maximized` 改回 false——winit 应用最大化可能比首帧晚一拍。
+	window_geometry_ticks: u32,
 	/// 尺寸钩子还没跑的话，到哪一刻跑（见 [`SMOKE_RESIZE_ENV`]）。
 	smoke_resize_at: Option<Instant>,
 	/// 字体切换钩子剩下的步骤（见 [`SMOKE_FONTS_ENV`]），按时间升序。
@@ -757,6 +786,8 @@ impl DaisyApp {
 			smoke_term_sent: false,
 			smoke_term_at: None,
 			window_geometry_pending: None,
+			last_normal_geometry: None,
+			window_geometry_ticks: 0,
 			smoke_resize_at: smoke_resize_size().map(|_| Instant::now() + SMOKE_RESIZE_DELAY),
 			smoke_fonts: smoke_font_switches(),
 			appearance_pending: false,
@@ -1093,20 +1124,39 @@ impl DaisyApp {
 		}
 	}
 
-	/// 记住窗口几何（尺寸 + 位置）以及全屏状态。
+	/// 把最近一次正常状态下的几何写进配置（不落盘，`sync_config`/关窗时会存）。
+	///
+	/// 最大化/全屏时不能拿整屏矩形覆盖正常几何；但如果用户「移动/缩放完
+	/// 立刻最大化再关窗」（600ms 防抖还没到），关闭时仍要留下最后正常几何，
+	/// 否则下次启动还是老位置老大小。
+	fn commit_last_normal_geometry(&mut self) {
+		let Some(geometry) = self.last_normal_geometry else {
+			return;
+		};
+		self.config.window.width = geometry.size.x;
+		self.config.window.height = geometry.size.y;
+		if let Some(position) = geometry.position {
+			self.config.window.position = Some(position);
+		}
+	}
+
+	/// 记住窗口几何（尺寸 + 位置）以及全屏 / 最大化状态。
 	///
 	/// 规则：
 	/// ① **冒烟测试不记**——那套流程把窗口钉成固定大小/位置好做截图比对；
 	/// ② **全屏时只记 fullscreen**——全屏下的尺寸/位置是整块屏幕，记下来
 	///    会把窗口化时的尺寸与位置冲掉，退出全屏就回不去了；
-	/// ③ **最大化不记尺寸/位置**——记下来的是一个「恢复后不会最大化」的
-	///    超大窗口，下次开出来比屏幕还大（全屏状态仍照记）；
+	/// ③ **最大化时只记 maximized**——Windows 上用户习惯最大化后关窗；记下
+	///    最大化后的整屏矩形，下次开出来会比屏幕还大。正常几何单独存在
+	///    `last_normal_geometry` 里，退出最大化直接回到它；
 	/// ④ **小于最小尺寸不记**——最小化时屏幕矩形会退化成 0。
 	/// 尺寸/位置稳定 `WINDOW_SIZE_SAVE_DELAY` 后才写进配置（`sync_config` 负责落盘）。
 	fn remember_window_geometry(&mut self, ctx: &egui::Context) {
 		if self.smoke_deadline.is_some() {
 			return;
 		}
+		self.window_geometry_ticks = self.window_geometry_ticks.saturating_add(1);
+
 		let fullscreen = ctx.input(|input| input.viewport().fullscreen);
 		if let Some(fullscreen) = fullscreen
 			&& self.config.window.fullscreen != fullscreen
@@ -1114,15 +1164,27 @@ impl DaisyApp {
 			self.config.window.fullscreen = fullscreen;
 		}
 		if fullscreen == Some(true) {
+			self.commit_last_normal_geometry();
 			self.window_geometry_pending = None;
 			return;
 		}
+
 		let maximized = ctx
 			.input(|input| input.viewport().maximized)
 			.unwrap_or(false);
 		if maximized {
+			self.config.window.maximized = true;
+			self.commit_last_normal_geometry();
 			self.window_geometry_pending = None;
 			return;
+		}
+		// 正常状态。启动后的头两帧别急着把 maximized 改回 false：
+		// 配置里上次是最大化的话，winit 应用最大化可能比首帧晚一拍。
+		if self.config.window.maximized {
+			if self.window_geometry_ticks <= 2 {
+				return;
+			}
+			self.config.window.maximized = false;
 		}
 
 		// `viewport_rect` 就是窗口内容区的完整尺寸，和建窗口时
@@ -1139,6 +1201,8 @@ impl DaisyApp {
 			.input(|input| input.viewport().outer_rect)
 			.map(|rect| [rect.min.x.round(), rect.min.y.round()]);
 		let geometry = WindowGeometry { size, position };
+		// 最新正常几何先留着：哪怕 600ms 防抖还没到，最大化/关窗时也能用它
+		self.last_normal_geometry = Some(geometry);
 
 		let size_same = (size.x - self.config.window.width).abs() < 1.0
 			&& (size.y - self.config.window.height).abs() < 1.0;
@@ -1200,6 +1264,9 @@ impl DaisyApp {
 		let maximized = ctx
 			.input(|input| input.viewport().maximized)
 			.unwrap_or(false);
+		if fullscreen != Some(true) {
+			self.config.window.maximized = maximized;
+		}
 		if fullscreen != Some(true) && !maximized {
 			let size = ctx.viewport_rect().size();
 			if size.x >= WINDOW_MIN_SIZE[0] && size.y >= WINDOW_MIN_SIZE[1] {
@@ -1209,8 +1276,19 @@ impl DaisyApp {
 			if let Some(rect) = ctx.input(|input| input.viewport().outer_rect) {
 				self.config.window.position = Some([rect.min.x.round(), rect.min.y.round()]);
 			}
+		} else {
+			// 最大化/全屏下关闭：写最后一次正常几何，不要把整屏尺寸写进去
+			self.commit_last_normal_geometry();
 		}
 		self.window_geometry_pending = None;
+		tracing::info!(
+			"[窗口] 关闭前保存几何：{}×{} @ {:?} fullscreen={} maximized={}",
+			self.config.window.width,
+			self.config.window.height,
+			self.config.window.position,
+			self.config.window.fullscreen,
+			self.config.window.maximized,
+		);
 		if let Err(error) = self.config.save(&self.paths.config_file()) {
 			tracing::warn!("关闭前保存窗口几何失败：{error}");
 		}
@@ -1902,6 +1980,9 @@ impl DaisyApp {
 impl eframe::App for DaisyApp {
 	/// 每帧绘制之前的非绘制逻辑。
 	fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+		// 每帧对齐/轮询本机 CapsLock 状态：macOS 对齐监听基准，Windows
+		// 比较前后帧状态变化；失焦期间在别处切过的不算。
+		caps_lock::sync_state(ctx);
 		// 关闭排障打点：只打一次。有这条但没「run_native 已正常返回」，
 		// 说明事件循环收到了关闭请求却没走完退出流程。
 		if ctx.input(|input| input.viewport().close_requested()) && !self.close_watchdog_started {
@@ -2004,6 +2085,14 @@ impl eframe::App for DaisyApp {
 				.map(|rect| [rect.width(), rect.height()])
 				.unwrap_or_else(|| window_size_points(&self.config));
 			placement::ensure_window_visible(frame, ui.ctx(), size);
+			let actual = ui.ctx().viewport_rect().size();
+			let position = ui.ctx().input(|input| input.viewport().outer_rect);
+			tracing::info!(
+				"[窗口] 首帧实际几何：{}×{} @ {:?}",
+				actual.x.round(),
+				actual.y.round(),
+				position.map(|rect| [rect.min.x.round(), rect.min.y.round()])
+			);
 		}
 		// 先记几何再同步配置：这样「攒够时间」的那一帧就能立刻落盘，
 		// 不用等下一次输入事件把事件循环叫醒

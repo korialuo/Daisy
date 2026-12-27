@@ -219,6 +219,12 @@ pub struct WindowConfig {
 	/// 仍能回到全屏前的大小与位置。
 	#[serde(default)]
 	pub fullscreen: bool,
+	/// 上次是否最大化（Windows 上最常用；macOS 的绿灯全屏走 `fullscreen`）。
+	///
+	/// 最大化期间同样不覆盖 `width`/`height`/`position`——它们记的是
+	/// 「还原」后的大小与位置，退出最大化时直接回到这里。
+	#[serde(default)]
+	pub maximized: bool,
 }
 
 impl Default for WindowConfig {
@@ -228,6 +234,7 @@ impl Default for WindowConfig {
 			height: 760.0,
 			position: None,
 			fullscreen: false,
+			maximized: false,
 		}
 	}
 }
@@ -571,6 +578,7 @@ mod tests {
 				height: 900.0,
 				position: Some([120.0, 80.0]),
 				fullscreen: true,
+				maximized: true,
 			},
 			..AppConfig::default()
 		};
@@ -588,6 +596,7 @@ mod tests {
 		assert_eq!(config.window.height, 700.0);
 		assert_eq!(config.window.position, None);
 		assert!(!config.window.fullscreen);
+		assert!(!config.window.maximized);
 	}
 
 	#[test]
