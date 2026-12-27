@@ -30,6 +30,7 @@ pub mod key;
 pub mod metrics;
 pub mod session;
 pub mod sftp;
+pub mod tunnel;
 mod zmodem;
 
 pub use channel::{RemoteShell, ShellEvent, ShellRequest};
@@ -41,6 +42,7 @@ pub use session::{
 	SshParams, SshSession, SshTarget, TrustedHostKey, connect,
 };
 pub use sftp::{DirEntry, SftpClient, join_path, parent_of};
+pub use tunnel::{LocalForward, LocalForwardSpec};
 
 #[cfg(test)]
 mod e2e;

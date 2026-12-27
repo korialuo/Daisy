@@ -62,6 +62,7 @@ mod rdp_session;
 mod render_select;
 mod session_mgr;
 mod sftp_session;
+mod ssh_tunnel;
 mod store;
 mod terminal;
 mod theme;
@@ -79,6 +80,7 @@ use views::proxy_list::{ProxyListAction, ProxyListState};
 use views::rdp_view::RdpAction;
 use views::settings::{self, SettingsOutcome, UpdateView};
 use views::toast::ToastState;
+use views::tunnel_dialog::{TunnelDialogAction, TunnelDialogState};
 
 /// 烟雾测试时长所在的环境变量名。
 const SMOKE_ENV: &str = "DAISY_SMOKE_MS";
@@ -672,6 +674,10 @@ struct DaisyApp {
 	pending_delete_proxy: Option<Proxy>,
 	/// 设置窗口是否打开。
 	settings_open: bool,
+	/// 当前打开的 SSH 隧道弹窗状态；`None` 表示未打开。
+	///
+	/// 弹窗只跟随当前活动的 SSH 标签页：切到非 SSH 标签或会话断开时自动关闭。
+	tunnel_dialog: Option<TunnelDialogState>,
 	/// SFTP 文件管理对话框（同一时刻只开一个）。
 	sftp: Option<views::sftp_view::SftpState>,
 	/// 进行中的连通性探测（结果接收端）。
@@ -771,6 +777,7 @@ impl DaisyApp {
 			proxy_form: None,
 			pending_delete_proxy: None,
 			settings_open: false,
+			tunnel_dialog: None,
 			sftp: None,
 			probe_rx: None,
 			smoke_form_hooks_done: false,
@@ -2272,6 +2279,40 @@ impl eframe::App for DaisyApp {
 						network.on_hover_text(&detail);
 					}
 
+					// SSH 隧道：只在当前活动标签页是已连接的 SSH 会话时显示；
+					// 本地终端与 RDP 标签页不提供这个功能。
+					if let Some(tunnels) = self.sessions.active_ssh_tunnels() {
+						ui.add_space(design::GAP_MD * 2.0);
+						for (index, tunnel) in tunnels.iter().enumerate() {
+							let label = ssh_tunnel::tunnel_label(index, tunnel.connections);
+							let response = ui.add(
+								egui::Label::new(
+									egui::RichText::new(label)
+										.size(design::FONT_XS)
+										.color(tokens.accent_text),
+								)
+								.sense(egui::Sense::click()),
+							);
+							let response = response
+								.on_hover_cursor(egui::CursorIcon::PointingHand)
+								.on_hover_text(format!(
+									"{} → {}:{}（点击管理隧道）",
+									tunnel.local_addr, tunnel.remote_host, tunnel.remote_port
+								));
+							if response.clicked() {
+								self.tunnel_dialog = Some(TunnelDialogState::new());
+							}
+						}
+						if design::ghost_button(ui, "新建隧道").clicked() {
+							self.tunnel_dialog = Some(TunnelDialogState::new());
+						}
+						if !tunnels.is_empty() {
+							// 连接数由后台转发任务增减，定时重绘刷新读数
+							ui.ctx()
+								.request_repaint_after(std::time::Duration::from_millis(500));
+						}
+					}
+
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						design::caption(
 							ui,
@@ -2651,6 +2692,29 @@ impl eframe::App for DaisyApp {
 			}
 			if cancelled {
 				self.pending_delete_group = None;
+			}
+		}
+
+		// ---- SSH 隧道弹窗 ----
+		if let Some(mut form) = self.tunnel_dialog.take()
+			&& let Some(tunnels) = self.sessions.active_ssh_tunnels()
+		{
+			let mut open = true;
+			if let Some(action) = views::tunnel_dialog::ui(ui.ctx(), &mut open, &mut form, &tunnels)
+			{
+				match action {
+					TunnelDialogAction::Create(spec) => match self.sessions.create_tunnel(spec) {
+						Ok(()) => open = false,
+						Err(error) => form.error = Some(error),
+					},
+					TunnelDialogAction::Stop(id) => {
+						self.sessions.stop_tunnel(id);
+					},
+				}
+				ui.ctx().request_repaint();
+			}
+			if open {
+				self.tunnel_dialog = Some(form);
 			}
 		}
 

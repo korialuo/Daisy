@@ -67,6 +67,8 @@ pub struct ServerState {
 	pub window_changes: Vec<(u32, u32)>,
 	/// 收到的 shell 请求次数。
 	pub shell_requests: usize,
+	/// 收到的 direct-tcpip 转发请求：`(目标主机, 目标端口)`。
+	pub direct_tcpip_requests: Vec<(String, u32)>,
 	/// 当前尺寸，`size` 命令据此作答。
 	pub size: (u32, u32),
 }
@@ -140,6 +142,7 @@ impl TestServerHandle {
 			pty_requests: guard.pty_requests.clone(),
 			window_changes: guard.window_changes.clone(),
 			shell_requests: guard.shell_requests,
+			direct_tcpip_requests: guard.direct_tcpip_requests.clone(),
 			size: guard.size,
 		}
 	}
@@ -373,6 +376,44 @@ impl russh::server::Handler for TestSession {
 		_session: &mut Session,
 	) -> Result<(), Self::Error> {
 		reply.accept().await;
+		Ok(())
+	}
+
+	/// direct-tcpip（本地端口转发）：像真实 sshd 一样连到请求的远端目标并双向转发。
+	///
+	/// 目标连不上时接受后直接丢弃通道——客户端会看到通道立即结束，本地连接随之关闭；
+	/// 这与真实 OpenSSH 的「目标不可达」表现（连接建立后远端关闭）一致到足够测试。
+	async fn channel_open_direct_tcpip(
+		&mut self,
+		channel: Channel<Msg>,
+		host_to_connect: &str,
+		port_to_connect: u32,
+		_originator_address: &str,
+		_originator_port: u32,
+		reply: russh::server::ChannelOpenHandle,
+		_session: &mut Session,
+	) -> Result<(), Self::Error> {
+		let target_host = host_to_connect.to_string();
+		self.record(|state| {
+			state
+				.direct_tcpip_requests
+				.push((target_host.clone(), port_to_connect));
+		});
+		let target_port = u16::try_from(port_to_connect).unwrap_or(0);
+
+		reply.accept().await;
+
+		tokio::spawn(async move {
+			let Ok(mut tcp) =
+				tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await
+			else {
+				// 连不上目标：通道在这里 drop，客户端本地连接随之结束
+				return;
+			};
+			let mut stream = channel.into_stream();
+			let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+		});
+
 		Ok(())
 	}
 

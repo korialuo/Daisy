@@ -556,6 +556,14 @@ impl SessionManager {
 				},
 			}
 		}
+
+		// 所有标签页都同步一次 SSH 隧道状态：非活动标签页的会话断开时
+		// 也要及时停止监听并释放本地端口。
+		for tab in &mut self.tabs {
+			if let TabState::Live(TabContent::Terminal(view)) = &mut tab.state {
+				view.sync_ssh_tunnels();
+			}
+		}
 	}
 
 	/// 画标签页栏（放顶部面板）。末尾带「+ 本地终端」。
@@ -832,6 +840,41 @@ impl SessionManager {
 		}
 	}
 
+	/// 当前活动 SSH 标签页的隧道快照。
+	///
+	/// `None` 表示当前标签页不是可用的 SSH 会话（本地终端、RDP、连接中或已断开）——
+	/// 状态栏据此决定是否显示隧道信息与「新建隧道」按钮。
+	#[must_use]
+	pub fn active_ssh_tunnels(&self) -> Option<Vec<crate::ssh_tunnel::TunnelInfo>> {
+		match self.tabs.get(self.active).map(|tab| &tab.state) {
+			Some(TabState::Live(TabContent::Terminal(view))) => view.ssh_tunnel_snapshot(),
+			_ => None,
+		}
+	}
+
+	/// 在当前活动 SSH 标签页上新建一条本地端口转发。
+	///
+	/// 绑定错误（端口被占用等）立即返回给弹窗显示。
+	pub fn create_tunnel(&mut self, spec: daisy_ssh::LocalForwardSpec) -> Result<(), String> {
+		let runtime = self.connector.runtime_handle();
+		let Some(tab) = self.tabs.get_mut(self.active) else {
+			return Err("没有可用的 SSH 会话".to_string());
+		};
+		match &mut tab.state {
+			TabState::Live(TabContent::Terminal(view)) => view.start_tunnel(&runtime, spec),
+			_ => Err("当前标签页不是 SSH 会话".to_string()),
+		}
+	}
+
+	/// 停止当前活动 SSH 标签页上的一条隧道。
+	pub fn stop_tunnel(&mut self, id: u64) {
+		if let Some(TabState::Live(TabContent::Terminal(view))) =
+			self.tabs.get_mut(self.active).map(|tab| &mut tab.state)
+		{
+			view.stop_tunnel(id);
+		}
+	}
+
 	/// 连接成功的收尾：建视图、记主机密钥。
 	fn on_connected(
 		&mut self,
@@ -879,9 +922,11 @@ impl SessionManager {
 			return;
 		};
 
+		let session = conn.session();
 		let metrics = conn.metrics;
 		match TerminalView::attach(ctx, Box::new(conn.shell), &tab.title, scrollback) {
 			Ok(mut view) => {
+				view.set_ssh_session(session);
 				view.set_ssh_metrics(metrics);
 				view.apply_appearance(ctx, palette, font_size);
 				tab.title = view.title().to_owned();

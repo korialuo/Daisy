@@ -21,10 +21,9 @@ use tokio::runtime::Runtime;
 
 /// 一条已建立的 SSH 连接。
 ///
-/// `_session` **必须留着**：它持有 russh 的 `Handle`，drop 掉会直接断连。
-/// 下划线前缀只为消除「从未读取」警告，不代表可以删。
+/// `session` **必须留着**：它持有 russh 的 `Handle`，drop 掉会直接断连。
 pub struct SshConnection {
-	_session: Arc<SshSession>,
+	session: Arc<SshSession>,
 	/// 远端 shell 通道，实现 `daisy_term::SessionLink`。
 	pub shell: RemoteShell,
 	/// 远端 CPU / 内存 / 网卡吞吐监控。
@@ -32,16 +31,25 @@ pub struct SshConnection {
 }
 
 impl SshConnection {
+	/// 当前 SSH 会话的引用。
+	///
+	/// 终端标签页会保存一份（隧道也要用它开 `direct-tcpip` 通道），
+	/// 这样会话的生命周期不再隐含地依赖资源监控任务。
+	#[must_use]
+	pub fn session(&self) -> Arc<SshSession> {
+		Arc::clone(&self.session)
+	}
+
 	/// 主机密钥核对结论。首次连上的主机是 [`HostKeyVerdict::Unknown`]。
 	#[must_use]
 	pub fn host_key_verdict(&self) -> daisy_ssh::HostKeyVerdict {
-		self._session.host_key_verdict()
+		self.session.host_key_verdict()
 	}
 
 	/// 观测到的主机密钥（算法名 + 指纹 + base64）。
 	#[must_use]
 	pub fn host_key(&self) -> &daisy_ssh::HostKeyInfo {
-		self._session.host_key()
+		self.session.host_key()
 	}
 }
 
@@ -104,11 +112,11 @@ pub struct ProbeOutcome {
 }
 
 impl Connector {
-	/// 创建连接器。runtime 只用 1 个工作线程——连接是偶发操作，
-	/// 会话建立后的字节搬运由 `RemoteShell` 自己的任务负责，不占这里的线程。
+	/// 创建连接器。连接建立、SSH 通道搬运与隧道转发都跑在这个 runtime 上；
+	/// 给 2 个工作线程，避免一条大流量隧道拖住其它会话的交互。
 	pub fn new() -> Self {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
-			.worker_threads(1)
+			.worker_threads(2)
 			.thread_name("daisy-connect")
 			.enable_all()
 			.build()
@@ -119,6 +127,12 @@ impl Connector {
 			inbox,
 			outbox,
 		}
+	}
+
+	/// 后台任务使用的 tokio runtime 句柄（SSH 隧道借它启动转发任务）。
+	#[must_use]
+	pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+		self.runtime.handle().clone()
 	}
 
 	/// 发起一次连接。立即返回，结果经 [`Connector::poll`] 取。
@@ -264,7 +278,7 @@ async fn establish(params: SshParams, cols: u16, rows: u16) -> daisy_ssh::Result
 	let session = Arc::new(session);
 	let metrics = daisy_ssh::metrics::spawn(Arc::clone(&session));
 	Ok(SshConnection {
-		_session: session,
+		session,
 		shell,
 		metrics,
 	})
@@ -285,7 +299,7 @@ async fn establish_via_jump(
 	let session = Arc::new(session);
 	let metrics = daisy_ssh::metrics::spawn(Arc::clone(&session));
 	Ok(SshConnection {
-		_session: session,
+		session,
 		shell,
 		metrics,
 	})

@@ -22,16 +22,23 @@ use daisy_net::{BoxStream, Dialer, NetError, TargetAddr};
 use crate::error::{Result, SshError};
 use crate::session::SshSession;
 
-/// 把 russh 的 `ChannelStream` 包一层。
+/// 把 russh 的 `ChannelStream` 包一层，供跳板机与 SSH 隧道共用。
 ///
 /// 不能直接 `impl AsyncStream for russh::ChannelStream`——孤儿规则禁止在
 /// 本 crate 为外部类型实现外部 trait。newtype 是标准解法。
 ///
 /// [`AsyncStream`] 有空白实现（`T: AsyncRead + AsyncWrite + Unpin + Send`），
-/// 因此只要下面转发好 `AsyncRead` / `AsyncWrite`，`JumpStream` 就自动满足。
-struct JumpStream(russh::ChannelStream<russh::client::Msg>);
+/// 因此只要下面转发好 `AsyncRead` / `AsyncWrite`，`SshChannelStream` 就自动满足。
+pub(crate) struct SshChannelStream(russh::ChannelStream<russh::client::Msg>);
 
-impl tokio::io::AsyncRead for JumpStream {
+impl SshChannelStream {
+	/// 包住一条 `ChannelStream`。
+	pub(crate) fn new(inner: russh::ChannelStream<russh::client::Msg>) -> Self {
+		Self(inner)
+	}
+}
+
+impl tokio::io::AsyncRead for SshChannelStream {
 	fn poll_read(
 		mut self: Pin<&mut Self>,
 		cx: &mut std::task::Context<'_>,
@@ -41,7 +48,7 @@ impl tokio::io::AsyncRead for JumpStream {
 	}
 }
 
-impl tokio::io::AsyncWrite for JumpStream {
+impl tokio::io::AsyncWrite for SshChannelStream {
 	fn poll_write(
 		mut self: Pin<&mut Self>,
 		cx: &mut std::task::Context<'_>,
@@ -109,7 +116,7 @@ impl Dialer for JumpDialer {
 					))
 				})?;
 
-			let stream = JumpStream(channel.into_stream());
+			let stream = SshChannelStream::new(channel.into_stream());
 			Ok(Box::new(stream) as BoxStream)
 		})
 	}

@@ -195,6 +195,10 @@ pub struct TerminalView {
 	zmodem_status: Option<String>,
 	/// SSH 远端资源监控；本地终端没有。
 	ssh_metrics: Option<daisy_ssh::metrics::MetricsWatch>,
+	/// 当前原始 SSH 会话（本地终端没有）。隧道要凭它开 `direct-tcpip` 通道。
+	ssh_session: Option<Arc<daisy_ssh::SshSession>>,
+	/// 本标签页上的 SSH 本地端口转发（仅 SSH 会话使用）。
+	tunnels: crate::ssh_tunnel::SshTunnelSet,
 }
 
 impl TerminalView {
@@ -226,6 +230,8 @@ impl TerminalView {
 			zmodem_active: false,
 			zmodem_status: None,
 			ssh_metrics: None,
+			ssh_session: None,
+			tunnels: crate::ssh_tunnel::SshTunnelSet::default(),
 		})
 	}
 
@@ -285,12 +291,71 @@ impl TerminalView {
 			zmodem_active: false,
 			zmodem_status: None,
 			ssh_metrics: None,
+			ssh_session: None,
+			tunnels: crate::ssh_tunnel::SshTunnelSet::default(),
 		})
 	}
 
 	/// 接上 SSH 会话的资源监控。
 	pub fn set_ssh_metrics(&mut self, metrics: daisy_ssh::metrics::MetricsWatch) {
 		self.ssh_metrics = Some(metrics);
+	}
+
+	/// 保存原始 SSH 会话引用，供隧道开通道与保活。
+	///
+	/// 与 `set_ssh_metrics` 分开：监控是可选的，会话引用决定「这个标签页是不是
+	/// SSH 会话」（决定状态栏是否出现隧道入口与「新建隧道」按钮）。
+	pub fn set_ssh_session(&mut self, session: Arc<daisy_ssh::SshSession>) {
+		self.ssh_session = Some(session);
+	}
+
+	/// 当前标签页是否为已连接的 SSH 会话；是则返回隧道快照（可能为空）。
+	///
+	/// 本地终端返回 `None`，RDP 标签页也不会走到这里。
+	#[must_use]
+	pub fn ssh_tunnel_snapshot(&self) -> Option<Vec<crate::ssh_tunnel::TunnelInfo>> {
+		let session = self.ssh_session.as_ref()?;
+		if self.is_disconnected() || session.is_closed() {
+			return None;
+		}
+		Some(self.tunnels.snapshot())
+	}
+
+	/// 在当前 SSH 会话上新建一条本地转发。
+	pub fn start_tunnel(
+		&mut self,
+		runtime: &tokio::runtime::Handle,
+		spec: daisy_ssh::LocalForwardSpec,
+	) -> Result<(), String> {
+		let Some(session) = self.ssh_session.as_ref() else {
+			return Err("当前标签页不是 SSH 会话".to_string());
+		};
+		if self.is_disconnected() || session.is_closed() {
+			return Err("SSH 会话已断开".to_string());
+		}
+		self.tunnels.start_on(runtime, Arc::clone(session), spec)
+	}
+
+	/// 停止本标签页的指定隧道。
+	pub fn stop_tunnel(&mut self, id: u64) {
+		self.tunnels.stop(id);
+	}
+
+	/// 每帧清理：会话断开后停止并隐藏隧道；去掉已自行关闭的条目。
+	///
+	/// 由会话管理器对**所有**标签页调用——非活动标签页的隧道也要在会话断开时
+	/// 及时释放本地端口。
+	pub fn sync_ssh_tunnels(&mut self) {
+		let session_closed = self
+			.ssh_session
+			.as_ref()
+			.is_some_and(|session| session.is_closed());
+		if self.is_disconnected() || session_closed {
+			self.tunnels.stop_all();
+			self.ssh_session = None;
+		} else {
+			self.tunnels.prune_closed();
+		}
 	}
 
 	/// 当前 SSH 会话的资源快照；断开后不再返回旧数据。
@@ -318,6 +383,10 @@ impl TerminalView {
 	/// 结束会话。让对端收到关闭，而不是只看到连接断开。
 	pub fn close(&mut self) -> Result<bool> {
 		let killed = self.session.kill()?;
+		// 先停隧道再释放会话引用：隧道持有同一会话的 Arc，
+		// 不先停掉的话连接不会随标签页关闭而断开。
+		self.tunnels.stop_all();
+		self.ssh_session = None;
 		// 断开后释放监控任务与它持有的 SSH 会话引用
 		self.ssh_metrics = None;
 		Ok(killed)
@@ -380,6 +449,8 @@ impl TerminalView {
 		// 标题（一 `cd` 就变），标签页要的是数据库里配的服务器名，不是远端路径。
 		let update = self.session.pump();
 		if update.exited.is_some() || self.session.is_exited() {
+			self.tunnels.stop_all();
+			self.ssh_session = None;
 			self.ssh_metrics = None;
 			self.write_ended_notice();
 		}

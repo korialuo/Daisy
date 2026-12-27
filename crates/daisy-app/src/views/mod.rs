@@ -12,6 +12,7 @@ pub mod rdp_view;
 pub mod settings;
 pub mod sftp_view;
 pub mod toast;
+pub mod tunnel_dialog;
 
 /// 表单行标签的宽度。
 ///

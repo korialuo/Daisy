@@ -146,6 +146,12 @@ pub enum SshError {
 	#[error("SSH 通道错误：{0}")]
 	Channel(String),
 
+	/// 本地端口转发（SSH 隧道）错误。
+	///
+	/// 文案面向用户：可能是本机端口被占用 / 无权限，也可能是远端拒绝转发。
+	#[error("{0}")]
+	Tunnel(String),
+
 	/// 文件传输层错误（SFTP）。
 	///
 	/// 与 [`Self::Channel`] 分开：文件操作的失败绝大多数是**远端文件系统**的事
