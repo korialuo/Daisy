@@ -81,7 +81,12 @@ const SCALE_MODES: [(ScaleMode, &str); 4] = [
 	(ScaleMode::Custom, "自定义"),
 ];
 
-/// 「跟随窗口」的目标分辨率 = 可用区域的**逻辑点**尺寸。
+/// 自动适应本机 DPI 的目标分辨率 = 可用区域的**逻辑点**尺寸。
+///
+/// MobaXterm 式自动适应：远端按逻辑尺寸渲染（物理像素 ÷ 本机 DPI 缩放），
+/// 本机按画布 DPI 放大铺满。例如 2x Retina 上物理 1920×1080 的窗口，
+/// 可用区域是 960×540 逻辑点，就请求远端 960×540，再由本机放大 2 倍；
+/// 远端文字看起来和本地 UI 一样大，而不是在 Retina 上缩成一半。
 ///
 /// 结果夹在 disp 允许的范围内，并**向下取偶数**——奇数宽高在某些
 /// 服务端上会算出一半像素的偏移，画面整体错半列。
@@ -104,10 +109,11 @@ fn follow_target(avail: egui::Vec2) -> (u32, u32) {
 
 /// 把「界面想要的目标尺寸」换算成**发给远端的尺寸**。
 ///
-/// 「缩放」下拉是内容放大倍数：150% 表示「远端渲染出来的东西在本机显示时
-/// 放大 1.5 倍」，因此远端桌面要**缩小**到 1/1.5，绘制层再放大铺满画布。
-/// 远端（Windows Server）不兑现 disp/GCC 里的 DPI 字段，这是唯一能让字号
-/// 真的变大的通道；100% 时原样返回，完全向后兼容。
+/// 「放大」折算远端分辨率的模式（适应窗口 / 铺满）：150% 表示「远端渲染出来的
+/// 东西在本机显示时放大 1.5 倍」，因此远端桌面要**缩小**到 1/1.5，绘制层再放大
+/// 铺满画布。远端（Windows Server）不兑现 disp/GCC 里的 DPI 字段，这是让字号
+/// 真的变大、同时整屏仍可见的通道；100% 时原样返回，完全向后兼容。
+/// 原始大小 / 自定义不调用这里的除法，见 [`remote_zoom_percent`]。
 fn scaled_size(size: (u32, u32), scale_percent: u32) -> (u32, u32) {
 	let scale = scale_percent.max(100) as f32 / 100.0;
 	let convert = |value: u32| {
@@ -115,6 +121,20 @@ fn scaled_size(size: (u32, u32), scale_percent: u32) -> (u32, u32) {
 		px.clamp(RESOLUTION_MIN, RESOLUTION_MAX) & !1
 	};
 	(convert(size.0), convert(size.1))
+}
+
+/// 「放大」是否折算成远端渲染分辨率。
+///
+/// - 适应窗口 / 铺满：画面要铺在窗口里，靠「远端按 1/倍数 渲染、本机放大铺满」
+///   实现内容放大，像素尺寸由窗口决定。
+/// - 原始大小 / 自定义：按像素基准显示，分辨率就是实际的远端分辨率；
+///   放大只作用于本机绘制尺寸，否则 500% 时会把远端缩成 384×216，
+///   画面反而和 100% 一样大（甚至更小）。
+fn remote_zoom_percent(mode: ScaleMode, dpi: u32) -> u32 {
+	match mode {
+		ScaleMode::Fit | ScaleMode::Fill => dpi.max(100),
+		ScaleMode::Actual | ScaleMode::Custom => 100,
+	}
 }
 
 /// [`scaled_size`] 的逆运算：把远端实际尺寸还原成「界面上的目标尺寸」。
@@ -136,21 +156,23 @@ fn full_uv() -> egui::Rect {
 }
 
 /// 远端分辨率预设（S8-64）。顺序即下拉里的顺序。
-const RESOLUTION_PRESETS: [((u32, u32), &str); 6] = [
-	((1024, 768), "1024×768"),
-	((1280, 720), "1280×720"),
-	((1280, 800), "1280×800"),
-	((1600, 900), "1600×900"),
-	((1920, 1080), "1920×1080"),
-	((2560, 1440), "2560×1440"),
+/// 第三项是屏幕宽高比标签，显示在下拉项右侧。
+const RESOLUTION_PRESETS: [((u32, u32), &str, &str); 7] = [
+	((1024, 768), "1024×768", "4:3"),
+	((1280, 720), "1280×720", "16:9"),
+	((1280, 800), "1280×800", "16:10"),
+	((1600, 900), "1600×900", "16:9"),
+	((1920, 1080), "1920×1080", "16:9"),
+	((2560, 1440), "2560×1440", "16:9"),
+	((3840, 2160), "3840×2160", "16:9"),
 ];
 
-/// 分辨率下拉弹层的高度：「跟随窗口 + 6 个预设 + 分隔线 + 自定义」共 8 行，
+/// 分辨率下拉弹层的高度：「跟随窗口 + 7 个预设 + 分隔线 + 自定义」共 9 行，
 /// 一屏放全，末行不该被裁进内部滚动区（半行最难点中）。
-/// 与设置页字体下拉同理，高度只走 [`egui::ComboBox::height`]——
-/// 在 `show_ui` 里 `set_max_height` 会和它的滚动区打架。留了余量，
+/// 与设置页字体下拉同理，高度只走 [`design::select_pill`] 的 `menu_height`——
+/// 在菜单内容里 `set_max_height` 会和它的滚动区打架。留了余量，
 /// 内容不足时只是底部多一小段空白。
-const RESOLUTION_MENU_HEIGHT: f32 = 296.0;
+const RESOLUTION_MENU_HEIGHT: f32 = 324.0;
 
 /// 分辨率防抖窗口。
 ///
@@ -195,7 +217,7 @@ impl Resolution {
 			// 初始尺寸通常就是连接的 1024×768，尽量落在预设上
 			preset: RESOLUTION_PRESETS
 				.iter()
-				.map(|(size, _)| *size)
+				.map(|(size, _, _)| *size)
 				.find(|size| *size == initial),
 			custom: initial,
 			follow: false,
@@ -211,7 +233,7 @@ impl Resolution {
 	fn sync_to(&mut self, size: (u32, u32)) {
 		self.preset = RESOLUTION_PRESETS
 			.iter()
-			.map(|(preset, _)| *preset)
+			.map(|(preset, _, _)| *preset)
 			.find(|preset| *preset == size);
 		self.custom = size;
 		self.last_sent = Some(size);
@@ -261,7 +283,7 @@ impl Resolution {
 				state.custom = (width, height);
 				state.preset = RESOLUTION_PRESETS
 					.iter()
-					.map(|(size, _)| *size)
+					.map(|(size, _, _)| *size)
 					.find(|size| *size == (width, height));
 			},
 		}
@@ -327,14 +349,19 @@ struct ScaleGeometry {
 /// **两种比例的基准不同，这是刻意的**：
 ///
 /// - 适应窗口 / 铺满：相对**可用区域**（逻辑点）——用户想的是「填满窗口」；
+///   内容放大倍数已经在远端请求尺寸上折算过（Fit/Fill 仍缩小远端分辨率），
+///   这里只负责把远端画面填满窗口，不再重复乘。
 /// - 原始大小 / 自定义：相对**设备像素**（要除以 `pixels_per_point`）——
 ///   「原始大小」的定义就是远端 1 像素 = 屏幕 1 像素，在 Retina 上不除掉倍率
-///   就会被放大两倍、发糊。
+///   就会被放大两倍、发糊。这两种模式保持所选分辨率为实际远端分辨率，
+///   `content_zoom` 直接乘进本机显示比例（例如 1920×1080 + 500% 在自定义
+///   100% 下显示成 4800×2700 逻辑点，超出窗口给滚动条）。
 ///
 /// 两种基准在 `pixels_per_point == 1` 时完全一致，所以普通屏上看不出差别。
 fn scale_geometry(
 	mode: ScaleMode,
 	factor: f32,
+	content_zoom: f32,
 	frame: egui::Vec2,
 	avail: egui::Vec2,
 	pixels_per_point: f32,
@@ -354,11 +381,16 @@ fn scale_geometry(
 		1.0
 	};
 
+	let content_zoom = if content_zoom.is_finite() && content_zoom > 0.0 {
+		content_zoom
+	} else {
+		1.0
+	};
 	let scale = match mode {
 		ScaleMode::Fit => (avail.x / frame.x).min(avail.y / frame.y),
 		ScaleMode::Fill => (avail.x / frame.x).max(avail.y / frame.y),
-		ScaleMode::Actual => 1.0 / ppp,
-		ScaleMode::Custom => factor / ppp,
+		ScaleMode::Actual => content_zoom / ppp,
+		ScaleMode::Custom => factor * content_zoom / ppp,
 	};
 	let size = frame * scale;
 	let too_big = size.x > avail.x || size.y > avail.y;
@@ -799,9 +831,9 @@ pub struct RdpView {
 	reported_resolution: daisy_core::model::Resolution,
 	/// 内容放大倍数（百分比）。默认 100% = 原样。
 	///
-	/// 在**本机**兑现：远端按 1/倍数 渲染，绘制层放大铺满画布
-	/// （远端 Windows Server 不兑现 disp/GCC 的 DPI 字段，见
-	/// `scaled_size` 的说明）。
+	/// - 适应窗口 / 铺满：远端按 1/倍数 渲染，绘制层放大铺满画布
+	///   （远端 Windows Server 不兑现 disp/GCC 的 DPI 字段，见 `scaled_size`）；
+	/// - 原始大小 / 自定义：保持所选远端分辨率，绘制层直接按倍数放大画面。
 	dpi: u32,
 	/// 上次已落库的 DPI 值——变化检测的基准（与 `reported_resolution` 同理）。
 	reported_dpi: u32,
@@ -1128,7 +1160,10 @@ impl RdpView {
 		let resolution = display.resolution;
 		// 建连尺寸同样按倍数缩小：否则首帧是「100% 大小」的桌面，
 		// disp 收口后才变成本意尺寸——用户会看到画面先小后大跳一次。
-		let start = scaled_size((params.width, params.height), dpi);
+		let start = scaled_size(
+			(params.width, params.height),
+			remote_zoom_percent(scale.mode, dpi),
+		);
 		let mut params = params;
 		params.width = start.0;
 		params.height = start.1;
@@ -1335,8 +1370,7 @@ impl RdpView {
 			// （Spinner 自己也会要帧，但不该指望控件内部实现）
 			ui.ctx().request_repaint_after(repaint_interval());
 		} else {
-			self.scale_toolbar(ui);
-			self.resolution_toolbar(ui);
+			self.toolbar(ui);
 			self.clipboard_banner(ui);
 			self.smoke_detach();
 			// 「跟随窗口」每帧按最新可用区域重算；防抖把拖动期间的
@@ -1603,7 +1637,10 @@ impl RdpView {
 			daisy_core::model::Resolution::Fixed { width, height }
 			| daisy_core::model::Resolution::FitWindowAt { width, height } => {
 				// 记录里存的是「界面目标」，建连要按当前倍数缩
-				let start = scaled_size((width, height), self.dpi);
+				let start = scaled_size(
+					(width, height),
+					remote_zoom_percent(self.scale.mode, self.dpi),
+				);
 				self.params.width = start.0;
 				self.params.height = start.1;
 			},
@@ -1636,91 +1673,100 @@ impl RdpView {
 		self.pushed_file_paths = None;
 	}
 
-	/// 缩放工具栏。改动先落到本视图（立刻有视觉反馈），再上报给应用层落库。
-	fn scale_toolbar(&mut self, ui: &mut egui::Ui) {
-		let mut changed = false;
+	/// 画面工具栏（单行）：画面缩放方式、远端分辨率、内容放大倍数与独立窗口。
+	///
+	/// 缩放方式改动先落到本视图（立刻有视觉反馈），再上报给应用层落库；
+	/// 分辨率 / DPI 在末尾统一比较「上次上报过的值」落库。
+	///
+	/// **显示通道没就绪时分辨率相关控件置灰**，并在后面写明原因——否则
+	/// 用户点下去只会得到「没反应」，而真正的原因（服务端不支持 disp）
+	/// 藏在日志里。
+	fn toolbar(&mut self, ui: &mut egui::Ui) {
+		let ready = self.resolution.ready;
+		let mut scale_changed = false;
+
 		ui.horizontal(|ui| {
-			ui.spacing_mut().item_spacing.x = 2.0;
-			ui.weak("缩放");
-			ui.add_space(6.0);
-			for (mode, label) in SCALE_MODES {
-				let selected = self.scale.mode == mode;
-				let response = design::chip(ui, label, selected);
-				// 点了当前档不算改动——否则每帧都会去写库
-				if response.clicked() && !selected {
-					self.scale.mode = mode;
-					changed = true;
-				}
-			}
+			ui.spacing_mut().item_spacing.x = design::GAP_XS;
+
+			// ---- 画面缩放方式 ----
+			// 用下拉替代原来并排的四个胶囊：节省一大截宽度，整条工具栏
+			// 才能和分辨率 / 放大倍数放进同一行。
+			let mode_label = SCALE_MODES
+				.iter()
+				.find(|(mode, _)| *mode == self.scale.mode)
+				.map_or("适应窗口", |(_, label)| *label);
+			design::select_pill(
+				ui,
+				"rdp-scale-mode",
+				mode_label,
+				design::SELECT_MENU_WIDTH,
+				RESOLUTION_MENU_HEIGHT,
+				|ui| {
+					ui.spacing_mut().item_spacing.y = 2.0;
+					for (mode, label) in SCALE_MODES {
+						let selected = self.scale.mode == mode;
+						// 点了当前档不算改动——否则每帧都会去写库
+						if design::menu_option(ui, label, None, selected).clicked() && !selected {
+							let before = remote_zoom_percent(self.scale.mode, self.dpi);
+							self.scale.mode = mode;
+							scale_changed = true;
+							// 适应窗口/铺满 ↔ 原始大小/自定义 会改变「放大」是否折算
+							// 远端分辨率，重新发一次当前分辨率目标
+							if remote_zoom_percent(self.scale.mode, self.dpi) != before {
+								self.resolution.last_sent = None;
+								if self.resolution.follow {
+									self.queue_follow_resize();
+								} else {
+									let target =
+										self.resolution.preset.unwrap_or(self.resolution.custom);
+									self.resolution.want(target);
+								}
+							}
+						}
+					}
+				},
+			);
 
 			if self.scale.mode == ScaleMode::Custom {
-				ui.add_space(6.0);
-				let mut factor = self.scale.factor;
+				ui.add_space(design::GAP_XS);
+				// 模型里 `factor` 是倍率（0.25–4.0 = 25%–400%），
+				// 界面按百分比展示，别把 1.5 显示成「1.50 %」。
+				let mut percent = self.scale.factor * 100.0;
 				// egui 0.36 的 Slider 没有 `width`，宽度由 `spacing.slider_width` 决定
 				let response = ui.add(
-					egui::Slider::new(&mut factor, MIN_SCALE_FACTOR..=MAX_SCALE_FACTOR)
-						.suffix(" %"),
+					egui::Slider::new(
+						&mut percent,
+						MIN_SCALE_FACTOR * 100.0..=MAX_SCALE_FACTOR * 100.0,
+					)
+					.suffix("%")
+					.integer(),
 				);
 				if response.changed() {
-					self.scale.factor = factor;
+					self.scale.factor = percent / 100.0;
 					// 拖动过程每一帧都是 changed；只在松手时落库，
 					// 否则加密库写入会被每秒几十次
-					changed = response.drag_stopped();
+					scale_changed = response.drag_stopped();
 				}
 			}
 
-			// 独立窗口 / 全屏：与「画面怎么显示」同类，放在这一行末尾
-			ui.add_space(design::GAP_MD);
-			let detach_label = if self.detached {
-				"收回标签页"
-			} else {
-				"独立窗口"
-			};
-			if design::chip(ui, detach_label, self.detached).clicked() {
-				if self.detached {
-					self.detach_back();
-				} else {
-					self.detached = true;
-				}
-			}
-			if self.detached {
-				let fullscreen_label = if self.detached_fullscreen {
-					"退出全屏"
-				} else {
-					"全屏"
-				};
-				if design::chip(ui, fullscreen_label, self.detached_fullscreen).clicked() {
-					self.detached_fullscreen = !self.detached_fullscreen;
-				}
-			}
-		});
+			ui.add_space(design::GAP_SM);
+			design::toolbar_divider(ui);
+			ui.add_space(design::GAP_SM);
 
-		if changed {
-			tracing::info!(
-				"缩放改为 {:?}（{:.0}%）",
-				self.scale.mode,
-				self.scale.factor * 100.0
-			);
-			self.pending = Some(RdpAction::ScaleChanged {
-				host_id: self.host_id,
-				scale: self.scale,
-			});
-		}
-	}
-
-	/// 分辨率工具栏（S8-64）：预设下拉 + 自定义宽高 + 跟随窗口。
-	///
-	/// **通道没就绪时整行置灰**，并在右侧写明原因——否则用户点下去
-	/// 只会得到「没反应」，而真正的原因（服务端不支持 disp）藏在日志里。
-	fn resolution_toolbar(&mut self, ui: &mut egui::Ui) {
-		let ready = self.resolution.ready;
-		ui.horizontal(|ui| {
-			ui.weak("分辨率");
+			// ---- 远端分辨率 ----
+			let custom_resolution = !self.resolution.follow && self.resolution.preset.is_none();
+			// 自定义档会在后面露出宽高输入框，这时省掉标签给输入框腾位置
+			if !custom_resolution {
+				design::toolbar_label(ui, "分辨率").on_hover_text(
+					"自动（适应本机 DPI）：按窗口逻辑尺寸（物理像素 ÷ 本机 DPI 缩放）请求远端分辨率，再放大铺满窗口",
+				);
+				ui.add_space(design::GAP_XS);
+			}
 			ui.add_enabled_ui(ready, |ui| {
-				// 跟随窗口优先：选中它时下拉显示「跟随窗口」，预设保持不动，
-				// 用户切回来还是原来那档
+				// 自动 DPI 优先：选中它时按窗口逻辑尺寸自动算远端分辨率，
+				// 预设保持不动，用户切回来还是原来那档
 				let label = if self.resolution.follow {
-					"跟随窗口".to_string()
+					"自动 DPI".to_string()
 				} else {
 					match self.resolution.preset {
 						Some((width, height)) => format!("{width}×{height}"),
@@ -1729,13 +1775,20 @@ impl RdpView {
 						},
 					}
 				};
-				egui::ComboBox::from_id_salt("rdp-resolution")
-					.selected_text(label)
-					// 8 行一屏放全：末行被裁一半时最难选中
-					.height(RESOLUTION_MENU_HEIGHT)
-					.show_ui(ui, |ui| {
+				design::select_pill(
+					ui,
+					"rdp-resolution",
+					&label,
+					design::SELECT_MENU_WIDE_WIDTH,
+					RESOLUTION_MENU_HEIGHT,
+					|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
-						let follow = ui.selectable_label(self.resolution.follow, "跟随窗口");
+						let follow = design::menu_option(
+							ui,
+							"自动（适应本机 DPI）",
+							None,
+							self.resolution.follow,
+						);
 						if follow.clicked() && !self.resolution.follow {
 							self.resolution.follow = true;
 							self.resolution.preset = None;
@@ -1743,10 +1796,10 @@ impl RdpView {
 							// 立刻算一次，不用等下一帧的可用区域
 							self.queue_follow_resize();
 						}
-						for (size, name) in RESOLUTION_PRESETS {
+						for (size, name, ratio) in RESOLUTION_PRESETS {
 							let selected =
 								!self.resolution.follow && self.resolution.preset == Some(size);
-							if ui.selectable_label(selected, name).clicked() {
+							if design::menu_option(ui, name, Some(ratio), selected).clicked() {
 								self.resolution.follow = false;
 								self.resolution.preset = Some(size);
 								self.resolution.error = None;
@@ -1756,46 +1809,18 @@ impl RdpView {
 						ui.separator();
 						let custom_selected =
 							!self.resolution.follow && self.resolution.preset.is_none();
-						if ui.selectable_label(custom_selected, "自定义").clicked() {
+						if design::menu_option(ui, "自定义", None, custom_selected).clicked() {
 							self.resolution.follow = false;
 							self.resolution.preset = None;
 							self.resolution.error = None;
 							self.resolution.want(self.resolution.custom);
 						}
-					});
-
-				ui.weak("缩放")
-					.on_hover_text("内容放大倍数：远端按 1/倍数 渲染，本机放大显示（100% 为原样）");
-				let dpi_label = format!("{}%", self.dpi);
-				egui::ComboBox::from_id_salt("rdp-dpi")
-					.selected_text(dpi_label)
-					// 12 档一屏放不全就让它滚，避免把工具栏顶高
-					.height(RESOLUTION_MENU_HEIGHT)
-					.show_ui(ui, |ui| {
-						ui.spacing_mut().item_spacing.y = 2.0;
-						for value in DPI_OPTIONS {
-							if ui
-								.selectable_label(self.dpi == value, format!("{value}%"))
-								.clicked() && self.dpi != value
-							{
-								self.dpi = value;
-								// 倍数一变就得重算请求尺寸：清掉 last_sent，
-								// 否则 `want` 会把它当成「同一个尺寸的重复请求」。
-								self.resolution.last_sent = None;
-								if self.resolution.follow {
-									self.queue_follow_resize();
-								} else {
-									let target =
-										self.resolution.preset.unwrap_or(self.resolution.custom);
-									self.resolution.want(target);
-								}
-								self.notify(format!("已放大到 {value}%"), false);
-							}
-						}
-					});
+					},
+				);
 
 				// 自定义档才露数字框，省得工具栏永远占着一块
-				if !self.resolution.follow && self.resolution.preset.is_none() {
+				if custom_resolution {
+					ui.add_space(design::GAP_XS);
 					let mut width = self.resolution.custom.0;
 					let mut height = self.resolution.custom.1;
 					let range = RESOLUTION_MIN..=RESOLUTION_MAX;
@@ -1818,16 +1843,113 @@ impl RdpView {
 				}
 			});
 
+			// ---- 内容放大倍数 ----
+			ui.add_space(design::GAP_SM);
+			design::toolbar_label(ui, "放大").on_hover_text(
+				"内容放大倍数：适应窗口/铺满时远端按 1/倍数 渲染后铺满窗口；\
+				 原始大小/自定义时保持远端分辨率，本机按倍数放大画面",
+			);
+			ui.add_space(design::GAP_XS);
+			ui.add_enabled_ui(ready, |ui| {
+				let dpi_label = format!("{}%", self.dpi);
+				design::select_pill(
+					ui,
+					"rdp-dpi",
+					&dpi_label,
+					design::SELECT_MENU_WIDTH,
+					RESOLUTION_MENU_HEIGHT,
+					|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
+						for value in DPI_OPTIONS {
+							let text = format!("{value}%");
+							if design::menu_option(ui, &text, None, self.dpi == value).clicked()
+								&& self.dpi != value
+							{
+								let before = remote_zoom_percent(self.scale.mode, self.dpi);
+								self.dpi = value;
+								let after = remote_zoom_percent(self.scale.mode, self.dpi);
+								// 只有「倍数折算远端分辨率」的模式才需要重发尺寸；
+								// 原始大小/自定义只改本机显示大小，远端分辨率不动。
+								if before != after {
+									self.resolution.last_sent = None;
+									if self.resolution.follow {
+										self.queue_follow_resize();
+									} else {
+										let target = self
+											.resolution
+											.preset
+											.unwrap_or(self.resolution.custom);
+										self.resolution.want(target);
+									}
+								}
+								self.notify(format!("已放大到 {value}%"), false);
+							}
+						}
+					},
+				);
+			});
+
 			match (&self.resolution.error, ready) {
 				(Some(reason), _) => {
-					ui.colored_label(egui::Color32::from_rgb(220, 90, 90), reason);
+					ui.add_space(design::GAP_SM);
+					let danger = design::tokens(ui.ctx()).danger;
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(reason.as_str())
+								.size(design::FONT_XS)
+								.color(danger),
+						)
+						.truncate(),
+					)
+					.on_hover_text(reason.as_str());
 				},
 				(None, false) => {
-					ui.weak("（等待服务端建立显示通道）");
+					ui.add_space(design::GAP_SM);
+					design::toolbar_label(ui, "等待显示通道")
+						.on_hover_text("等待服务端建立显示通道");
 				},
 				(None, true) => {},
 			}
+
+			// 独立窗口 / 全屏：靠右摆放，与左侧画面设置拉开距离
+			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				ui.spacing_mut().item_spacing.x = design::GAP_XS;
+				let detach_label = if self.detached {
+					"收回标签页"
+				} else {
+					"独立窗口"
+				};
+				if design::chip(ui, detach_label, self.detached).clicked() {
+					if self.detached {
+						self.detach_back();
+					} else {
+						self.detached = true;
+					}
+				}
+				if self.detached {
+					let fullscreen_label = if self.detached_fullscreen {
+						"退出全屏"
+					} else {
+						"全屏"
+					};
+					if design::chip(ui, fullscreen_label, self.detached_fullscreen).clicked() {
+						self.detached_fullscreen = !self.detached_fullscreen;
+					}
+				}
+			});
 		});
+
+		if scale_changed {
+			tracing::info!(
+				"缩放改为 {:?}（{:.0}%）",
+				self.scale.mode,
+				self.scale.factor * 100.0
+			);
+			self.pending = Some(RdpAction::ScaleChanged {
+				host_id: self.host_id,
+				scale: self.scale,
+			});
+		}
 
 		// 只要「选择」和**上次上报过的**不一样就落库——跟随窗口、预设、
 		// 自定义三条路都汇到这里，逐个分支记 `changed` 迟早会漏一个。
@@ -1878,12 +2000,12 @@ impl RdpView {
 			return;
 		};
 		self.resolution.error = None;
-		// 「缩放」= 内容放大倍数，在**本机**兑现：请求给远端的桌面按倍数
-		// 缩小，再由绘制层放大铺满画布。远端（Windows Server）不兑现
-		// disp/GCC 里的 DPI 字段，这是唯一能让字号真的变大的通道
-		// （2026-11-15 四条路实测，见 docs/PENDING-TESTS.md）。
-		// 100% 时不做除法，完全向后兼容。
-		let scaled = scaled_size(size, self.dpi);
+		// 「放大」在适应窗口 / 铺满下折算远端分辨率：请求给远端的桌面按
+		// 倍数缩小，再由绘制层放大铺满画布（远端 Windows Server 不兑现
+		// disp/GCC 里的 DPI 字段，2026-11-15 四条路实测见
+		// docs/PENDING-TESTS.md）。原始大小 / 自定义保持实际分辨率，
+		// 放大只作用于本机绘制尺寸。
+		let scaled = scaled_size(size, remote_zoom_percent(self.scale.mode, self.dpi));
 		tracing::info!(
 			"[分辨率] 请求远端 {}×{}（内容放大 {}%）",
 			scaled.0,
@@ -2423,8 +2545,8 @@ impl RdpView {
 		// 区域算的，横幅出现/消失会让远端分辨率来回抖两次。
 		//
 		// 锚点取**画面区域左下角**，不能用 `max_rect()`：那是整个标签页的
-		// 矩形（含工具栏），横幅会正好盖住「适应窗口 / 原始大小」那一行。
-		// 这里已经画完两条工具栏，`available_rect_before_wrap()` 就是画面区域。
+		// 矩形（含工具栏），横幅会正好盖住工具栏。
+		// 这里已经画完单行工具栏，`available_rect_before_wrap()` 就是画面区域。
 		// 放左下而不是左上：上面是远端窗口的标题栏/菜单，左下压在任务栏上，
 		// 遮住的都是静态界面；也避开右下角的 toast。
 		// 独立窗口（画面不在这儿）时退回到标签页矩形，别让 constrain 把浮层挤没。
@@ -2617,7 +2739,7 @@ impl RdpView {
 		self.resolution.follow = false;
 		self.resolution.preset = RESOLUTION_PRESETS
 			.iter()
-			.map(|(size, _)| *size)
+			.map(|(size, _, _)| *size)
 			.find(|size| *size == (width, height));
 		if self.resolution.preset.is_none() {
 			self.resolution.custom = (width, height);
@@ -2793,8 +2915,10 @@ impl RdpView {
 		// 尺寸变化本来就是他这次请求的结果，不该被再改回去。
 		if self.resolution.last_sent == Some(self.resolution.connection_size) {
 			// 远端给的是缩小后的尺寸，乘回倍数才是用户看到的目标值
-			self.resolution
-				.sync_to(unscaled_size((size[0], size[1]), self.dpi));
+			self.resolution.sync_to(unscaled_size(
+				(size[0], size[1]),
+				remote_zoom_percent(self.scale.mode, self.dpi),
+			));
 		}
 	}
 
@@ -2853,6 +2977,7 @@ impl RdpView {
 		let geometry = scale_geometry(
 			self.scale.mode,
 			self.scale.factor,
+			self.dpi as f32 / 100.0,
 			frame,
 			avail,
 			ui.ctx().pixels_per_point(),
@@ -2863,18 +2988,27 @@ impl RdpView {
 		match geometry.overflow {
 			// 画得比窗口大：给滚动条，否则只能看到左上角一块
 			Overflow::Scroll => {
+				// 只允许拖动滚动条平移画面：滚轮留给远端应用滚动，
+				// 不能把本机视图一起滚走（否则滚轮会同时滚远端和平移画面）；
+				// 拖拽画面本身也用于远端的鼠标拖拽，不拿来做滚动。
+				//
+				// 实心滚动条会占掉右侧/底部一条：画布交互必须排除这条滚动条
+				// 区域，否则点滚动条会被当成点远端、还会把焦点抢回画布。
+				design::apply_rdp_scroll_style(ui);
 				egui::ScrollArea::both()
 					.auto_shrink([false, false])
+					.scroll_source(egui::containers::scroll_area::ScrollSource::SCROLL_BAR)
 					.show(ui, |ui| {
 						let (rect, response) =
 							ui.allocate_exact_size(size, egui::Sense::click_and_drag());
 						ui.painter()
 							.image(texture, rect, full_uv(), egui::Color32::WHITE);
 						if interactive {
+							let visible = ui.clip_rect().intersect(rect);
 							// 必须先更新本帧指针坐标再画光标，否则光标永远慢一帧
-							self.track_pointer(ui, &response, rect);
-							self.draw_cursor(ui, rect);
-							self.input(ui, &response, rect);
+							self.track_pointer(ui, &response, rect, Some(visible));
+							self.draw_cursor(ui, rect, Some(visible));
+							self.input(ui, &response, rect, Some(visible));
 						}
 					});
 			},
@@ -2887,9 +3021,9 @@ impl RdpView {
 					.image(texture, image_rect, full_uv(), egui::Color32::WHITE);
 				if interactive {
 					// 同上：本帧最新指针先写进 last_pointer，再画
-					self.track_pointer(ui, &response, image_rect);
-					self.draw_cursor(ui, image_rect);
-					self.input(ui, &response, image_rect);
+					self.track_pointer(ui, &response, image_rect, None);
+					self.draw_cursor(ui, image_rect, None);
+					self.input(ui, &response, image_rect, None);
 				}
 			},
 		}
@@ -2909,7 +3043,7 @@ impl RdpView {
 	/// **指针移出画面就不画**，本机光标也会自动回来（`set_cursor_icon` 是
 	/// 每帧生效的，不设就是恢复默认）。不这样做的话，远端光标会僵在画面
 	/// 边缘不动，用户把鼠标移到标签栏/侧边栏时还留着个假指针在那儿。
-	fn draw_cursor(&mut self, ui: &mut egui::Ui, image_rect: egui::Rect) {
+	fn draw_cursor(&mut self, ui: &mut egui::Ui, image_rect: egui::Rect, clip: Option<egui::Rect>) {
 		// **窗口不是活动窗口时不画远端光标**。
 		//
 		// 这时 macOS 会强制显示本机的箭头光标（隐藏会被系统重置），
@@ -2921,6 +3055,12 @@ impl RdpView {
 		}
 		// 指针不在画面上（甚至不在窗口上）：不画、也不藏本机光标
 		if !pointer_over_desktop(image_rect, ui.ctx().pointer_latest_pos()) {
+			return;
+		}
+		// 滚动条区域不是画布：光标停在滚动条上时交还本机光标
+		if let (Some(clip), Some(pos)) = (clip, ui.ctx().pointer_latest_pos())
+			&& !clip.contains(pos)
+		{
 			return;
 		}
 		// 指针被浮在画面上方的层接住了（分辨率/缩放下拉、右键菜单、tooltip）：
@@ -2965,10 +3105,17 @@ impl RdpView {
 	///
 	/// 必须在 `draw_cursor` 之前调用：远端光标是本地按 `last_pointer` 画的，
 	/// 放到后面的 `input()` 里更新会让光标永远落后一帧（快速移动时发涩）。
-	fn track_pointer(&mut self, ui: &egui::Ui, response: &egui::Response, image_rect: egui::Rect) {
+	fn track_pointer(
+		&mut self,
+		ui: &egui::Ui,
+		response: &egui::Response,
+		image_rect: egui::Rect,
+		clip: Option<egui::Rect>,
+	) {
 		// 不需要焦点：鼠标划过就该动
 		if (response.hovered() || response.is_pointer_button_down_on())
 			&& let Some(pos) = ui.ctx().pointer_latest_pos()
+			&& clip.is_none_or(|clip| clip.contains(pos))
 			&& let Some(coord) = desktop_pos(image_rect, self.frame_size, pos)
 			&& self.last_pointer != Some(coord)
 		{
@@ -2981,9 +3128,21 @@ impl RdpView {
 	}
 
 	/// 把 egui 的键鼠事件翻译成 [`InputEvent`] 发给会话线程。
-	fn input(&mut self, ui: &egui::Ui, response: &egui::Response, image_rect: egui::Rect) {
+	fn input(
+		&mut self,
+		ui: &egui::Ui,
+		response: &egui::Response,
+		image_rect: egui::Rect,
+		clip: Option<egui::Rect>,
+	) {
+		// 指针在滚动条区域时不算在画布上：既不能抢焦点，也不能把事件发给远端
+		let pointer_in_canvas = clip.is_none_or(|clip| {
+			ui.ctx()
+				.pointer_latest_pos()
+				.is_some_and(|pos| clip.contains(pos))
+		});
 		// 点一下就把键盘焦点拿过来，之后按键才归远端
-		if response.clicked() || response.drag_started() {
+		if pointer_in_canvas && (response.clicked() || response.drag_started()) {
 			response.request_focus();
 		}
 
@@ -3098,7 +3257,8 @@ impl RdpView {
 		// 指针在画面上是「我要操作远端」最强的意图信号，这时按键一律转发。
 		// 反过来的情形（光标在左侧主机列表、在搜索框里打字）指针不在画面上，
 		// 照旧不转发，不会把字母漏给远端。
-		let hovering = response.hovered() || response.is_pointer_button_down_on();
+		let hovering =
+			pointer_in_canvas && (response.hovered() || response.is_pointer_button_down_on());
 		if !response.has_focus() && !hovering {
 			tracing::debug!("[输入] 按键被焦点门控丢弃（画布未聚焦且指针不在画面上）");
 			return;
@@ -3209,7 +3369,7 @@ impl RdpView {
 					pressed,
 					..
 				} => {
-					self.pointer_button(image_rect, pos, button, pressed);
+					self.pointer_button(image_rect, pos, button, pressed, clip);
 				},
 				// 滚轮跟着指针走。上面那道门控只要求「有焦点**或**指针在画面上」，
 				// 而画布拿着焦点时，指针完全可以停在设置窗口上——那种情况把
@@ -3233,6 +3393,7 @@ impl RdpView {
 		pos: egui::Pos2,
 		button: egui::PointerButton,
 		pressed: bool,
+		clip: Option<egui::Rect>,
 	) {
 		let Some(button) = rdp_button(button) else {
 			return;
@@ -3240,7 +3401,7 @@ impl RdpView {
 		let slot = button_slot(button);
 
 		if pressed {
-			if !image_rect.contains(pos) {
+			if !image_rect.contains(pos) || clip.is_some_and(|clip| !clip.contains(pos)) {
 				return;
 			}
 		} else if !self.remote_buttons[slot] {
@@ -4148,6 +4309,16 @@ mod tests {
 		assert_eq!(super::unscaled_size((800, 600), 150), (1200, 900));
 	}
 
+	/// 「放大」只在适应窗口/铺满时折算远端分辨率；原始大小/自定义
+	/// 保持实际分辨率，只放大本机显示尺寸。
+	#[test]
+	fn zoom_shrinks_remote_only_in_fit_and_fill() {
+		assert_eq!(super::remote_zoom_percent(ScaleMode::Fit, 500), 500);
+		assert_eq!(super::remote_zoom_percent(ScaleMode::Fill, 300), 300);
+		assert_eq!(super::remote_zoom_percent(ScaleMode::Actual, 500), 100);
+		assert_eq!(super::remote_zoom_percent(ScaleMode::Custom, 500), 100);
+	}
+
 	/// 同一个尺寸不重复入队，已发过的也不入队。
 	///
 	/// 「跟随窗口」每帧都会重算一次目标；没有这条判断就会每帧重置防抖起点，
@@ -4448,7 +4619,7 @@ mod tests {
 
 	#[test]
 	fn fit_keeps_the_whole_desktop_visible() {
-		let geometry = scale_geometry(ScaleMode::Fit, 1.0, FRAME, AVAIL, 1.0);
+		let geometry = scale_geometry(ScaleMode::Fit, 1.0, 1.0, FRAME, AVAIL, 1.0);
 		// 限制来自宽度：800/1024 比 600/768 小
 		assert_eq!(geometry.size.x, 800.0);
 		assert_eq!(geometry.size.y, 600.0);
@@ -4462,7 +4633,7 @@ mod tests {
 	#[test]
 	fn fill_covers_every_edge() {
 		let wide = egui::vec2(900.0, 400.0);
-		let geometry = scale_geometry(ScaleMode::Fill, 1.0, FRAME, wide, 1.0);
+		let geometry = scale_geometry(ScaleMode::Fill, 1.0, 1.0, FRAME, wide, 1.0);
 		// 宽度受限：900/1024 比 400/768 大，取它 → 宽度正好铺满
 		assert_eq!(geometry.size.x, 900.0);
 		// 高度按宽度等比放大到 675，超出可用高度 → 由面板裁掉上下
@@ -4478,29 +4649,55 @@ mod tests {
 	/// 原始大小 = 远端 1 像素对屏幕 1 像素，所以要除以倍率。
 	#[test]
 	fn actual_is_one_to_one_device_pixels() {
-		let retina = scale_geometry(ScaleMode::Actual, 1.0, FRAME, AVAIL, 2.0);
+		let retina = scale_geometry(ScaleMode::Actual, 1.0, 1.0, FRAME, AVAIL, 2.0);
 		assert_eq!(retina.size.x, 512.0);
 		assert_eq!(retina.size.y, 384.0);
 
 		// 普通屏上就是原始像素
-		let normal = scale_geometry(ScaleMode::Actual, 1.0, FRAME, AVAIL, 1.0);
+		let normal = scale_geometry(ScaleMode::Actual, 1.0, 1.0, FRAME, AVAIL, 1.0);
 		assert_eq!(normal.size.x, 1024.0);
 	}
 
 	#[test]
 	fn custom_factor_scales_relative_to_device_pixels() {
-		let geometry = scale_geometry(ScaleMode::Custom, 0.5, FRAME, AVAIL, 2.0);
+		let geometry = scale_geometry(ScaleMode::Custom, 0.5, 1.0, FRAME, AVAIL, 2.0);
 		// 0.5 倍 ÷ 2 倍率 = 画面按 1/4 原始像素显示
 		assert_eq!(geometry.size.x, 256.0);
 		assert_eq!(geometry.overflow, Overflow::Fits);
 	}
 
+	/// 内容放大倍数要把本机显示尺寸一起放大：1920×1080 + 500% 在
+	/// 自定义（100%）下直接按 5 倍绘制（远端仍是 1920×1080），不是固定大小。
+	#[test]
+	fn content_zoom_magnifies_actual_and_custom_locally() {
+		// 1920×1080 + 500%，Retina 2x：scale = 1 × 5 ÷ 2 → 4800×2700 逻辑点
+		let custom = scale_geometry(
+			ScaleMode::Custom,
+			1.0,
+			5.0,
+			egui::vec2(1920.0, 1080.0),
+			AVAIL,
+			2.0,
+		);
+		assert_eq!(custom.size.x, 4800.0);
+		assert_eq!(custom.size.y, 2700.0);
+		assert_eq!(custom.overflow, Overflow::Scroll);
+
+		// 原始大小同样跟着放大：200% 时远端 1 像素占 2 个设备像素
+		let retina = scale_geometry(ScaleMode::Actual, 1.0, 2.0, FRAME, AVAIL, 2.0);
+		assert_eq!(retina.size.x, 1024.0);
+
+		// 适应窗口已通过「请求缩小 + 填满」兑现倍数，不能再乘一次
+		let fit = scale_geometry(ScaleMode::Fit, 1.0, 4.0, FRAME, AVAIL, 1.0);
+		assert_eq!(fit.size.x, 800.0);
+	}
+
 	/// 自定义放大到超出窗口时给滚动条，而不是把画面裁掉——原始大小同理。
 	#[test]
 	fn overscrolled_actual_and_custom_scroll() {
-		let big = scale_geometry(ScaleMode::Actual, 1.0, FRAME, AVAIL, 0.5);
+		let big = scale_geometry(ScaleMode::Actual, 1.0, 1.0, FRAME, AVAIL, 0.5);
 		assert_eq!(big.overflow, Overflow::Scroll);
-		let big_custom = scale_geometry(ScaleMode::Custom, 4.0, FRAME, AVAIL, 1.0);
+		let big_custom = scale_geometry(ScaleMode::Custom, 4.0, 1.0, FRAME, AVAIL, 1.0);
 		assert_eq!(big_custom.overflow, Overflow::Scroll);
 	}
 
@@ -4509,11 +4706,11 @@ mod tests {
 	fn fit_never_scrolls_and_fill_never_scrolls() {
 		let tiny = egui::vec2(100.0, 80.0);
 		assert_eq!(
-			scale_geometry(ScaleMode::Fit, 1.0, FRAME, tiny, 1.0).overflow,
+			scale_geometry(ScaleMode::Fit, 1.0, 1.0, FRAME, tiny, 1.0).overflow,
 			Overflow::Fits
 		);
 		assert_eq!(
-			scale_geometry(ScaleMode::Fill, 1.0, FRAME, tiny, 1.0).overflow,
+			scale_geometry(ScaleMode::Fill, 1.0, 1.0, FRAME, tiny, 1.0).overflow,
 			Overflow::Crop
 		);
 	}
@@ -4522,8 +4719,8 @@ mod tests {
 	/// 会在 Retina 与普通屏之间表现得不一致。
 	#[test]
 	fn custom_at_100_percent_equals_actual_on_normal_display() {
-		let actual = scale_geometry(ScaleMode::Actual, 1.0, FRAME, AVAIL, 1.0);
-		let custom = scale_geometry(ScaleMode::Custom, 1.0, FRAME, AVAIL, 1.0);
+		let actual = scale_geometry(ScaleMode::Actual, 1.0, 1.0, FRAME, AVAIL, 1.0);
+		let custom = scale_geometry(ScaleMode::Custom, 1.0, 1.0, FRAME, AVAIL, 1.0);
 		assert_eq!(actual.size, custom.size);
 		assert_eq!(actual.overflow, custom.overflow);
 	}
@@ -4531,15 +4728,15 @@ mod tests {
 	/// 退化输入要有定义：0 尺寸不能产生 inf / NaN（会画出一块看不见的东西）。
 	#[test]
 	fn degenerate_inputs_are_handled() {
-		let zero_frame = scale_geometry(ScaleMode::Fit, 1.0, egui::Vec2::ZERO, AVAIL, 1.0);
+		let zero_frame = scale_geometry(ScaleMode::Fit, 1.0, 1.0, egui::Vec2::ZERO, AVAIL, 1.0);
 		assert_eq!(zero_frame.size, egui::Vec2::ZERO);
 		assert_eq!(zero_frame.overflow, Overflow::Fits);
 
-		let zero_avail = scale_geometry(ScaleMode::Fit, 1.0, FRAME, egui::Vec2::ZERO, 1.0);
+		let zero_avail = scale_geometry(ScaleMode::Fit, 1.0, 1.0, FRAME, egui::Vec2::ZERO, 1.0);
 		assert_eq!(zero_avail.overflow, Overflow::Fits);
 
 		// 倍率为 0 不能把尺寸算成无穷大
-		let zero_ppp = scale_geometry(ScaleMode::Actual, 1.0, FRAME, AVAIL, 0.0);
+		let zero_ppp = scale_geometry(ScaleMode::Actual, 1.0, 1.0, FRAME, AVAIL, 0.0);
 		assert_eq!(zero_ppp.size, FRAME);
 	}
 

@@ -65,6 +65,13 @@ pub const GAP_SM: f32 = 8.0;
 /// 区块内部。
 pub const GAP_MD: f32 = 12.0;
 
+/// 单行工具栏控件（分段、下拉、胶囊）的统一高度。
+pub const CONTROL_HEIGHT: f32 = 26.0;
+/// 普通下拉菜单的最小宽度。
+pub const SELECT_MENU_WIDTH: f32 = 108.0;
+/// 带右侧比例标签的下拉菜单宽度（分辨率列表）。
+pub const SELECT_MENU_WIDE_WIDTH: f32 = 152.0;
+
 /// 小圆角：徽标、分段内的选中块。
 pub const RADIUS_SM: u8 = 4;
 /// 中圆角：按钮、输入框、列表行。
@@ -590,7 +597,7 @@ pub fn icon_close(painter: &Painter, rect: Rect, color: Color32) {
 /// 返回被点中的新索引。
 pub fn segmented(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
 	let tokens = tokens(ui.ctx());
-	let height = 26.0;
+	let height = CONTROL_HEIGHT;
 	let width = ui.available_width();
 	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 	let painter = ui.painter();
@@ -694,7 +701,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 		.layout_no_wrap(label.to_owned(), font.clone(), tokens.text)
 		.size()
 		.x + 18.0;
-	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
 
 	let fill = if selected {
 		tokens.bg_raised
@@ -716,6 +723,198 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 	ui.painter()
 		.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
 	response
+}
+
+/// 工具栏控件前的弱化说明文字（如「分辨率」「放大」）。
+pub fn toolbar_label(ui: &mut Ui, text: &str) -> Response {
+	let color = tokens(ui.ctx()).text_muted;
+	ui.label(egui::RichText::new(text).size(FONT_XS).color(color))
+}
+
+/// RDP 画面溢出时的滚动条样式。
+///
+/// 用实心占位滚动条（不浮在画面上）：既醒目，也把滚动条区域真正让出来，
+/// 鼠标落在上面时不会再被下方的 RDP 画布当成远端点击；手柄用高对比前景色。
+pub fn apply_rdp_scroll_style(ui: &mut Ui) {
+	ui.spacing_mut().scroll = egui::style::ScrollStyle {
+		floating: false,
+		bar_width: 12.0,
+		handle_min_length: 36.0,
+		bar_inner_margin: 4.0,
+		bar_outer_margin: 2.0,
+		foreground_color: true,
+		// 关闭滚动区四周的渐隐遮罩：它在画面边缘像一圈阴影，
+		// 滚动条旁边不需要这种效果。
+		fade: egui::style::ScrollFadeStyle {
+			strength: 0.0,
+			size: 0.0,
+		},
+		..egui::style::ScrollStyle::solid()
+	};
+}
+
+/// 工具栏分组之间的竖向分隔线。
+pub fn toolbar_divider(ui: &mut Ui) {
+	let tokens = tokens(ui.ctx());
+	let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+	ui.painter().line_segment(
+		[rect.center_top(), rect.center_bottom()],
+		Stroke::new(1.0, tokens.border),
+	);
+}
+
+/// 下拉菜单项：左侧选项名，右侧可选的小标签（如分辨率后面的「16:9」）。
+pub fn menu_option(ui: &mut Ui, label: &str, tag: Option<&str>, selected: bool) -> Response {
+	let tokens = tokens(ui.ctx());
+	let height = 24.0;
+	let width = ui.available_width();
+	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+	let hovered = response.hovered();
+	let fill = if selected {
+		tokens.bg_raised
+	} else if hovered {
+		tokens.bg_hover
+	} else {
+		Color32::TRANSPARENT
+	};
+	let painter = ui.painter();
+	if fill != Color32::TRANSPARENT {
+		painter.rect_filled(rect, RADIUS_SM, fill);
+	}
+
+	let label_color = if selected || hovered {
+		tokens.text
+	} else {
+		tokens.text_dim
+	};
+	painter.text(
+		egui::pos2(rect.left() + 8.0, rect.center().y),
+		Align2::LEFT_CENTER,
+		label,
+		FontId::proportional(FONT_BASE),
+		label_color,
+	);
+
+	if let Some(tag) = tag {
+		let tag_font = FontId::proportional(FONT_XS);
+		let tag_width = painter
+			.layout_no_wrap(tag.to_owned(), tag_font.clone(), tokens.text_muted)
+			.size()
+			.x + 10.0;
+		let tag_rect = Rect::from_center_size(
+			egui::pos2(rect.right() - 8.0 - tag_width / 2.0, rect.center().y),
+			Vec2::new(tag_width, 16.0),
+		);
+		painter.rect_filled(tag_rect, RADIUS_SM, tokens.bg_deep);
+		painter.text(
+			tag_rect.center(),
+			Align2::CENTER_CENTER,
+			tag,
+			tag_font,
+			tokens.text_muted,
+		);
+	}
+
+	response
+}
+
+/// 紧凑下拉选择器：一行文字的胶囊 + 右侧箭头，点击弹出菜单。
+///
+/// 替代 egui 默认 `ComboBox`：后者固定 100pt 宽、灰色大底和粗三角，
+/// 几个并排时会把工具栏撑得很满。这里按当前值自适应宽度、平时透明只
+/// 在悬停/展开时显底，和 [`chip`] / [`segmented`] 同一套视觉语言。
+///
+/// `menu_height` 只限制菜单最大高度（超出滚动），不会把菜单撑高。
+pub fn select_pill<R>(
+	ui: &mut Ui,
+	id_salt: &str,
+	value: &str,
+	menu_width: f32,
+	menu_height: f32,
+	add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+	let tokens = tokens(ui.ctx());
+	let enabled = ui.is_enabled();
+	let font = FontId::proportional(FONT_BASE);
+	let text_width = ui
+		.painter()
+		.layout_no_wrap(value.to_owned(), font.clone(), tokens.text)
+		.size()
+		.x;
+	// 左内边距 + 文字 + 与箭头的间隙 + 箭头 + 右内边距
+	let padding_left = 8.0;
+	let arrow_gap = 3.0;
+	let arrow_size = 8.0;
+	let padding_right = 8.0;
+	let width = padding_left + text_width + arrow_gap + arrow_size + padding_right;
+
+	let (rect, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::hover());
+	let response = ui.interact(rect, ui.make_persistent_id(id_salt), Sense::click());
+	let popup_id = egui::Popup::default_response_id(&response);
+	let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+	let hovered = enabled && response.hovered();
+
+	let fill = if !enabled {
+		Color32::TRANSPARENT
+	} else if is_open || hovered {
+		tokens.bg_hover
+	} else {
+		Color32::TRANSPARENT
+	};
+	if fill != Color32::TRANSPARENT {
+		ui.painter().rect_filled(rect, RADIUS_MD, fill);
+	}
+
+	let text_color = if !enabled {
+		tokens.text_faint
+	} else if is_open || hovered {
+		tokens.text
+	} else {
+		tokens.text_dim
+	};
+	let arrow_color = if !enabled {
+		tokens.text_faint
+	} else {
+		tokens.text_muted
+	};
+	let painter = ui.painter();
+	painter.text(
+		egui::pos2(rect.left() + padding_left, rect.center().y),
+		Align2::LEFT_CENTER,
+		value,
+		font,
+		text_color,
+	);
+	let arrow_center = egui::pos2(
+		rect.right() - padding_right - arrow_size / 2.0,
+		rect.center().y,
+	);
+	icon_chevron(
+		painter,
+		Rect::from_center_size(arrow_center, Vec2::splat(arrow_size)),
+		arrow_color,
+		true,
+	);
+
+	if !enabled {
+		return None;
+	}
+
+	egui::Popup::menu(&response)
+		.width(width.max(menu_width))
+		.close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+		.show(|ui| {
+			ui.set_min_width(ui.available_width());
+			egui::ScrollArea::vertical()
+				.max_height(menu_height)
+				.show(ui, |ui| {
+					ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+					add_contents(ui)
+				})
+				.inner
+		})
+		.map(|inner| inner.inner)
 }
 
 /// 一行小字（状态栏、计数）。
