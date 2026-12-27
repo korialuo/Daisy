@@ -27,12 +27,13 @@ pub struct TunnelInfo {
 	pub connections: usize,
 }
 
-/// 状态栏里的隧道标签文案，例如 `SSH 隧道1（2个连接）`。
+/// 状态栏里的隧道汇总文案，例如 `SSH 隧道 2 条（3 个连接）`。
 ///
-/// 编号从 1 开始，按创建顺序排列。
+/// 多条隧道时状态栏只显示这一条汇总，避免逐个展开把底栏挤满；
+/// 每条隧道的地址、连接数与停止操作都在隧道弹窗里。
 #[must_use]
-pub fn tunnel_label(index: usize, connections: usize) -> String {
-	format!("SSH 隧道{}（{}个连接）", index + 1, connections)
+pub fn tunnel_summary(tunnel_count: usize, connections: usize) -> String {
+	format!("SSH 隧道 {tunnel_count} 条（{connections} 个连接）")
 }
 
 /// 一个终端标签页上的 SSH 隧道集合。
@@ -111,11 +112,11 @@ impl SshTunnelSet {
 mod tests {
 	use super::*;
 
-	/// 状态栏文案按需求固定成 `SSH 隧道N（x个连接）`。
+	/// 状态栏只留一条汇总，格式固定。
 	#[test]
-	fn label_matches_status_bar_wording() {
-		assert_eq!(tunnel_label(0, 2), "SSH 隧道1（2个连接）");
-		assert_eq!(tunnel_label(9, 0), "SSH 隧道10（0个连接）");
+	fn summary_matches_status_bar_wording() {
+		assert_eq!(tunnel_summary(2, 3), "SSH 隧道 2 条（3 个连接）");
+		assert_eq!(tunnel_summary(1, 0), "SSH 隧道 1 条（0 个连接）");
 	}
 
 	#[test]

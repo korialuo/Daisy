@@ -2280,36 +2280,51 @@ impl eframe::App for DaisyApp {
 					}
 
 					// SSH 隧道：只在当前活动标签页是已连接的 SSH 会话时显示；
-					// 本地终端与 RDP 标签页不提供这个功能。
+					// 本地终端与 RDP 标签页不提供这个功能。状态栏只放一条汇总，
+					// 逐条地址、连接数与停止操作都在弹窗里。
 					if let Some(tunnels) = self.sessions.active_ssh_tunnels() {
 						ui.add_space(design::GAP_MD * 2.0);
-						for (index, tunnel) in tunnels.iter().enumerate() {
-							let label = ssh_tunnel::tunnel_label(index, tunnel.connections);
+						if !tunnels.is_empty() {
+							let total_connections: usize =
+								tunnels.iter().map(|tunnel| tunnel.connections).sum();
+							let detail = tunnels
+								.iter()
+								.enumerate()
+								.map(|(index, tunnel)| {
+									format!(
+										"SSH 隧道{}：{} → {}:{}（{}个连接）",
+										index + 1,
+										tunnel.local_addr,
+										tunnel.remote_host,
+										tunnel.remote_port,
+										tunnel.connections
+									)
+								})
+								.collect::<Vec<_>>()
+								.join("\n");
 							let response = ui.add(
 								egui::Label::new(
-									egui::RichText::new(label)
-										.size(design::FONT_XS)
-										.color(tokens.accent_text),
+									egui::RichText::new(ssh_tunnel::tunnel_summary(
+										tunnels.len(),
+										total_connections,
+									))
+									.size(design::FONT_XS)
+									.color(tokens.accent_text),
 								)
 								.sense(egui::Sense::click()),
 							);
 							let response = response
 								.on_hover_cursor(egui::CursorIcon::PointingHand)
-								.on_hover_text(format!(
-									"{} → {}:{}（点击管理隧道）",
-									tunnel.local_addr, tunnel.remote_host, tunnel.remote_port
-								));
+								.on_hover_text(format!("{detail}\n点击管理隧道"));
 							if response.clicked() {
 								self.tunnel_dialog = Some(TunnelDialogState::new());
 							}
-						}
-						if design::ghost_button(ui, "新建隧道").clicked() {
-							self.tunnel_dialog = Some(TunnelDialogState::new());
-						}
-						if !tunnels.is_empty() {
 							// 连接数由后台转发任务增减，定时重绘刷新读数
 							ui.ctx()
 								.request_repaint_after(std::time::Duration::from_millis(500));
+						}
+						if design::ghost_button(ui, "新建隧道").clicked() {
+							self.tunnel_dialog = Some(TunnelDialogState::new());
 						}
 					}
 

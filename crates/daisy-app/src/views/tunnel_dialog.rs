@@ -1,6 +1,9 @@
 //! SSH 隧道弹窗：新建本地端口转发、查看与停止当前会话已有的隧道。
 //!
 //! 视图只做输入收集与校验，真正的监听/转发由应用层在 `daisy-ssh` 上启动。
+//!
+//! 布局收成两块卡片：上方是新建表单（本地端口 + 远端目标两行），
+//! 下方是已有隧道列表（每行一张小卡片）。弹窗高度随内容变化，不留大片空白。
 
 use std::time::Duration;
 
@@ -9,11 +12,29 @@ use daisy_ssh::LocalForwardSpec;
 use crate::design;
 use crate::ssh_tunnel::TunnelInfo;
 
-/// 弹窗尺寸。
-const DIALOG_SIZE: [f32; 2] = [480.0, 430.0];
+/// 弹窗宽度。
+const DIALOG_WIDTH: f32 = 460.0;
 
-/// 隧道列表滚动区最大高度。
-const LIST_MAX_HEIGHT: f32 = 120.0;
+/// 表单标签列宽度。
+const LABEL_WIDTH: f32 = 64.0;
+
+/// 输入框统一高度。
+const INPUT_HEIGHT: f32 = 28.0;
+
+/// 隧道列表最多同时显示几行（更多时滚动）。
+const LIST_MAX_ROWS: usize = 3;
+
+/// 单条隧道行内容高度（不含卡片内边距）。
+const TUNNEL_ROW_HEIGHT: f32 = 26.0;
+
+/// 单条隧道卡片高度（内容 + 上下内边距 8×2）。
+const TUNNEL_CARD_HEIGHT: f32 = TUNNEL_ROW_HEIGHT + 16.0;
+
+/// 隧道卡片之间的间隔。
+const TUNNEL_ROW_GAP: f32 = 8.0;
+
+/// 空列表提示卡片高度。
+const EMPTY_LIST_HEIGHT: f32 = 36.0;
 
 /// 弹窗表单状态。
 #[derive(Debug, Clone)]
@@ -93,6 +114,68 @@ pub enum TunnelDialogAction {
 	Stop(u64),
 }
 
+/// 列表区域高度（最多同时显示 3 行，更多时在内部滚动）。
+fn list_height(tunnel_count: usize) -> f32 {
+	if tunnel_count == 0 {
+		EMPTY_LIST_HEIGHT
+	} else {
+		let rows = tunnel_count.min(LIST_MAX_ROWS) as f32;
+		rows * TUNNEL_CARD_HEIGHT + (rows - 1.0).max(0.0) * TUNNEL_ROW_GAP
+	}
+}
+
+/// 按内容计算弹窗高度，避免固定高度留下大片空白或裁掉内容。
+///
+/// 头部 52 是自绘标题栏 + 分隔线 + 间距的保守估计；其余按常量逐项相加，
+/// 末尾再留 8 的余量。宁可多几像素空白，也不要裁到内容。
+fn dialog_height(tunnel_count: usize, has_error: bool) -> f32 {
+	let error_height = if has_error { 8.0 + 18.0 } else { 0.0 };
+	52.0 // 标题栏 + 分隔线
+		+ 16.0 // 顶部说明文字
+		+ 10.0 // 说明 → 表单
+		+ (88.0 + error_height) // 表单卡片
+		+ 10.0 // 表单 → 按钮
+		+ 28.0 // 按钮行
+		+ 14.0 // 按钮 → 列表标题
+		+ 18.0 // 列表标题
+		+ 8.0 // 标题 → 列表
+		+ list_height(tunnel_count)
+		+ 10.0 // 内容底部内边距
+		+ 8.0 // 安全余量
+}
+
+/// 画一个统一高度的输入框。
+fn field_input(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit<'_>) -> egui::Response {
+	ui.add_sized(
+		[width, INPUT_HEIGHT],
+		edit.vertical_align(egui::Align::Center)
+			.margin(egui::Margin {
+				left: 10,
+				right: 10,
+				top: 2,
+				bottom: 2,
+			}),
+	)
+}
+
+/// 表单左侧的固定宽度标签。
+fn row_label(ui: &mut egui::Ui, text: &str, tokens: &design::Tokens) {
+	ui.allocate_ui_with_layout(
+		egui::vec2(LABEL_WIDTH, INPUT_HEIGHT),
+		egui::Layout::left_to_right(egui::Align::Center),
+		|ui| {
+			ui.add(
+				egui::Label::new(
+					egui::RichText::new(text)
+						.size(design::FONT_BASE)
+						.color(tokens.text_dim),
+				)
+				.selectable(false),
+			);
+		},
+	);
+}
+
 /// 画 SSH 隧道弹窗。
 pub fn ui(
 	ctx: &egui::Context,
@@ -102,101 +185,242 @@ pub fn ui(
 ) -> Option<TunnelDialogAction> {
 	let mut action = None;
 	let mut cancel_clicked = false;
-	super::dialog(ctx, "SSH 隧道", DIALOG_SIZE, open, |ui| {
-		super::hint(
-			ui,
-			"使用当前 SSH 会话转发：本机只监听 127.0.0.1，远端地址由 SSH 服务器解析并连接。",
-		);
-		ui.add_space(4.0);
-		super::field(ui, "本地端口", |ui| {
-			super::text_row(
-				ui,
-				egui::TextEdit::singleline(&mut state.local_port).hint_text("留空或 0 = 自动分配"),
-			)
-		});
-		super::field(ui, "远端地址", |ui| {
-			super::text_row(
-				ui,
-				egui::TextEdit::singleline(&mut state.remote_host).hint_text("例如 127.0.0.1"),
-			)
-		});
-		super::field(ui, "远端端口", |ui| {
-			super::text_row(
-				ui,
-				egui::TextEdit::singleline(&mut state.remote_port).hint_text("例如 3306"),
-			)
-		});
-		super::hint(ui, "本机程序连接 127.0.0.1:本地端口 即可到达远端目标。");
 
-		if let Some(error) = &state.error {
-			ui.add_space(4.0);
-			ui.colored_label(ui.visuals().error_fg_color, error);
-		}
-
-		ui.add_space(8.0);
-		ui.horizontal(|ui| {
-			ui.spacing_mut().item_spacing.x = 8.0;
-			if design::filled_button(ui, "新建隧道").clicked() {
-				match state.build_spec() {
-					Ok(spec) => action = Some(TunnelDialogAction::Create(spec)),
-					Err(error) => state.error = Some(error),
-				}
-			}
-			if design::ghost_button(ui, "取消").clicked() {
-				cancel_clicked = true;
-			}
-		});
-
-		super::divider(ui);
-
+	let size = [
+		DIALOG_WIDTH,
+		dialog_height(tunnels.len(), state.error.is_some()),
+	];
+	super::dialog(ctx, "SSH 隧道", size, open, |ui| {
 		let tokens = design::tokens(ui.ctx());
+		// 内容区全部用显式间距，高度才能按常量算准。
+		ui.spacing_mut().item_spacing.y = 0.0;
+
+		ui.add(
+			egui::Label::new(
+				egui::RichText::new("本机监听 127.0.0.1，经当前 SSH 会话转发到远端目标")
+					.size(design::FONT_XS)
+					.color(tokens.text_muted),
+			)
+			.selectable(false),
+		);
+		ui.add_space(10.0);
+
+		// ---- 新建表单卡片 ----
+		egui::Frame::NONE
+			.fill(tokens.bg_base)
+			.stroke(egui::Stroke::new(0.5, tokens.border_soft))
+			.corner_radius(design::RADIUS_LG as f32)
+			.inner_margin(egui::Margin::symmetric(12, 12))
+			.show(ui, |ui| {
+				ui.spacing_mut().item_spacing.y = 0.0;
+
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 0.0;
+					row_label(ui, "本地端口", &tokens);
+					ui.add_space(10.0);
+					field_input(
+						ui,
+						96.0,
+						egui::TextEdit::singleline(&mut state.local_port).hint_text("自动"),
+					);
+					ui.add_space(8.0);
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new("留空自动分配")
+								.size(design::FONT_XS)
+								.color(tokens.text_faint),
+						)
+						.selectable(false),
+					);
+				});
+				ui.add_space(8.0);
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 0.0;
+					row_label(ui, "远端目标", &tokens);
+					ui.add_space(10.0);
+					field_input(
+						ui,
+						246.0,
+						egui::TextEdit::singleline(&mut state.remote_host).hint_text("127.0.0.1"),
+					);
+					ui.add_space(6.0);
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(":")
+								.size(design::FONT_BASE)
+								.color(tokens.text_muted),
+						)
+						.selectable(false),
+					);
+					ui.add_space(6.0);
+					field_input(
+						ui,
+						64.0,
+						egui::TextEdit::singleline(&mut state.remote_port).hint_text("443"),
+					);
+				});
+
+				if let Some(error) = &state.error {
+					ui.add_space(8.0);
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(error)
+								.size(design::FONT_XS)
+								.color(tokens.danger),
+						)
+						.wrap()
+						.selectable(false),
+					);
+				}
+			});
+
+		ui.add_space(10.0);
+		// 显式指定行高：在竖向布局里直接 `with_layout` 会把整段剩余高度吃掉。
+		ui.allocate_ui_with_layout(
+			egui::vec2(ui.available_width(), 28.0),
+			egui::Layout::right_to_left(egui::Align::Center),
+			|ui| {
+				ui.spacing_mut().item_spacing.x = 8.0;
+				if design::filled_button(ui, "新建隧道").clicked() {
+					match state.build_spec() {
+						Ok(spec) => action = Some(TunnelDialogAction::Create(spec)),
+						Err(error) => state.error = Some(error),
+					}
+				}
+				if design::ghost_button(ui, "取消").clicked() {
+					cancel_clicked = true;
+				}
+			},
+		);
+
+		ui.add_space(14.0);
 		ui.horizontal(|ui| {
-			ui.add(egui::Label::new(egui::RichText::new("当前隧道").strong()).selectable(false));
+			ui.spacing_mut().item_spacing.x = 6.0;
+			ui.add(
+				egui::Label::new(
+					egui::RichText::new("已有隧道")
+						.size(design::FONT_BASE)
+						.color(tokens.text)
+						.strong(),
+				)
+				.selectable(false),
+			);
 			if !tunnels.is_empty() {
 				design::caption(ui, format!("{} 条", tunnels.len()), tokens.text_muted);
 			}
 		});
+		ui.add_space(8.0);
 
 		if tunnels.is_empty() {
-			super::hint(ui, "当前 SSH 会话还没有隧道。");
+			egui::Frame::NONE
+				.fill(tokens.bg_base)
+				.stroke(egui::Stroke::new(0.5, tokens.border_soft))
+				.corner_radius(design::RADIUS_LG as f32)
+				.inner_margin(egui::Margin::symmetric(12, 10))
+				.show(ui, |ui| {
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new("还没有隧道，填写上方表单即可新建")
+								.size(design::FONT_XS)
+								.color(tokens.text_faint),
+						)
+						.selectable(false),
+					);
+				});
 		} else {
 			egui::ScrollArea::vertical()
-				.max_height(LIST_MAX_HEIGHT)
-				.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+				.max_height(list_height(tunnels.len()))
+				.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
 				.show(ui, |ui| {
+					ui.spacing_mut().item_spacing.y = TUNNEL_ROW_GAP;
 					for (index, tunnel) in tunnels.iter().enumerate() {
-						ui.allocate_ui_with_layout(
-							egui::vec2(ui.available_width(), 26.0),
-							egui::Layout::right_to_left(egui::Align::Center),
-							|ui| {
-								if design::ghost_button(ui, "停止").clicked() {
-									action = Some(TunnelDialogAction::Stop(tunnel.id));
-								}
-								design::caption(
-									ui,
-									format!("（{}个连接）", tunnel.connections),
-									tokens.text_muted,
-								);
-								design::caption(
-									ui,
-									format!(
-										"{} → {}:{}",
-										tunnel.local_addr, tunnel.remote_host, tunnel.remote_port
-									),
-									tokens.text_muted,
-								);
-								let label = format!("SSH 隧道{}", index + 1);
-								ui.add(
-									egui::Label::new(
-										egui::RichText::new(label)
-											.size(design::FONT_XS)
-											.color(tokens.text),
-									)
-									.selectable(false),
-								);
-							},
-						);
-						ui.add_space(2.0);
+						egui::Frame::NONE
+							.fill(tokens.bg_base)
+							.stroke(egui::Stroke::new(0.5, tokens.border_soft))
+							.corner_radius(design::RADIUS_LG as f32)
+							.inner_margin(egui::Margin::symmetric(12, 8))
+							.show(ui, |ui| {
+								let badge_text = format!("{} 个连接", tunnel.connections);
+								let badge_font = egui::FontId::proportional(design::FONT_XS);
+								let badge_text_width = ui
+									.painter()
+									.layout_no_wrap(badge_text.clone(), badge_font, tokens.text)
+									.size()
+									.x;
+								let badge_width = badge_text_width + 14.0;
+								let stop_width = 46.0;
+								let row_gap = 8.0;
+								let left_width = (ui.available_width()
+									- badge_width - stop_width - row_gap * 2.0
+									- 6.0)
+									.max(120.0);
+
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 0.0;
+									ui.allocate_ui_with_layout(
+										egui::vec2(left_width, TUNNEL_ROW_HEIGHT),
+										egui::Layout::left_to_right(egui::Align::Center),
+										|ui| {
+											ui.spacing_mut().item_spacing.x = 0.0;
+											ui.add(
+												egui::Label::new(
+													egui::RichText::new(format!(
+														"SSH 隧道{}",
+														index + 1
+													))
+													.size(design::FONT_BASE)
+													.color(tokens.text),
+												)
+												.selectable(false),
+											);
+											ui.add_space(8.0);
+											ui.add(
+												egui::Label::new(
+													egui::RichText::new(format!(
+														"{} → {}:{}",
+														tunnel.local_addr,
+														tunnel.remote_host,
+														tunnel.remote_port
+													))
+													.size(design::FONT_XS)
+													.color(tokens.text_muted),
+												)
+												.truncate()
+												.selectable(false),
+											);
+										},
+									);
+									ui.with_layout(
+										egui::Layout::right_to_left(egui::Align::Center),
+										|ui| {
+											ui.spacing_mut().item_spacing.x = row_gap;
+											if design::ghost_button(ui, "停止").clicked() {
+												action = Some(TunnelDialogAction::Stop(tunnel.id));
+											}
+											let (badge_fill, badge_text_color) =
+												if tunnel.connections > 0 {
+													(tokens.accent_fill, tokens.accent_text)
+												} else {
+													(tokens.bg_raised, tokens.text_muted)
+												};
+											egui::Frame::NONE
+												.fill(badge_fill)
+												.corner_radius(design::RADIUS_SM as f32)
+												.inner_margin(egui::Margin::symmetric(7, 2))
+												.show(ui, |ui| {
+													ui.add(
+														egui::Label::new(
+															egui::RichText::new(badge_text)
+																.size(design::FONT_XS)
+																.color(badge_text_color),
+														)
+														.selectable(false),
+													);
+												});
+										},
+									);
+								});
+							});
 					}
 				});
 		}
@@ -251,5 +475,17 @@ mod tests {
 
 		state.remote_host = " ".to_string();
 		assert!(state.build_spec().is_err(), "空远端地址应被拒绝");
+	}
+
+	#[test]
+	fn dialog_height_grows_with_tunnels_but_caps_list() {
+		assert!(dialog_height(0, false) < dialog_height(1, false));
+		assert!(dialog_height(1, false) < dialog_height(2, false));
+		assert_eq!(
+			dialog_height(3, false),
+			dialog_height(9, false),
+			"超过 3 条后列表滚动，弹窗不再增高"
+		);
+		assert!(dialog_height(0, true) > dialog_height(0, false));
 	}
 }
