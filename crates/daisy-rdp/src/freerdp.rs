@@ -1582,17 +1582,16 @@ impl RdpClient {
 		prepared
 	}
 
-	/// 取最新一张光标位图与它的序号（拷贝）。
+	/// 取最新的光标状态与它的序号（拷贝）。
 	///
-	/// 序号让界面只在**形状变了**时重传纹理——光标位图很小，但鼠标移动很频繁，
+	/// `Some((seq, Some(sprite)))` 表示要显示这张位图；`Some((seq, None))`
+	/// 表示服务端要求**隐藏**光标（`SYSPTR_NULL`）；`None` 表示还从没收到过
+	/// 任何光标消息，此时界面该继续用本机光标。
+	///
+	/// 序号让界面只在**状态变了**时重传纹理——光标位图很小，但鼠标移动很频繁，
 	/// 每帧无条件重传纯属浪费。
-	pub fn latest_cursor(&self) -> Option<(u64, CursorSprite)> {
-		let guard = self.state.cursor.lock().ok()?;
-		let seq = self
-			.state
-			.cursor_seq
-			.load(std::sync::atomic::Ordering::Acquire);
-		guard.as_ref().cloned().map(|cursor| (seq, cursor))
+	pub fn latest_cursor(&self) -> Option<(u64, Option<CursorSprite>)> {
+		read_cursor(&self.state)
 	}
 
 	/// 当前帧序号。`0` 表示还没有过任何一帧。
@@ -2039,6 +2038,40 @@ unsafe extern "C" fn pointer_position_trampoline(
 	1
 }
 
+/// 读当前光标状态（序号 + 可选的位图）。
+///
+/// 序号 0 表示还从没收到过任何光标消息——此时返回 `None`，不能当成
+/// 「服务端要求隐藏」。
+fn read_cursor(state: &ClientState) -> Option<(u64, Option<CursorSprite>)> {
+	let guard = state.cursor.lock().ok()?;
+	let seq = state.cursor_seq.load(std::sync::atomic::Ordering::Acquire);
+	if seq == 0 {
+		return None;
+	}
+	Some((seq, guard.clone()))
+}
+
+/// 服务端要求隐藏光标（`SYSPTR_NULL`）：清掉当前位图并推进序号。
+///
+/// **必须推进序号**：界面靠 `latest_cursor()` 的序号变化得知状态变了；
+/// 只清槽位不推进的话，`latest_cursor()` 直接返回 `None`，界面永远收不到
+/// 「隐藏」这条指令，会继续画上一张过期光标。已经处于隐藏状态时不重复推进。
+fn hide_cursor(state: &ClientState) {
+	let Ok(mut slot) = state.cursor.lock() else {
+		return;
+	};
+	let already_hidden =
+		slot.is_none() && state.cursor_seq.load(std::sync::atomic::Ordering::Acquire) != 0;
+	if already_hidden {
+		return;
+	}
+	*slot = None;
+	state
+		.cursor_seq
+		.fetch_add(1, std::sync::atomic::Ordering::Release);
+	tracing::debug!("服务端要求隐藏光标");
+}
+
 /// `Pointer System Pointer Update`：`SYSPTR_NULL` 表示服务端让光标消失。
 unsafe extern "C" fn pointer_system_trampoline(
 	context: *mut ffi::rdpContext,
@@ -2046,10 +2079,8 @@ unsafe extern "C" fn pointer_system_trampoline(
 ) -> ffi::BOOL {
 	if let Some(update) = unsafe { pointer.as_ref() }
 		&& update.type_ == 0
-		&& let Ok(mut slot) = unsafe { state_of(context) }.cursor.lock()
 	{
-		*slot = None;
-		tracing::debug!("服务端要求隐藏光标");
+		hide_cursor(unsafe { state_of(context) });
 	}
 	1
 }
@@ -2474,6 +2505,34 @@ mod tests {
 		);
 		let guard = state.cursor.lock().expect("锁不应 poisoned");
 		assert_eq!(guard.as_ref().expect("应当仍有光标").width, 2);
+	}
+
+	/// 服务端要求隐藏光标：序号必须推进，`latest_cursor()` 才能把「隐藏」
+	/// 当成一次状态变化交给界面；重复隐藏不再推进序号。
+	#[test]
+	fn hiding_the_cursor_bumps_the_sequence_once() {
+		let state = ClientState::new();
+		assert!(
+			state.cursor.lock().expect("锁不应 poisoned").is_none(),
+			"初始没有光标"
+		);
+		assert!(
+			read_cursor(&state).is_none(),
+			"还没收到过光标消息时 latest_cursor 应为 None"
+		);
+
+		store_cursor(&state, &mono_bitmap(2), 1, Some(1));
+		let shown = read_cursor(&state).expect("应当有光标");
+		assert!(shown.1.is_some(), "收到位图后应显示");
+
+		hide_cursor(&state);
+		let hidden = read_cursor(&state).expect("隐藏也是一次状态");
+		assert!(hidden.1.is_none(), "隐藏后不再有位图");
+		assert!(hidden.0 > shown.0, "隐藏必须推进序号");
+
+		hide_cursor(&state);
+		let again = read_cursor(&state).expect("仍是隐藏状态");
+		assert_eq!(again.0, hidden.0, "本来就隐藏时不该重复推进序号");
 	}
 
 	/// 缓存满了要还能存新形状，不能因为占满就把后来的形状全丢掉。

@@ -79,7 +79,7 @@ fn main() {
 	for (x, y, label) in STOPS {
 		send(&client, &[InputEvent::PointerMove { x: *x, y: *y }]);
 		pump_for(&client, Duration::from_millis(DWELL_MS));
-		if let Some((seq, sprite)) = client.latest_cursor() {
+		if let Some((seq, Some(sprite))) = client.latest_cursor() {
 			let key = (sprite.width, sprite.height, sprite.hot_x, sprite.hot_y);
 			let fresh = !seen.iter().any(|s| (s.1, s.2, s.3, s.4) == key);
 			// 指针还要落一下，否则某些形状服务端不刷新

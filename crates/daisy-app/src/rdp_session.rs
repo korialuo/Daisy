@@ -346,19 +346,20 @@ impl UiWake {
 /// 换来的是「形状变化绝不丢」。
 #[derive(Debug, Default)]
 struct CursorSlot {
-	inner: std::sync::Mutex<Option<(u64, CursorSprite)>>,
+	inner: std::sync::Mutex<Option<(u64, Option<CursorSprite>)>>,
 }
 
 impl CursorSlot {
-	/// 存入最新一张，覆盖任何还没被取走的旧图。
-	fn put(&self, seq: u64, sprite: CursorSprite) {
+	/// 存入最新状态：`Some(sprite)` 是要显示的光标，`None` 是服务端要求隐藏。
+	/// 覆盖任何还没被取走的旧状态。
+	fn put(&self, seq: u64, sprite: Option<CursorSprite>) {
 		if let Ok(mut slot) = self.inner.lock() {
 			*slot = Some((seq, sprite));
 		}
 	}
 
-	/// 取走当前这张（取走后槽位清空，下次变化才会再填）。
-	fn take(&self) -> Option<(u64, CursorSprite)> {
+	/// 取走当前状态（取走后槽位清空，下次变化才会再填）。
+	fn take(&self) -> Option<(u64, Option<CursorSprite>)> {
 		self.inner.lock().ok().and_then(|mut slot| slot.take())
 	}
 }
@@ -484,8 +485,9 @@ impl RdpSession {
 		latest
 	}
 
-	/// 取走最新一张光标位图。返回 `None` 表示形状没变或还没收到。
-	pub fn take_cursor(&self) -> Option<(u64, CursorSprite)> {
+	/// 取走最新光标状态：`Some((seq, Some(sprite)))` 显示该位图，
+	/// `Some((seq, None))` 隐藏光标，`None` 表示状态没变或还没收到任何光标消息。
+	pub fn take_cursor(&self) -> Option<(u64, Option<CursorSprite>)> {
 		self.cursors.take()
 	}
 
@@ -1082,18 +1084,20 @@ fn run(
 			send_status(RdpStatus::DisplayReady);
 		}
 
-		// 光标位图：形状变了才推。位置**不进通道**——界面直接用自己记的
+		// 光标状态：形状或显隐变了才推。位置**不进通道**——界面直接用自己记的
 		// 本地指针坐标（就是刚发给远端的那些），既精确又零延迟。
 		//
 		// 覆盖式槽（不是通道）：形状是**状态**，丢掉一次「缩放 → 箭头」的
 		// 切换，界面上就会永远停在缩放光标上。真机日志里成片的
 		// 「光标位图被丢弃」就是这么坏的。
+		//
+		// `None` 位图表示服务端要求隐藏（`SYSPTR_NULL`），同样是一次状态变化。
 		if let Some((seq, cursor)) = client.latest_cursor()
 			&& seq != last_cursor_seq
 		{
 			last_cursor_seq = seq;
 			shared.cursors.put(seq, cursor);
-			// 形状变了要重绘：静止桌面没有新帧，不叫醒界面光标会停在旧形状
+			// 形状/显隐变了要重绘：静止桌面没有新帧，不叫醒界面光标会停在旧样子
 			shared.ui.wake();
 		}
 
@@ -1238,17 +1242,29 @@ mod tests {
 		let slot = CursorSlot::default();
 
 		// 第一次：箭头
-		slot.put(1, sprite(32));
+		slot.put(1, Some(sprite(32)));
 		// UI 还没取，紧接着来了缩放光标
-		slot.put(2, sprite(48));
+		slot.put(2, Some(sprite(48)));
 		// 再紧接着又切回箭头（复用同一个形状）
-		slot.put(3, sprite(32));
+		slot.put(3, Some(sprite(32)));
 
 		// 只该拿到最后一次，且序号要对得上
 		let (seq, got) = slot.take().expect("应当拿到最新形状");
 		assert_eq!(seq, 3);
-		assert_eq!(got.width, 32);
+		assert_eq!(got.expect("应当是显示状态").width, 32);
 		// 取走之后槽位清空，不会重复上传同一张
+		assert!(slot.take().is_none(), "取走后应当清空");
+	}
+
+	/// 服务端要求隐藏（`None`）也是一次状态变化，不能被覆盖式槽吞掉。
+	#[test]
+	fn cursor_slot_carries_the_hidden_state() {
+		let slot = CursorSlot::default();
+		slot.put(1, Some(sprite(32)));
+		slot.put(2, None);
+		let (seq, got) = slot.take().expect("应当拿到隐藏状态");
+		assert_eq!(seq, 2);
+		assert!(got.is_none(), "None 表示服务端要求隐藏光标");
 		assert!(slot.take().is_none(), "取走后应当清空");
 	}
 
@@ -1262,7 +1278,7 @@ mod tests {
 				let base = worker * 1000;
 				std::thread::spawn(move || {
 					for i in 0..64u16 {
-						slot.put(base + u64::from(i), sprite(i % 8 + 1));
+						slot.put(base + u64::from(i), Some(sprite(i % 8 + 1)));
 					}
 				})
 			})
@@ -1271,7 +1287,7 @@ mod tests {
 			handle.join().expect("写线程不应 panic");
 		}
 		// 取到的必须是一张完整位图，长度与标称尺寸吻合
-		if let Some((_, got)) = slot.take() {
+		if let Some((_, Some(got))) = slot.take() {
 			assert_eq!(
 				got.pixels.len(),
 				usize::from(got.width) * usize::from(got.height) * 4

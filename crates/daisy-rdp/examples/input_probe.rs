@@ -107,7 +107,7 @@ fn main() {
 /// 渲染出来是为了**肉眼确认形状**：光标很小，打一行「收到 32x32」看不出
 /// 是箭头还是方块，画成字符画一眼就知道解码对不对。
 fn report_cursor(client: &RdpClient) {
-	let Some((seq, sprite)) = client.latest_cursor() else {
+	let Some((seq, Some(sprite))) = client.latest_cursor() else {
 		println!("未收到光标位图");
 		return;
 	};
