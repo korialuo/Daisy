@@ -66,6 +66,14 @@ pub(crate) fn ensure_window_visible(
 	let Some(window) = frame.winit_window() else {
 		return;
 	};
+	// 最大化/全屏窗口不做离屏回中：
+	// - Windows 上最大化窗口的 outer_position 常是屏幕外的负坐标（窗口不可见
+	//   边框伸到屏幕外，GetWindowRect 返回如 (-8, -8)），按「左上角在显示器内」
+	//   判会误判成离屏；
+	// - 而且对最大化窗口发 OuterPosition 会先取消最大化，窗口直接缩回正常大小。
+	if window.is_maximized() || window.fullscreen().is_some() {
+		return;
+	}
 	// Wayland 等平台拿不到位置—— compositor 自己摆放，不存在我们的问题
 	let Ok(position) = window.outer_position() else {
 		return;
