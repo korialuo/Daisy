@@ -139,6 +139,19 @@ pub enum Theme {
 /// 1GB 量级；而 20 万行 ≈ 5700 屏，足够翻出任何编译/部署日志。
 pub const SCROLLBACK_RANGE: std::ops::RangeInclusive<u32> = 100..=200_000;
 
+/// 侧边栏默认宽度（逻辑点）。
+///
+/// 300 而不是 250：15px 字号下 `Administrator@192.0.2.20:3389` 这类
+/// 「用户@地址:端口」在 250 里放不下，会被截成半截。
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 300.0;
+
+/// 侧边栏宽度的允许区间（逻辑点）。
+///
+/// 下限比 egui 面板默认的最小值（96）大一些：再窄，「新建主机」和
+/// 「新建分组」两枚按钮（各需 96 与约 78，加上间距）就挤不下，文字会被截断。
+/// 上限只是兜底，防止手改配置把整个窗口占满；实际可用宽度仍由窗口自身再夹一层。
+pub const SIDEBAR_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 200.0..=600.0;
+
 /// 终端外观与行为偏好。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -270,6 +283,8 @@ pub struct AppConfig {
 	pub ui_scale: f32,
 	/// 上次退出时的窗口尺寸。
 	pub window: WindowConfig,
+	/// 左侧边栏宽度（逻辑点）。拖动侧栏边缘调整后保存，下次启动恢复。
+	pub sidebar_width: f32,
 }
 
 impl Default for AppConfig {
@@ -281,6 +296,7 @@ impl Default for AppConfig {
 			terminal: TerminalConfig::default(),
 			ui_scale: 1.0,
 			window: WindowConfig::default(),
+			sidebar_width: SIDEBAR_DEFAULT_WIDTH,
 		}
 	}
 }
@@ -404,7 +420,28 @@ impl AppConfig {
 			)));
 		}
 
+		if !self.sidebar_width.is_finite() {
+			return Err(CoreError::InvalidConfig(format!(
+				"侧边栏宽度需为有限数，收到 {}",
+				self.sidebar_width
+			)));
+		}
+
 		Ok(())
+	}
+
+	/// 实际生效的侧边栏宽度（逻辑点），已夹到 [`SIDEBAR_WIDTH_RANGE`]。
+	///
+	/// 与 [`TerminalConfig::scrollback_lines`] 同款兜底：手改配置写个过小或
+	/// 过大的值不会让整份配置加载失败，而是夹到允许区间。
+	#[must_use]
+	pub fn sidebar_width_points(&self) -> f32 {
+		if self.sidebar_width.is_finite() {
+			self.sidebar_width
+				.clamp(*SIDEBAR_WIDTH_RANGE.start(), *SIDEBAR_WIDTH_RANGE.end())
+		} else {
+			SIDEBAR_DEFAULT_WIDTH
+		}
 	}
 }
 
@@ -568,6 +605,8 @@ mod tests {
 		assert_eq!(config.theme, Theme::System);
 		// 老配置文件里没有 [window]：必须落到默认尺寸，而不是 0×0
 		assert_eq!(config.window, WindowConfig::default());
+		// 老配置文件里没有 sidebar_width：必须落到默认宽度，而不是 0
+		assert_eq!(config.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
 	}
 
 	#[test]
@@ -623,6 +662,47 @@ mod tests {
 			..AppConfig::default()
 		};
 		assert!(config.validate().is_err(), "0 宽应被拒绝");
+	}
+
+	#[test]
+	fn sidebar_width_round_trips_through_toml() {
+		let config = AppConfig {
+			sidebar_width: 420.0,
+			..AppConfig::default()
+		};
+		let raw = config.to_toml_string().expect("序列化失败");
+		assert!(raw.contains("sidebar_width"), "应写出 sidebar_width：{raw}");
+		let back = AppConfig::from_toml_str(&raw).expect("反序列化失败");
+		assert_eq!(back.sidebar_width, 420.0);
+	}
+
+	#[test]
+	fn sidebar_width_is_clamped_to_range() {
+		let with_width = |width: f32| AppConfig {
+			sidebar_width: width,
+			..AppConfig::default()
+		};
+		assert_eq!(
+			with_width(10.0).sidebar_width_points(),
+			*SIDEBAR_WIDTH_RANGE.start()
+		);
+		assert_eq!(
+			with_width(10_000.0).sidebar_width_points(),
+			*SIDEBAR_WIDTH_RANGE.end()
+		);
+		assert_eq!(with_width(350.0).sidebar_width_points(), 350.0);
+		assert_eq!(
+			with_width(f32::NAN).sidebar_width_points(),
+			SIDEBAR_DEFAULT_WIDTH
+		);
+		assert!(
+			with_width(f32::NAN).validate().is_err(),
+			"NaN 侧边栏宽度应被拒绝"
+		);
+		assert!(
+			with_width(-50.0).validate().is_ok(),
+			"有限但越界的值应夹到区间，而不是拒绝整份配置"
+		);
 	}
 
 	#[test]

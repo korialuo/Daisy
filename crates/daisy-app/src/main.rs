@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use daisy_core::config::{AppConfig, AppPaths};
+use daisy_core::config::{AppConfig, AppPaths, SIDEBAR_WIDTH_RANGE};
 use daisy_core::logging::{self, Logging};
 use daisy_core::model::{AuthMethod, Group, Host, Protocol, Proxy, Resolution, ScaleSettings};
 use daisy_net::{ProxyAuth, ProxyEndpoint, build_dialer};
@@ -118,12 +118,6 @@ const WINDOW_SIZE_SAVE_DELAY: Duration = Duration::from_millis(600);
 
 /// 等待落盘期间的重绘间隔。
 const WINDOW_SIZE_REPAINT: Duration = Duration::from_millis(120);
-
-/// 侧边栏默认宽度。
-///
-/// 300 而不是 250：15px 字号下 `Administrator@192.0.2.20:3389` 这类
-/// 「用户@地址:端口」在 250 里放不下，会被截成半截。
-const SIDEBAR_WIDTH: f32 = 300.0;
 
 /// 烟雾测试下的窗口位置。固定住才能做可复现的自动化截图。
 const SMOKE_WINDOW_POS: [f32; 2] = [80.0, 80.0];
@@ -705,6 +699,8 @@ struct DaisyApp {
 	smoke_term_at: Option<Instant>,
 	/// 观察到但还没落盘的窗口几何（尺寸 + 位置），以及它从哪一刻开始稳定。
 	window_geometry_pending: Option<(WindowGeometry, Instant)>,
+	/// 观察到但还没落盘的侧边栏宽度，以及它从哪一刻开始稳定。
+	sidebar_width_pending: Option<(f32, Instant)>,
 	/// 最近一次处于**正常状态**（非最大化、非全屏）时看到的窗口几何。
 	///
 	/// 最大化/全屏时整屏尺寸不能写进配置；但用户可能「拖完就最大化然后
@@ -786,6 +782,7 @@ impl DaisyApp {
 			smoke_term_sent: false,
 			smoke_term_at: None,
 			window_geometry_pending: None,
+			sidebar_width_pending: None,
 			last_normal_geometry: None,
 			window_geometry_ticks: 0,
 			smoke_resize_at: smoke_resize_size().map(|_| Instant::now() + SMOKE_RESIZE_DELAY),
@@ -1249,6 +1246,46 @@ impl DaisyApp {
 		}
 	}
 
+	/// 记住侧边栏宽度（逻辑点）。
+	///
+	/// 规则与 [`Self::remember_window_geometry`] 一致：
+	/// ① **冒烟测试不记**——固定布局便于截图比对；
+	/// ② 拖动过程中宽度每帧都在变，稳定 `WINDOW_SIZE_SAVE_DELAY` 后才写进
+	///    配置（由下一帧 `sync_config` 落盘），避免拖一下写几十次配置文件；
+	/// ③ 关窗时由 [`Self::persist_window_geometry_now`] 把还在防抖中的宽度一并落盘。
+	fn remember_sidebar_width(&mut self, ctx: &egui::Context, width: f32) {
+		if self.smoke_deadline.is_some() {
+			return;
+		}
+		if !width.is_finite() || width <= 0.0 {
+			return;
+		}
+		let width = width.round();
+		if (width - self.config.sidebar_width).abs() < 1.0 {
+			self.sidebar_width_pending = None;
+			return;
+		}
+		match self.sidebar_width_pending {
+			// 宽度没再变，且已经安静够久 → 写进配置（下一帧 `sync_config` 落盘）
+			Some((pending, since)) if (pending - width).abs() < 0.5 => {
+				if since.elapsed() >= WINDOW_SIZE_SAVE_DELAY {
+					self.config.sidebar_width = width;
+					self.sidebar_width_pending = None;
+					// 本帧的 `sync_config` 已经跑过，叫醒下一帧去写盘
+					ctx.request_repaint();
+					tracing::debug!("已记住侧边栏宽度：{width}");
+				} else {
+					ctx.request_repaint_after(WINDOW_SIZE_REPAINT);
+				}
+			},
+			// 刚开始变（或又变了）：重新计时
+			_ => {
+				self.sidebar_width_pending = Some((width, Instant::now()));
+				ctx.request_repaint_after(WINDOW_SIZE_REPAINT);
+			},
+		}
+	}
+
 	/// 关闭前立即把当前窗口几何写进配置并落盘。
 	///
 	/// 窗口刚被拖动/缩放就马上关闭时可能还没到 600ms 的稳定期；
@@ -1256,6 +1293,10 @@ impl DaisyApp {
 	fn persist_window_geometry_now(&mut self, ctx: &egui::Context) {
 		if self.smoke_deadline.is_some() {
 			return;
+		}
+		// 侧边栏宽度可能还在防抖等待中；关窗前把最后一帧看到的宽度补进配置
+		if let Some((width, _)) = self.sidebar_width_pending.take() {
+			self.config.sidebar_width = width;
 		}
 		let fullscreen = ctx.input(|input| input.viewport().fullscreen);
 		if let Some(fullscreen) = fullscreen {
@@ -1282,12 +1323,13 @@ impl DaisyApp {
 		}
 		self.window_geometry_pending = None;
 		tracing::info!(
-			"[窗口] 关闭前保存几何：{}×{} @ {:?} fullscreen={} maximized={}",
+			"[窗口] 关闭前保存几何：{}×{} @ {:?} fullscreen={} maximized={} sidebar_width={}",
 			self.config.window.width,
 			self.config.window.height,
 			self.config.window.position,
 			self.config.window.fullscreen,
 			self.config.window.maximized,
+			self.config.sidebar_width,
 		);
 		if let Err(error) = self.config.save(&self.paths.config_file()) {
 			tracing::warn!("关闭前保存窗口几何失败：{error}");
@@ -2282,12 +2324,17 @@ impl eframe::App for DaisyApp {
 		}
 
 		// ---- 侧边栏 ----
-		egui::Panel::left("sidebar")
+		// 宽度存进配置（逻辑点）：egui 自己只在内存里记，进程退出就丢。
+		// 最小宽度由 `SIDEBAR_WIDTH_RANGE` 限定，比默认的 96 更大一些，
+		// 避免按钮挤到截断。
+		let sidebar = egui::Panel::left("sidebar")
 			.frame(
 				panel_frame(tokens.bg_surface, 10, 10)
 					.stroke(egui::Stroke::new(0.5, tokens.border)),
 			)
-			.default_size(SIDEBAR_WIDTH)
+			.default_size(self.config.sidebar_width_points())
+			.min_size(*SIDEBAR_WIDTH_RANGE.start())
+			.max_size(*SIDEBAR_WIDTH_RANGE.end())
 			.resizable(true)
 			.show(ui, |ui| {
 				if let Some(error) = &self.store_error {
@@ -2372,6 +2419,7 @@ impl eframe::App for DaisyApp {
 					},
 				}
 			});
+		self.remember_sidebar_width(ui.ctx(), sidebar.response.rect.width());
 
 		// ---- 标签页栏 ----
 		// 只在内容区上方：侧边栏是独立的一列，标签不该骑在分组树上。
