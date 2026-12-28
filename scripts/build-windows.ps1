@@ -61,15 +61,19 @@ Write-Step "FreeRDP：$($freerdp.FullName)"
 # 「freerdp/freerdp.h file not found」，很难看出是产物不完整。在这里提前拦下。
 $freerdpHeader = Join-Path $freerdp.FullName 'include\freerdp3\freerdp\freerdp.h'
 $winprHeader = Join-Path $freerdp.FullName 'include\winpr3\winpr\winpr.h'
-if (-not (Test-Path $freerdpHeader) -or -not (Test-Path $winprHeader)) {
+$missing = @($freerdpHeader, $winprHeader) | Where-Object { -not (Test-Path $_) }
+if ($missing.Count -gt 0) {
     Write-Error @"
 FreeRDP 产物目录不完整：$($freerdp.FullName)
 
-缺少 $($freerdpHeader)
-   或 $($winprHeader)（bindgen 解析头文件必需）。
+缺少头文件（bindgen 解析头文件必需）：
+  $($missing -join "`r`n  ")
 
-重新产出完整的静态库 + 头文件：
-  pwsh -ExecutionPolicy Bypass -File scripts\build-freerdp.ps1 -Arch $Arch
+修复二选一：
+  a) 从有完整产物的机器拷贝整个 freerdp-windows-$Arch 目录（含 include 与 lib），
+     放到本仓库 vendor\dist\ 下；
+  b) 本机重新产出：
+     pwsh -ExecutionPolicy Bypass -File scripts\build-freerdp.ps1 -Arch $Arch
 "@
 }
 
