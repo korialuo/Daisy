@@ -808,19 +808,18 @@ pub struct RdpView {
 	texture: Option<egui::TextureHandle>,
 	/// 纹理对应的帧序号，用来跳过重复上传。
 	uploaded_seq: u64,
-	/// 服务端下发的 Windows 光标（已上传成纹理）。
-	cursor_texture: Option<egui::TextureHandle>,
+	/// 服务端下发的 Windows 光标（注册成系统自定义光标，不是画进画面帧）。
+	///
+	/// `eframe` 按 `Arc` 指针去重，复用同一个 `CustomCursorImage` 不会每帧
+	/// 重复向 OS 上传位图。
+	cursor_image: Option<egui::CustomCursorImage>,
 	/// 服务端是否明确要求**隐藏**光标（`SYSPTR_NULL`）。
 	///
-	/// 为真时不画远端光标位图，但本机光标在画布上仍必须藏住——
+	/// 为真时不显示远端光标，但本机光标在画布上仍必须藏住——
 	/// 服务端要的是「完全看不到指针」，不是「换回本机箭头」。
 	cursor_hidden: bool,
-	/// 已上传光标的序号，用来跳过重复上传。
+	/// 已应用光标的序号，用来跳过重复处理。
 	cursor_seq: u64,
-	/// 光标位图的像素尺寸（远端桌面像素）。
-	cursor_px: [u16; 2],
-	/// 光标热点：位图里哪个像素对应指针位置。
-	cursor_hotspot: [u16; 2],
 	/// 当前画面的像素尺寸（绘制时按它做等比缩放）。
 	frame_size: [u32; 2],
 	/// 上一次发给远端的桌面坐标。
@@ -1295,11 +1294,9 @@ impl RdpView {
 			state: ViewState::Connecting,
 			texture: None,
 			uploaded_seq: 0,
-			cursor_texture: None,
+			cursor_image: None,
 			cursor_hidden: false,
 			cursor_seq: 0,
-			cursor_px: [0, 0],
-			cursor_hotspot: [0, 0],
 			frame_size,
 			last_pointer: None,
 			wheel_accum: egui::Vec2::ZERO,
@@ -1699,7 +1696,7 @@ impl RdpView {
 	/// 用户会以为「还连着，只是不能操作」。
 	fn drop_frames(&mut self) {
 		self.texture = None;
-		self.cursor_texture = None;
+		self.cursor_image = None;
 		self.cursor_hidden = false;
 		self.uploaded_seq = 0;
 		self.cursor_seq = 0;
@@ -2277,7 +2274,7 @@ impl RdpView {
 
 		// 光标：形状或显隐变了才来；`None` 表示服务端要求隐藏
 		if let Some((seq, cursor)) = self.session.take_cursor() {
-			self.upload_cursor(ctx, seq, cursor.as_ref());
+			self.upload_cursor(seq, cursor.as_ref());
 		}
 
 		// ---- 剪贴板自动双向同步 ----
@@ -2793,46 +2790,38 @@ impl RdpView {
 				});
 		}
 	}
-	/// 应用服务端的光标状态：`Some(sprite)` 上传成纹理，`None` 隐藏光标。
-	fn upload_cursor(
-		&mut self,
-		ctx: &egui::Context,
-		seq: u64,
-		cursor: Option<&daisy_rdp::CursorSprite>,
-	) {
+	/// 应用服务端的光标状态：`Some(sprite)` 注册成系统光标，`None` 隐藏光标。
+	fn upload_cursor(&mut self, seq: u64, cursor: Option<&daisy_rdp::CursorSprite>) {
 		if seq == self.cursor_seq {
 			return;
 		}
 		self.cursor_seq = seq;
 		let Some(cursor) = cursor else {
 			// 服务端让光标消失（全屏视频、触摸模式等）：丢掉旧位图，
-			// 别把上一张过期形状继续画在屏幕上
+			// 别把上一张过期形状继续显示
 			self.cursor_hidden = true;
-			self.cursor_texture = None;
+			self.cursor_image = None;
 			tracing::debug!("服务端要求隐藏光标");
 			return;
 		};
 		self.cursor_hidden = false;
-		let image = egui::ColorImage::from_rgba_unmultiplied(
-			[cursor.width as usize, cursor.height as usize],
-			&cursor.pixels,
-		);
-		// 光标要保持像素锐利：放大时用线性过滤会糊成一小团
-		let options = egui::TextureOptions::NEAREST;
-		match &mut self.cursor_texture {
-			Some(handle) => handle.set(image, options),
-			None => {
-				self.cursor_texture = Some(ctx.load_texture("daisy-rdp-cursor", image, options));
-			},
-		}
-		self.cursor_px = [cursor.width, cursor.height];
-		self.cursor_hotspot = [cursor.hot_x, cursor.hot_y];
+		// `CursorSprite::pixels` 是直通 RGBA，正好是 `CustomCursorImage` 要的格式；
+		// 热点夹在尺寸内，避免 winit 的 `HotspotOutOfBounds` 让整张光标失效。
+		let hotspot = [
+			cursor.hot_x.min(cursor.width.saturating_sub(1)),
+			cursor.hot_y.min(cursor.height.saturating_sub(1)),
+		];
+		self.cursor_image = Some(egui::CustomCursorImage {
+			rgba: cursor.pixels.clone().into(),
+			size: [cursor.width, cursor.height],
+			hotspot,
+		});
 		tracing::debug!(
-			"已更新光标纹理：{}x{} 热点({}, {})",
+			"已更新系统光标：{}x{} 热点({}, {})",
 			cursor.width,
 			cursor.height,
-			cursor.hot_x,
-			cursor.hot_y
+			hotspot[0],
+			hotspot[1]
 		);
 	}
 
@@ -3246,31 +3235,32 @@ impl RdpView {
 		}
 	}
 
-	/// 把 Windows 光标画到画面上，并在画出来之后隐藏本机光标。
+	/// 把 Windows 光标注册成**系统光标**（硬件光标层），而不是画进画面帧。
 	///
-	/// **位置只用本地指针的**：`gdi.cursor_x/y` 看着像服务端坐标，实测发完
-	/// 移动事件它也不更新（一直是 (0,0)），拿来兜底只会把光标画到左上角。
-	/// 本地坐标（[`Self::last_pointer`]）正是我们发给远端的那一个，
-	/// 既精确又没有延迟。
+	/// ## 为什么不能再画进画面
+	/// 旧实现把光标位图贴进 egui 帧并 `set_cursor_icon(None)` 藏掉系统箭头。
+	/// 单级尚可，两级嵌套（本机 → A → B）时延极大：A 上的 B 光标必须等
+	/// A 重绘 → A 桌面截屏/编码 → A→本机回传 → 本机重绘才动一下，相当于
+	/// 把光标绑在整条 RDP 画面管线上（2×RTT + 两级帧率 + 两级帧合并）。
+	/// mstsc 不慢正是因为光标走 OS/DWM 硬件层，位置由本机指针直接决定，
+	/// 跟远端画面回传无关。
 	///
-	/// **隐藏本机光标是有条件的**：拿不到远端光标位图前不能藏，否则用户
-	/// 会在画面上看不到任何指针。拿到之后必须藏——两个箭头叠在一起既难看
-	/// 又会让人以为点不准。
+	/// 现在通过 [`egui::Context::set_cursor_image`] 安装自定义光标：OS 直接
+	/// 按当前指针位置绘制，不等本帧重绘也不等画面回传；嵌套时 A 的 RDP
+	/// 服务端还会通过独立的 pointer 消息把形状/位置转发给本机，同样零画面延迟。
 	///
-	/// **指针移出画面就不画**，本机光标也会自动回来（`set_cursor_icon` 是
-	/// 每帧生效的，不设就是恢复默认）。不这样做的话，远端光标会僵在画面
-	/// 边缘不动，用户把鼠标移到标签栏/侧边栏时还留着个假指针在那儿。
+	/// `set_cursor_image` 在 `PlatformOutput` 里是 sticky 的，所以每帧开头
+	/// 必须先清空，只有满足全部条件时才重新设上；否则移出画布后远端光标
+	/// 会一直贴在工具栏/侧边栏上。
 	fn draw_cursor(&mut self, ui: &mut egui::Ui, image_rect: egui::Rect, clip: Option<egui::Rect>) {
-		// **窗口不是活动窗口时不画远端光标**。
-		//
+		ui.ctx().set_cursor_image(None);
+		// **窗口不是活动窗口时不接管光标**。
 		// 这时 macOS 会强制显示本机的箭头光标（隐藏会被系统重置），
-		// 而我们若照旧把远端光标叠上去，用户就同时看到两个指针——
-		// 真机反馈的「两个不同形状指针并存」正是这种情形：
-		// 他切去看 Finder，Daisy 还在后面，指针恰好落在画面上。
+		// 而我们若照旧套上远端光标，用户就同时看到两个指针。
 		if !ui.ctx().input(|input| input.focused) {
 			return;
 		}
-		// 指针不在画面上（甚至不在窗口上）：不画、也不藏本机光标
+		// 指针不在画面上（甚至不在窗口上）：交还本机光标
 		if !pointer_over_desktop(image_rect, ui.ctx().pointer_latest_pos()) {
 			return;
 		}
@@ -3281,64 +3271,32 @@ impl RdpView {
 			return;
 		}
 		// 指针被浮在画面上方的层接住了（分辨率/缩放下拉、右键菜单、tooltip）：
-		// 远端光标会画在弹层**底下**，本机光标又被藏起——两头都看不见，
-		// 用户看到的就是「菜单里没有光标」。此时光标交还本机。
-		// 注意 `layer_id_at` 只查登记过的 Area 层，指针在画布上时返回
-		// `None`（Background 不在册），不能把它当成「指针不在画布」。
-		if let Some(pos) = ui.ctx().pointer_latest_pos() {
-			match ui.ctx().layer_id_at(pos) {
-				Some(top) if top != ui.layer_id() => return,
-				_ => {},
-			}
+		// 此时交还本机光标。注意 `layer_id_at` 只查登记过的 Area 层，指针在
+		// 画布上时返回 `None`（Background 不在册），不能当成「有东西挡着」。
+		if let Some(pos) = ui.ctx().pointer_latest_pos()
+			&& matches!(ui.ctx().layer_id_at(pos), Some(top) if top != ui.layer_id())
+		{
+			return;
 		}
-		// 服务端主动隐藏了光标：不画位图，但本机光标也必须保持隐藏，
-		// 否则会露出系统箭头——远端要的是画面上完全看不到指针
+		// 服务端主动隐藏了光标：不显示任何位图，但本机光标也必须保持隐藏
 		if self.cursor_hidden {
 			ui.ctx().set_cursor_icon(egui::CursorIcon::None);
 			self.hide_local_cursor = true;
 			return;
 		}
-		let Some(texture) = self.cursor_texture.as_ref().map(|handle| handle.id()) else {
+		let Some(image) = self.cursor_image.clone() else {
 			return;
 		};
-		// 还没发过任何移动事件时不知道指针在哪儿，此时不画（而不是画在 0,0）
-		let Some((x, y)) = self.last_pointer else {
-			return;
-		};
-		let Some(rect) = cursor_rect(
-			image_rect,
-			self.frame_size,
-			(x, y),
-			(self.cursor_px[0], self.cursor_px[1]),
-			(self.cursor_hotspot[0], self.cursor_hotspot[1]),
-		) else {
-			return;
-		};
-
-		// 光标位图会伸出画面矩形（指针贴边时）：裁到「画面 ∩ 当前可视区」，
-		// 别溢到居中的留白或滚动条上
-		let mut clip_rect = image_rect.intersect(ui.clip_rect());
-		if let Some(clip) = clip {
-			clip_rect = clip_rect.intersect(clip);
-		}
-		ui.painter().with_clip_rect(clip_rect).image(
-			texture,
-			rect,
-			full_uv(),
-			egui::Color32::WHITE,
-		);
-		// 本机光标必须藏掉（两个箭头叠着既难看又让人以为点不准）。
-		// 这里先设一次，`ui()` 末尾还会再设一次——期间工具栏/面板/窗口
-		// 边框都可能再调 `set_cursor_icon`（egui 是「最后写入者赢」），
-		// 只设一次的话，落在这些控件上时本机箭头又会冒出来。
-		ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+		ui.ctx().set_cursor_image(Some(image));
+		// 不支持位图光标的后端会回退到这里；正常后端位图优先
+		ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
 		self.hide_local_cursor = true;
 	}
 
 	/// 追踪本帧指针位置：逐条转发 `PointerMove` 并更新 [`Self::last_pointer`]。
 	///
-	/// 必须在 `draw_cursor` 之前调用：远端光标是本地按 `last_pointer` 画的，
-	/// 放到后面的 `input()` 里更新会让光标永远落后一帧（快速移动时发涩）。
+	/// 把本帧最终坐标先记进 `last_pointer`（`pointer_button` 要拿它算按键
+	/// 坐标），再去处理 `input()`；远端光标本身走系统光标层、不依赖这里。
 	///
 	/// **逐条消费本帧的 `Event::PointerMoved`**，而不只取 `pointer_latest_pos()`：
 	/// egui 一帧里可能攒了多条系统原始鼠标移动事件，旧的「一帧只发最后一个
@@ -3717,46 +3675,6 @@ impl RdpView {
 /// 只有拿指针实际位置和绘制矩形求交才准。
 fn pointer_over_desktop(image_rect: egui::Rect, pos: Option<egui::Pos2>) -> bool {
 	pos.is_some_and(|pos| image_rect.contains(pos))
-}
-
-/// 光标位图该画在哪儿。
-///
-/// 光标位图是**远端桌面像素**，画面却被缩放/居中绘制，所以要按画面尺寸与
-/// 桌面尺寸的比例换算。**热点必须参与计算**——它标出位图里哪个像素才是
-/// 指针位置；少了这一步，箭头尖端会整体偏离真实点击点。
-///
-/// 退化几何（画面尺寸为 0、桌面尺寸为 0）返回 `None`。
-fn cursor_rect(
-	image_rect: egui::Rect,
-	frame_size: [u32; 2],
-	desktop: (u16, u16),
-	sprite_px: (u16, u16),
-	hotspot: (u16, u16),
-) -> Option<egui::Rect> {
-	let size = image_rect.size();
-	let (frame_w, frame_h) = (frame_size[0], frame_size[1]);
-	if frame_w == 0 || frame_h == 0 || size.x <= 0.0 || size.y <= 0.0 {
-		return None;
-	}
-	let (sprite_w, sprite_h) = (sprite_px.0 as f32, sprite_px.1 as f32);
-	if sprite_w <= 0.0 || sprite_h <= 0.0 {
-		return None;
-	}
-
-	// 每「桌面像素」对应多少逻辑点
-	let scale = egui::vec2(size.x / frame_w as f32, size.y / frame_h as f32);
-	let tip = egui::pos2(
-		image_rect.min.x + f32::from(desktop.0) * scale.x,
-		image_rect.min.y + f32::from(desktop.1) * scale.y,
-	);
-	let top_left = egui::pos2(
-		tip.x - f32::from(hotspot.0) * scale.x,
-		tip.y - f32::from(hotspot.1) * scale.y,
-	);
-	Some(egui::Rect::from_min_size(
-		top_left,
-		egui::vec2(sprite_w * scale.x, sprite_h * scale.y),
-	))
 }
 
 /// 把界面坐标换算成远端桌面坐标。
@@ -5202,55 +5120,6 @@ mod tests {
 		);
 	}
 
-	/// 1:1（画面像素 = 桌面像素）时光标按原尺寸贴，热点对齐指针。
-	#[test]
-	fn cursor_rect_at_native_scale() {
-		let image = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1024.0, 768.0));
-		let rect =
-			cursor_rect(image, [1024, 768], (100, 200), (32, 32), (0, 0)).expect("1:1 应算得出来");
-		assert_eq!(rect.min, egui::pos2(100.0, 200.0));
-		assert_eq!(rect.size(), egui::vec2(32.0, 32.0));
-	}
-
-	/// 缩小一半时，光标也要跟着缩到一半——否则会是个巨大的糊块。
-	#[test]
-	fn cursor_rect_follows_the_frame_scale() {
-		let image = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(512.0, 384.0));
-		let rect =
-			cursor_rect(image, [1024, 768], (100, 200), (32, 32), (0, 0)).expect("应算得出来");
-		assert_eq!(rect.size(), egui::vec2(16.0, 16.0));
-		assert_eq!(rect.min, egui::pos2(50.0, 100.0));
-	}
-
-	/// 热点偏移：箭头尖端要落在指针上，所以左上角要**减去**热点。
-	#[test]
-	fn cursor_rect_offsets_by_hotspot() {
-		let image = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1024.0, 768.0));
-		let rect =
-			cursor_rect(image, [1024, 768], (100, 200), (32, 32), (3, 5)).expect("应算得出来");
-		assert_eq!(rect.min, egui::pos2(97.0, 195.0));
-		assert_eq!(rect.size(), egui::vec2(32.0, 32.0));
-	}
-
-	/// 画面在窗口里有偏移时（居中留边），光标位置也要跟着偏。
-	#[test]
-	fn cursor_rect_respects_letterbox_offset() {
-		let image = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(612.0, 484.0));
-		let rect = cursor_rect(image, [1024, 768], (0, 0), (32, 32), (0, 0)).expect("应算得出来");
-		assert_eq!(rect.min, egui::pos2(100.0, 100.0));
-	}
-
-	#[test]
-	fn cursor_rect_rejects_degenerate_geometry() {
-		let image = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
-		assert!(cursor_rect(image, [0, 768], (1, 1), (32, 32), (0, 0)).is_none());
-		assert!(cursor_rect(image, [1024, 0], (1, 1), (32, 32), (0, 0)).is_none());
-		// 位图尺寸未知时也不画（宁可不画，也不要画一个 0×0 的东西）
-		assert!(cursor_rect(image, [1024, 768], (1, 1), (0, 0), (0, 0)).is_none());
-		let empty = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.0, 0.0));
-		assert!(cursor_rect(empty, [1024, 768], (1, 1), (32, 32), (0, 0)).is_none());
-	}
-
 	// ---- 键鼠事件 ----
 
 	/// 居中且带留白的画面：400×300 点画 1600×1200 的桌面。
@@ -5543,10 +5412,7 @@ mod tests {
 			image.clone(),
 			egui::TextureOptions::NEAREST,
 		));
-		view.cursor_texture =
-			Some(ctx.load_texture("daisy-test-cursor", image, egui::TextureOptions::NEAREST));
-		view.cursor_px = [16, 16];
-		view.cursor_hotspot = [0, 0];
+		view.cursor_image = Some(test_cursor_image());
 		view.last_pointer = Some((8, 8));
 		view.state = ViewState::Ended {
 			reason: "测试断开".to_string(),
@@ -5574,6 +5440,18 @@ mod tests {
 			egui::CursorIcon::None,
 			"冻结的画面不该藏起本机光标，否则用户会觉得鼠标卡住不动"
 		);
+		assert!(
+			output.platform_output.cursor_image.is_none(),
+			"冻结的画面不该再套上远端系统光标"
+		);
+	}
+
+	fn test_cursor_image() -> egui::CustomCursorImage {
+		egui::CustomCursorImage {
+			rgba: std::sync::Arc::from(vec![255u8; 16 * 16 * 4]),
+			size: [16, 16],
+			hotspot: [0, 0],
+		}
 	}
 
 	/// 测试用的假弹层：更高图层（Middle）里一块 100×100 的悬停区，
@@ -5614,11 +5492,8 @@ mod tests {
 			image.clone(),
 			egui::TextureOptions::NEAREST,
 		));
-		view.cursor_texture =
-			Some(ctx.load_texture("daisy-test-cursor", image, egui::TextureOptions::NEAREST));
+		view.cursor_image = Some(test_cursor_image());
 		view.frame_size = [64, 64];
-		view.cursor_px = [16, 16];
-		view.cursor_hotspot = [0, 0];
 		view.last_pointer = Some((32, 32));
 
 		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
@@ -5647,7 +5522,11 @@ mod tests {
 		assert_ne!(
 			output.platform_output.cursor_icon,
 			egui::CursorIcon::None,
-			"指针在弹层上时本机光标必须可见——远端光标此刻画在弹层底下"
+			"指针在弹层上时本机光标必须可见"
+		);
+		assert!(
+			output.platform_output.cursor_image.is_none(),
+			"指针在弹层上时必须交还本机光标，不能继续套着远端位图"
 		);
 	}
 
@@ -5675,11 +5554,8 @@ mod tests {
 			image.clone(),
 			egui::TextureOptions::NEAREST,
 		));
-		view.cursor_texture =
-			Some(ctx.load_texture("daisy-test-cursor", image, egui::TextureOptions::NEAREST));
+		view.cursor_image = Some(test_cursor_image());
 		view.frame_size = [64, 64];
-		view.cursor_px = [16, 16];
-		view.cursor_hotspot = [0, 0];
 		view.last_pointer = Some((32, 32));
 
 		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
@@ -5704,10 +5580,9 @@ mod tests {
 		});
 		output.textures_delta.clear();
 
-		assert_eq!(
-			output.platform_output.cursor_icon,
-			egui::CursorIcon::None,
-			"指针在画面上（弹层之外）时远端光标照常接管"
+		assert!(
+			output.platform_output.cursor_image.is_some(),
+			"指针在画面上（弹层之外）时应装上远端系统光标"
 		);
 	}
 
@@ -5741,13 +5616,13 @@ mod tests {
 			hot_y: 0,
 			pixels: vec![255; 16 * 16 * 4],
 		};
-		view.upload_cursor(&ctx, 1, Some(&sprite));
-		assert!(!view.cursor_hidden && view.cursor_texture.is_some());
+		view.upload_cursor(1, Some(&sprite));
+		assert!(!view.cursor_hidden && view.cursor_image.is_some());
 
 		// 服务端要求隐藏：旧位图必须丢掉，不能继续展示过期形状
-		view.upload_cursor(&ctx, 2, None);
+		view.upload_cursor(2, None);
 		assert!(view.cursor_hidden);
-		assert!(view.cursor_texture.is_none());
+		assert!(view.cursor_image.is_none());
 
 		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
 		let mut input = egui::RawInput {
@@ -5767,196 +5642,96 @@ mod tests {
 			egui::CursorIcon::None,
 			"服务端要求隐藏时本机箭头也不能露出来"
 		);
+		assert!(
+			output.platform_output.cursor_image.is_none(),
+			"服务端要求隐藏时不能继续套着远端光标位图"
+		);
 
-		// 服务端恢复显示：隐藏解除、纹理重建
-		view.upload_cursor(&ctx, 3, Some(&sprite));
+		// 服务端恢复显示：隐藏解除、位图重建
+		view.upload_cursor(3, Some(&sprite));
 		assert!(!view.cursor_hidden);
-		assert!(view.cursor_texture.is_some());
+		assert!(view.cursor_image.is_some());
 	}
 
-	/// 指针贴边时，光标位图必须裁在画面矩形内，不能溢到居中的留白上。
+	/// 注册成系统光标时，RGBA 必须是直通的、尺寸与热点要合法。
+	/// winit 对热点越界会直接拒绝整张光标，所以服务端给越界热点时必须夹住。
 	#[test]
-	fn cursor_bitmap_is_clipped_to_the_frame_rectangle() {
-		fn contains_texture(shape: &egui::epaint::Shape, texture: egui::TextureId) -> bool {
-			use egui::epaint::Shape;
-			match shape {
-				Shape::Mesh(mesh) => mesh.texture_id == texture,
-				Shape::Vec(shapes) => shapes.iter().any(|shape| contains_texture(shape, texture)),
-				_ => false,
-			}
-		}
-
-		let ctx = egui::Context::default();
+	fn uploaded_cursor_image_has_valid_hotspot_and_rgba() {
 		let mut params = ConnectionParams::new("127.0.0.1", "daisy", "x");
 		params.port = 1;
 		let mut view = RdpView::new(
-			"裁剪".to_string(),
+			"系统光标".to_string(),
 			params,
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
 			1.0,
 		);
-
-		let image = egui::ColorImage::new([64, 64], vec![egui::Color32::RED; 64 * 64]);
-		view.texture = Some(ctx.load_texture(
-			"daisy-test-frame",
-			image.clone(),
-			egui::TextureOptions::NEAREST,
-		));
-		let cursor_texture =
-			ctx.load_texture("daisy-test-cursor", image, egui::TextureOptions::NEAREST);
-		let cursor_id = cursor_texture.id();
-		view.cursor_texture = Some(cursor_texture);
-		view.frame_size = [64, 64];
-		view.cursor_px = [16, 16];
-		// 热点偏右：指针贴画面左边时位图向左伸出画面矩形
-		view.cursor_hotspot = [8, 8];
-		view.last_pointer = Some((1, 32));
-
-		// 64×64 画面在 800×600 里放大到 600×600 居中：左右各留 100 逻辑点空白
-		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-		let pointer = egui::pos2(100.0 + 600.0 / 64.0, 300.0);
-		let mut input = egui::RawInput {
-			screen_rect: Some(screen),
-			focused: true,
-			..Default::default()
+		let sprite = daisy_rdp::CursorSprite {
+			width: 16,
+			height: 12,
+			hot_x: 40,
+			hot_y: 30,
+			pixels: (0..16 * 12 * 4).map(|i| (i % 256) as u8).collect(),
 		};
-		input.events.push(egui::Event::PointerMoved(pointer));
-		let mut settle = ctx.run_ui(input.clone(), |ui| {
-			view.paint_frame(ui, true);
-		});
-		settle.textures_delta.clear();
-		let mut output = ctx.run_ui(input, |ui| {
-			view.paint_frame(ui, true);
-		});
-		output.textures_delta.clear();
-
-		let cursor_shapes: Vec<_> = output
-			.shapes
-			.iter()
-			.filter(|clipped| contains_texture(&clipped.shape, cursor_id))
-			.collect();
-		assert!(!cursor_shapes.is_empty(), "本帧应画出远端光标");
-		for clipped in cursor_shapes {
-			assert!(
-				clipped.clip_rect.min.x >= 100.0 - 0.01,
-				"光标裁剪矩形 {:?} 不该伸进画面左侧留白",
-				clipped.clip_rect
-			);
-		}
+		view.upload_cursor(1, Some(&sprite));
+		let image = view.cursor_image.expect("应注册系统光标位图");
+		assert_eq!(image.size, [16, 12]);
+		assert_eq!(image.hotspot, [15, 11], "越界热点应夹到尺寸内");
+		assert_eq!(image.rgba.as_ref(), sprite.pixels.as_slice());
 	}
 
-	/// 本地绘制的远端光标必须贴着**本帧**指针位置，不能慢一帧。
+	/// 指针在画面上时安装系统自定义光标；移出画面后必须清掉。
 	///
-	/// 旧顺序是 `draw_cursor` 在前、`input` 在后：光标用的是上一帧的
-	/// `last_pointer`，快速移动时肉眼可见拖滞。
+	/// `PlatformOutput::cursor_image` 是 sticky 的，少了主动清理，
+	/// 远端光标会一直贴在工具栏/侧边栏上不跟手。
 	#[test]
-	fn cursor_is_painted_at_the_current_pointer_without_a_frame_lag() {
-		fn find_mesh_bounds(
-			shape: &egui::epaint::Shape,
-			texture: egui::TextureId,
-		) -> Option<egui::Rect> {
-			use egui::epaint::Shape;
-			match shape {
-				Shape::Mesh(mesh) if mesh.texture_id == texture => {
-					let mut rect = egui::Rect::NOTHING;
-					for vertex in &mesh.vertices {
-						rect.extend_with(vertex.pos);
-					}
-					Some(rect)
-				},
-				Shape::Vec(shapes) => shapes
-					.iter()
-					.filter_map(|shape| find_mesh_bounds(shape, texture))
-					.reduce(|a, b| a.union(b)),
-				_ => None,
-			}
-		}
-
+	fn native_cursor_is_installed_over_the_canvas_and_cleared_when_leaving() {
 		let ctx = egui::Context::default();
 		let mut params = ConnectionParams::new("127.0.0.1", "daisy", "x");
 		params.port = 1;
 		let mut view = RdpView::new(
-			"光标".to_string(),
+			"系统光标".to_string(),
 			params,
 			None,
 			daisy_core::model::DisplaySettings::default(),
 			None,
 			1.0,
 		);
-
 		let image = egui::ColorImage::new([64, 64], vec![egui::Color32::RED; 64 * 64]);
-		view.texture = Some(ctx.load_texture(
-			"daisy-test-frame",
-			image.clone(),
-			egui::TextureOptions::NEAREST,
-		));
-		let cursor_texture =
-			ctx.load_texture("daisy-test-cursor", image, egui::TextureOptions::NEAREST);
-		let cursor_id = cursor_texture.id();
-		view.cursor_texture = Some(cursor_texture);
+		view.texture =
+			Some(ctx.load_texture("daisy-test-frame", image, egui::TextureOptions::NEAREST));
+		view.cursor_image = Some(test_cursor_image());
 		view.frame_size = [64, 64];
-		view.cursor_px = [16, 16];
-		view.cursor_hotspot = [0, 0];
-		// 上一帧留下的旧坐标：本帧指针在屏幕正中，若光标仍按旧坐标画就会偏掉
-		view.last_pointer = Some((4, 4));
 
 		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-		// 第一帧指针在旧位置（画面内），把布局状态建立起来
-		let old_pointer = egui::pos2(300.0, 300.0);
-		let mut first_input = egui::RawInput {
+		let over = egui::RawInput {
 			screen_rect: Some(screen),
 			focused: true,
+			events: vec![egui::Event::PointerMoved(screen.center())],
 			..Default::default()
 		};
-		first_input
-			.events
-			.push(egui::Event::PointerMoved(old_pointer));
-		let mut first = ctx.run_ui(first_input.clone(), |ui| {
-			view.paint_frame(ui, true);
-		});
+		// 第一帧建立布局，第二帧才判定 hovered
+		let mut first = ctx.run_ui(over.clone(), |ui| view.paint_frame(ui, true));
 		first.textures_delta.clear();
-		// 第一帧只负责初始化布局/指针状态，再喂一帧相同的指针位置让它落进 last_pointer
-		let mut settle = ctx.run_ui(first_input, |ui| {
-			view.paint_frame(ui, true);
-		});
-		settle.textures_delta.clear();
+		let mut inside = ctx.run_ui(over, |ui| view.paint_frame(ui, true));
+		inside.textures_delta.clear();
 		assert!(
-			view.last_pointer != Some((4, 4)),
-			"指针进入画面后 last_pointer 应更新"
+			inside.platform_output.cursor_image.is_some(),
+			"指针在画面上时应装远端系统光标"
 		);
-		let remembered = view.last_pointer;
 
-		// 第二帧指针换到新位置：同一帧里画出来的光标必须已经在新位置
-		let pointer = egui::pos2(500.0, 400.0);
-		let mut second_input = egui::RawInput {
+		let outside = egui::RawInput {
 			screen_rect: Some(screen),
 			focused: true,
+			events: vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))],
 			..Default::default()
 		};
-		// 同一帧里有多个移动事件：中间坐标逐条转发，但光标必须画在最后一个上
-		second_input
-			.events
-			.push(egui::Event::PointerMoved(egui::pos2(400.0, 350.0)));
-		second_input.events.push(egui::Event::PointerMoved(pointer));
-		let mut second = ctx.run_ui(second_input, |ui| {
-			view.paint_frame(ui, true);
-		});
-		second.textures_delta.clear();
-		assert_ne!(view.last_pointer, remembered, "第二帧应更新成新的桌面坐标");
-
-		let bounds = second
-			.shapes
-			.iter()
-			.filter_map(|clipped| find_mesh_bounds(&clipped.shape, cursor_id))
-			.reduce(|a, b| a.union(b))
-			.expect("本帧应画出远端光标");
-		// 桌面坐标按整像素取整（1 个桌面像素 = 600/64 ≈ 9.4 逻辑点），
-		// 所以允许一个桌面像素的量化误差；旧顺序会偏出两百多点。
+		let mut output = ctx.run_ui(outside, |ui| view.paint_frame(ui, true));
+		output.textures_delta.clear();
 		assert!(
-			(bounds.min.x - pointer.x).abs() < 10.0 && (bounds.min.y - pointer.y).abs() < 10.0,
-			"光标热点应贴在本帧指针位置 {pointer:?}，实际矩形 {bounds:?}"
+			output.platform_output.cursor_image.is_none(),
+			"指针移出画面后必须撤掉远端光标位图"
 		);
 	}
 
