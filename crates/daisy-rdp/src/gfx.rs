@@ -115,10 +115,62 @@ pub(crate) fn on_channel_connected(gfx_ctx: *mut ffi::RdpgfxClientContext) {
 	let ok = unsafe { ffi::gdi_graphics_pipeline_init(gdi, gfx_ctx) };
 	if ok == 0 {
 		tracing::warn!("[画面] GFX 管线初始化失败，画面退回裸位图更新");
+		// init 失败不等于「什么都没装」：上游实现是先挂满全部 gdi 回调，
+		// 再建 codecs、最后才 InitializeCriticalSection(&gfx->mux)。中途
+		// 返回 FALSE 时回调仍在、mux 未初始化——服务端紧接着的
+		// ResetGraphics / SurfaceCommand 会对垃圾内存 EnterCriticalSection
+		// （卡死）或打在半成品 codecs 上（崩溃），正好是「先卡住后崩溃」。
+		// 这里把 gdi 注册的回调全部摘掉：rdpgfx 的 IFCALL 判空后自然跳过，
+		// 画面退回裸位图更新，插件收尾也不再有 gdi 回调可走。
+		unsafe { unbind_gdi_callbacks(gdi, gfx_ctx) };
 		return;
 	}
 	GFX.store(gfx_ctx, Ordering::Release);
 	tracing::info!("[画面] GFX 管线已接管画面更新");
+}
+
+/// 把 `gdi_graphics_pipeline_init` 注册的 gdi 回调全部清空。
+///
+/// 只清 gdi 侧字段：`GetSurfaceIds` / `SetSurfaceData` / `GetSurfaceData` /
+/// `SetCacheSlotData` / `GetCacheSlotData` / `CapsAdvertise` /
+/// `FrameAcknowledge` / `CacheImportOffer` / `QoeFrameAcknowledge` /
+/// `OnOpen` / `OnClose` 是 rdpgfx 插件自己装的（`init_plugin_cb`），动了
+/// 插件就瘫了。`custom` 归零、`gdi->gfx` 断开，插件收尾（`free_surfaces` /
+/// `evict_cache_slots`）的 IFCALL 判空后跳过 gdi 清理，surface / cache 的
+/// 插件侧数据由插件自己释放，安全。
+///
+/// SAFETY: `gdi` / `gfx_ctx` 有效（刚被调用方判空）。
+unsafe fn unbind_gdi_callbacks(gdi: *mut ffi::rdpGdi, gfx_ctx: *mut ffi::RdpgfxClientContext) {
+	// SAFETY: 两个指针均非空，字段写入是普通内存操作。
+	unsafe {
+		let g = &mut *gdi;
+		g.gfx = std::ptr::null_mut();
+		let gfx = &mut *gfx_ctx;
+		gfx.custom = std::ptr::null_mut();
+		gfx.ResetGraphics = None;
+		gfx.StartFrame = None;
+		gfx.EndFrame = None;
+		gfx.SurfaceCommand = None;
+		gfx.DeleteEncodingContext = None;
+		gfx.CreateSurface = None;
+		gfx.DeleteSurface = None;
+		gfx.SolidFill = None;
+		gfx.SurfaceToSurface = None;
+		gfx.SurfaceToCache = None;
+		gfx.CacheToSurface = None;
+		gfx.CacheImportReply = None;
+		gfx.ImportCacheEntry = None;
+		gfx.ExportCacheEntry = None;
+		gfx.EvictCacheEntry = None;
+		gfx.MapSurfaceToOutput = None;
+		gfx.MapSurfaceToWindow = None;
+		gfx.MapSurfaceToScaledOutput = None;
+		gfx.MapSurfaceToScaledWindow = None;
+		gfx.UpdateSurfaces = None;
+		gfx.MapWindowForSurface = None;
+		gfx.UnmapWindowForSurface = None;
+		gfx.UpdateSurfaceArea = None;
+	}
 }
 
 /// `PostDisconnect`：清空会话指针。
@@ -176,5 +228,46 @@ mod tests {
 		shutdown();
 		assert!(RDP_CONTEXT.load(Ordering::Acquire).is_null());
 		assert!(GFX.load(Ordering::Acquire).is_null());
+	}
+
+	/// 管线初始化失败后的回调摘除：gdi 侧字段必须清空（custom / gdi->gfx
+	/// 断开、回调归 None），插件自装的字段绝不能动——动了插件就瘫了。
+	#[test]
+	fn unbind_clears_gdi_callbacks_only() {
+		unsafe extern "C" fn dummy_update_surfaces(
+			_context: *mut ffi::RdpgfxClientContext,
+		) -> ffi::UINT {
+			0
+		}
+		unsafe extern "C" fn dummy_surface_command(
+			_context: *mut ffi::RdpgfxClientContext,
+			_cmd: *const ffi::RDPGFX_SURFACE_COMMAND,
+		) -> ffi::UINT {
+			0
+		}
+		unsafe extern "C" fn dummy_get_surface_data(
+			_context: *mut ffi::RdpgfxClientContext,
+			_surface_id: ffi::UINT16,
+		) -> *mut core::ffi::c_void {
+			std::ptr::null_mut()
+		}
+		unsafe {
+			let mut gdi: ffi::rdpGdi = std::mem::zeroed();
+			let mut gfx: ffi::RdpgfxClientContext = std::mem::zeroed();
+			gfx.custom = usize::MAX as *mut core::ffi::c_void;
+			gfx.UpdateSurfaces = Some(dummy_update_surfaces);
+			gfx.SurfaceCommand = Some(dummy_surface_command);
+			// 插件自装的字段：必须是有效值，摘除后仍原样保留。
+			gfx.GetSurfaceData = Some(dummy_get_surface_data);
+			gdi.gfx = &mut gfx;
+
+			unbind_gdi_callbacks(&mut gdi, &mut gfx);
+
+			assert!(gdi.gfx.is_null());
+			assert!(gfx.custom.is_null());
+			assert!(gfx.UpdateSurfaces.is_none());
+			assert!(gfx.SurfaceCommand.is_none());
+			assert!(gfx.GetSurfaceData.is_some(), "插件自装字段不能被摘除");
+		}
 	}
 }
