@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   在 Windows 上构建 Daisy 并打包成便携目录 + zip。
 
@@ -55,6 +55,23 @@ if (-not $freerdp) {
     Write-Error "vendor\dist 下没有 freerdp-windows-$Arch 产物。先跑 scripts\build-freerdp.ps1 -Arch $Arch。"
 }
 Write-Step "FreeRDP：$($freerdp.FullName)"
+
+# 头文件完整性：build.rs 只按目录名挑产物，目录在但 include 缺失（只拷了
+# lib、或 build-freerdp.ps1 半路失败）时，会一直跑到 bindgen 才报出
+# 「freerdp/freerdp.h file not found」，很难看出是产物不完整。在这里提前拦下。
+$freerdpHeader = Join-Path $freerdp.FullName 'include\freerdp3\freerdp\freerdp.h'
+$winprHeader = Join-Path $freerdp.FullName 'include\winpr3\winpr\winpr.h'
+if (-not (Test-Path $freerdpHeader) -or -not (Test-Path $winprHeader)) {
+    Write-Error @"
+FreeRDP 产物目录不完整：$($freerdp.FullName)
+
+缺少 $($freerdpHeader)
+   或 $($winprHeader)（bindgen 解析头文件必需）。
+
+重新产出完整的静态库 + 头文件：
+  pwsh -ExecutionPolicy Bypass -File scripts\build-freerdp.ps1 -Arch $Arch
+"@
+}
 
 # libclang：bindgen 靠它解析头文件。没有就提前报，别等到链接阶段。
 # LLVM 不一定装在 `C:\Program Files\LLVM`：也可能是 `C:\LLVM`（winget 自定义路径）、

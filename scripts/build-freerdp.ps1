@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   在 Windows 上构建 FreeRDP 静态库（供 Daisy 以库模式集成）。
 

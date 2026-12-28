@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   在 Windows 开发机上装齐 Daisy 的构建依赖（VS 与 Git 需已装好）。
 

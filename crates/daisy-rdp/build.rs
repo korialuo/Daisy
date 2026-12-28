@@ -13,6 +13,30 @@ use std::process::Command;
 /// `kind` 取 `macos` 或 `windows`，对应构建脚本里的前缀
 /// （`freerdp-macos-<arch>` / `freerdp-windows-<arch>`）。
 fn find_freerdp_prefix(root: &Path, kind: &str) -> PathBuf {
+	let prefix = pick_freerdp_dist(root, kind);
+
+	// 只按目录名挑产物不够：dist 不完整（只拷了 lib 没拷 include，或
+	// build-freerdp 脚本半路失败）时，bindgen 会在 wrapper.h 第一行就报
+	// 「freerdp/freerdp.h file not found」，完全看不出是产物缺了内容。
+	// 这里提前校验，把话说明白。
+	if !prefix.join("include/freerdp3/freerdp/freerdp.h").is_file() {
+		let script = if kind == "windows" {
+			"scripts/build-freerdp.ps1（PowerShell，需 VS Build Tools + CMake + vcpkg）"
+		} else {
+			"scripts/build-freerdp.sh"
+		};
+		panic!(
+			"FreeRDP 产物 {} 不完整：缺少 include/freerdp3/freerdp/freerdp.h（bindgen \
+			 解析头文件必需），请重新执行 {script} 产出完整的库与头文件",
+			prefix.display()
+		)
+	}
+
+	prefix
+}
+
+/// 在 `vendor/dist` 下找指定平台最新的 FreeRDP 产物目录（只按名字挑，不验内容）。
+fn pick_freerdp_dist(root: &Path, kind: &str) -> PathBuf {
 	let dist = root.join("vendor/dist");
 	let marker = format!("freerdp-{kind}-");
 
