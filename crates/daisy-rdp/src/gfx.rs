@@ -33,7 +33,10 @@
 //!   回查（Daisy 同时只跑一个会话，与 [`crate::display`] 同一套约定）。
 //! - `on_channel_connected`：rdpgfx 通道连上（经 display.rs 的 drdynvc
 //!   回调转发），初始化图形管线。
-//! - `shutdown`：`PostDisconnect` 里调用，解除管线与主缓冲的挂接。
+//! - `shutdown`：`PostDisconnect` 里调用，只清模块级指针。**不调
+//!   `gdi_graphics_pipeline_uninit`**——插件收尾（晚于 gdi_free）还要经
+//!   gdi 回调释放 surface / cache，依赖 codecs 与 mux 存活，详见
+//!   [`shutdown`] 的文档。
 //!
 //! 连接失败不拖垮会话：GFX 装不上时服务端继续发裸位图，画面只是退回
 //! 原来的样子，不会黑屏。
@@ -118,22 +121,25 @@ pub(crate) fn on_channel_connected(gfx_ctx: *mut ffi::RdpgfxClientContext) {
 	tracing::info!("[画面] GFX 管线已接管画面更新");
 }
 
-/// `PostDisconnect`：解除 GFX 管线与主缓冲的挂接，清空会话指针。
+/// `PostDisconnect`：清空会话指针。
 ///
-/// `gdi_free` 不管这条线（`gdi.c` 里没有对应的清理调用），不解除的话
-/// gdi 释放后 rdpgfx 插件手里还攥着 dangling 的 gdi 指针。
+/// **绝不能在这里调 `gdi_graphics_pipeline_uninit`**——它释放
+/// `gfx->codecs` 并 `DeleteCriticalSection(&gfx->mux)`，但 FreeRDP 的收尾
+/// 顺序是：PostDisconnect（这里）→ `gdi_free` → `freerdp_channels_close`
+/// （插件收尾）。插件收尾（`rdpgfx_main.c` 的 terminated 路径）仍会遍历
+/// surface / cache 并回调 `gdi_DeleteSurface` / `gdi_EvictCacheEntry`，
+/// 这两个 gdi 回调内部要用 **还活着的 `codecs`（progressive 上下文）和
+/// `mux`（临界区）**。提前 uninit 就是「每次断开必崩」的 use-after-free
+/// ——2026-12-28 Windows 真机断网崩溃的根因。官方桌面客户端没这个问题，
+/// 因为它们在通道断开回调里 uninit、进程退出前从不 gdi_free；我们遵循
+/// FreeRDP 库模式的 PostConnect/PostDisconnect 约定（gdi_init / gdi_free），
+/// 生命周期正好相反，所以 uninit 只能整个跳过。
+///
+/// 代价：每次会话结束泄漏一个 codecs 结构与一个未删除的临界区（KB 级），
+/// 换取插件侧正确释放 surface 位图与 tile 缓存（否则两者全漏）。
 pub(crate) fn shutdown() {
-	let gfx = GFX.swap(std::ptr::null_mut(), Ordering::AcqRel);
-	let context = RDP_CONTEXT.swap(std::ptr::null_mut(), Ordering::AcqRel);
-	if gfx.is_null() || context.is_null() {
-		return;
-	}
-	// SAFETY: context 是 PostConnect 记下的有效指针。
-	let gdi = unsafe { (*context).gdi };
-	if !gdi.is_null() {
-		// SAFETY: gdi 与 gfx 都是会话期内创建的有效指针。
-		unsafe { ffi::gdi_graphics_pipeline_uninit(gdi, gfx) };
-	}
+	GFX.store(std::ptr::null_mut(), Ordering::Release);
+	RDP_CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
 }
 
 #[cfg(test)]
