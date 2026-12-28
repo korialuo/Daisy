@@ -56,7 +56,7 @@ function Write-Step([string]$Message) {
 }
 
 if (-not (Test-Path (Join-Path $Src 'CMakeLists.txt'))) {
-    Write-Error "未找到 FreeRDP 源码（$Src）。先在仓库根执行 scripts\fetch-freerdp.sh，或手动把源码放到 vendor\freerdp。"
+    Write-Error "未找到 FreeRDP 源码（$Src）。先在仓库根执行 scripts\fetch-freerdp.ps1（Windows）或 scripts\fetch-freerdp.sh（macOS/Linux），或手动把源码放到 vendor\freerdp。"
 }
 
 # ---- 依赖检查 ----------------------------------------------------------

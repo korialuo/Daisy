@@ -56,6 +56,14 @@ scripts/build-freerdp.sh    # 首次：编静态库到 vendor/dist/freerdp-macos
 cargo build --release -p daisy-app
 ```
 
+Windows（PowerShell 5.1 或 pwsh 均可）：
+
+```powershell
+scripts\fetch-freerdp.ps1            # 首次：拉 FreeRDP 3.32.1 源码到 vendor\freerdp（带 SHA256 校验）
+scripts\build-freerdp.ps1            # 首次：编静态库到 vendor\dist\freerdp-windows-x64，耗时较长
+cargo build --release -p daisy-app
+```
+
 工作区有多个 crate，`cargo build/run` 要带 `-p daisy-app`，否则 cargo 会报
 「could not determine which binary to run」。
 
