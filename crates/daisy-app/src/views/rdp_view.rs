@@ -3335,10 +3335,15 @@ impl RdpView {
 		self.hide_local_cursor = true;
 	}
 
-	/// 追踪本帧指针位置：更新 [`Self::last_pointer`] 并转发 `PointerMove`。
+	/// 追踪本帧指针位置：逐条转发 `PointerMove` 并更新 [`Self::last_pointer`]。
 	///
 	/// 必须在 `draw_cursor` 之前调用：远端光标是本地按 `last_pointer` 画的，
 	/// 放到后面的 `input()` 里更新会让光标永远落后一帧（快速移动时发涩）。
+	///
+	/// **逐条消费本帧的 `Event::PointerMoved`**，而不只取 `pointer_latest_pos()`：
+	/// egui 一帧里可能攒了多条系统原始鼠标移动事件，旧的「一帧只发最后一个
+	/// 坐标」会把中间轨迹全合并掉；两级嵌套（本机 → A → B）时每一级都合并
+	/// 一次，光标延迟被帧率放大。按原始事件逐条转发，与 mstsc 的注入频率对齐。
 	fn track_pointer(
 		&mut self,
 		ui: &egui::Ui,
@@ -3347,12 +3352,30 @@ impl RdpView {
 		clip: Option<egui::Rect>,
 	) {
 		// 不需要焦点：鼠标划过就该动
-		if (response.hovered() || response.is_pointer_button_down_on())
+		if !(response.hovered() || response.is_pointer_button_down_on()) {
+			return;
+		}
+		let events = ui.ctx().input(|input| input.events.clone());
+		let mut coords = pointer_move_coords(
+			&events,
+			image_rect,
+			self.frame_size,
+			clip,
+			self.last_pointer,
+		);
+		// 没有新坐标时按 egui 记录的当前指针兜底一次：弹层刚关闭、首次进入
+		// 画面这类情形下指针可能已变，而移动事件落在前几帧。
+		if coords.is_empty()
 			&& let Some(pos) = ui.ctx().pointer_latest_pos()
+			&& image_rect.contains(pos)
 			&& clip.is_none_or(|clip| clip.contains(pos))
 			&& let Some(coord) = desktop_pos(image_rect, self.frame_size, pos)
 			&& self.last_pointer != Some(coord)
 		{
+			coords.push(coord);
+		}
+		for coord in coords {
+			// 最后一个坐标就是本帧指针位置，紧接着的 `draw_cursor` 用它绘制
 			self.last_pointer = Some(coord);
 			self.session.send_input(InputEvent::PointerMove {
 				x: coord.0,
@@ -3768,6 +3791,39 @@ fn desktop_pos(
 	let x = (relative_x * width as f32).clamp(0.0, max_x);
 	let y = (relative_y * height as f32).clamp(0.0, max_y);
 	Some((x.round() as u16, y.round() as u16))
+}
+
+/// 从本帧原始事件中提取要转发的桌面坐标，保留帧内中间轨迹并按相邻去重。
+///
+/// `last_pointer` 是上一帧最后发出的坐标：同一桌面像素的连续事件不发第二条，
+/// 避免高刷鼠标把输入队列灌满；但帧内 A → B → A 这样的折返会逐条保留，
+/// 由会话线程按原顺序注入。
+fn pointer_move_coords(
+	events: &[egui::Event],
+	image_rect: egui::Rect,
+	frame_size: [u32; 2],
+	clip: Option<egui::Rect>,
+	last_pointer: Option<(u16, u16)>,
+) -> Vec<(u16, u16)> {
+	let mut coords = Vec::new();
+	let mut prev = last_pointer;
+	for event in events {
+		let egui::Event::PointerMoved(pos) = *event else {
+			continue;
+		};
+		if !image_rect.contains(pos) || clip.is_some_and(|clip| !clip.contains(pos)) {
+			continue;
+		}
+		let Some(coord) = desktop_pos(image_rect, frame_size, pos) else {
+			continue;
+		};
+		if prev == Some(coord) {
+			continue;
+		}
+		prev = Some(coord);
+		coords.push(coord);
+	}
+	coords
 }
 
 /// 把 egui 的滚轮位移换算成**格**（可以是小数）。
@@ -5120,6 +5176,32 @@ mod tests {
 		assert!(!pointer_over_desktop(image, Some(egui::pos2(500.0, 820.0))));
 	}
 
+	/// 一帧内攒了多条系统原始鼠标事件时，中间轨迹必须逐条保留，不能被
+	/// 「只取 pointer_latest_pos()」合并成一条——两级嵌套下每合并一次就多
+	/// 一帧延迟。相邻重复坐标与画布外的事件仍要滤掉。
+	#[test]
+	fn pointer_move_coords_keeps_intermediate_positions_in_one_frame() {
+		let image = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1024.0, 768.0));
+		let clip = egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(900.0, 768.0));
+		let events = vec![
+			egui::Event::PointerMoved(egui::pos2(50.0, 100.0)), // 滚动条区，不在 clip 内
+			egui::Event::PointerMoved(egui::pos2(200.0, 100.0)),
+			egui::Event::PointerMoved(egui::pos2(200.4, 100.0)), // 同一桌面像素，去重
+			egui::Event::PointerMoved(egui::pos2(400.0, 100.0)),
+			egui::Event::PointerMoved(egui::pos2(200.0, 100.0)), // 帧内折返，保留
+			egui::Event::PointerMoved(egui::pos2(1200.0, 100.0)), // 画面外
+		];
+		assert_eq!(
+			pointer_move_coords(&events, image, [1024, 768], Some(clip), Some((10, 10))),
+			vec![(200, 100), (400, 100), (200, 100)]
+		);
+		// 上一条已经是 (200,100) 时不重复发首条
+		assert_eq!(
+			pointer_move_coords(&events, image, [1024, 768], Some(clip), Some((200, 100))),
+			vec![(400, 100), (200, 100)]
+		);
+	}
+
 	/// 1:1（画面像素 = 桌面像素）时光标按原尺寸贴，热点对齐指针。
 	#[test]
 	fn cursor_rect_at_native_scale() {
@@ -5853,6 +5935,10 @@ mod tests {
 			focused: true,
 			..Default::default()
 		};
+		// 同一帧里有多个移动事件：中间坐标逐条转发，但光标必须画在最后一个上
+		second_input
+			.events
+			.push(egui::Event::PointerMoved(egui::pos2(400.0, 350.0)));
 		second_input.events.push(egui::Event::PointerMoved(pointer));
 		let mut second = ctx.run_ui(second_input, |ui| {
 			view.paint_frame(ui, true);
