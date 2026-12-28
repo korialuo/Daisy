@@ -291,35 +291,8 @@ fn main() -> eframe::Result {
 		startup_config.window.maximized,
 	);
 
-	let viewport = if smoke_after.is_some() {
-		// 烟雾测试要求可复现：固定位置与尺寸，便于自动化截图比对
-		egui::ViewportBuilder::default()
-			.with_inner_size(SMOKE_WINDOW_SIZE)
-			.with_position(SMOKE_WINDOW_POS)
-			.with_title(window_title())
-	} else {
-		let mut builder = egui::ViewportBuilder::default()
-			.with_inner_size(initial_window_size(&startup_config))
-			.with_min_inner_size(WINDOW_MIN_SIZE)
-			.with_title(window_title());
-		if startup_config.window.fullscreen {
-			// 上次是全屏退出：本次直接全屏启动。
-			// 全屏时不再传入保存的位置——对全屏窗口调用 set_outer_position
-			// 没意义，某些平台还会干扰全屏状态；位置留着退出全屏后再用。
-			builder = builder.with_fullscreen(true);
-		} else {
-			// Windows 上最常见的是最大化后关闭；必须把最大化状态也还原，
-			// 否则只剩「最后一次正常几何」，用户看到的就是窗口大小没记住。
-			if startup_config.window.maximized {
-				builder = builder.with_maximized(true);
-			}
-			if let Some(position) = initial_window_position(&startup_config) {
-				builder = builder.with_position(position);
-			}
-		}
-		builder
-	}
-	.with_icon(window_icon());
+	let viewport =
+		startup_viewport(&startup_config, smoke_after.is_some()).with_icon(window_icon());
 
 	let options = eframe::NativeOptions {
 		viewport,
@@ -346,6 +319,9 @@ fn main() -> eframe::Result {
 			if let Some(render_state) = &cc.wgpu_render_state {
 				log_wgpu_adapter(render_state);
 			}
+			// 隐藏窗口在部分平台上不会自发 RedrawRequested，主动排一帧，
+			// eframe 会直接跑 UI 并消费 ViewportCommand::Visible(true)
+			cc.egui_ctx.request_repaint();
 			Ok(Box::new(DaisyApp::new(smoke_after, paths, logging)))
 		}),
 	);
@@ -402,6 +378,46 @@ fn log_wgpu_adapter(render_state: &eframe::egui_wgpu::RenderState) {
 
 fn window_title() -> String {
 	format!("{} {}", daisy_core::APP_NAME, daisy_core::APP_VERSION)
+}
+
+/// 启动时交给 `eframe` 的窗口构建器。
+///
+/// 正常启动一律**隐藏建窗**：`egui-winit` / winit 会在窗口建好后再应用
+/// `inner_size`、`position`、`maximized`，而 macOS 的 winit 更是先
+/// `makeKeyAndOrderFront`（按普通尺寸显示）再 `set_maximized`。若建窗即可见，
+/// 用户就会看到「先默认尺寸 → 再跳回上次退出时的尺寸/最大化」的闪动。
+/// 隐藏状态下把这些几何应用完、首帧界面也画好后，由 [`DaisyApp::ui`]
+/// 发一次 `ViewportCommand::Visible(true)` 一次性亮出来。
+///
+/// 烟雾测试例外：固定几何且需要立刻可见供截图比对。
+fn startup_viewport(config: &AppConfig, smoke: bool) -> egui::ViewportBuilder {
+	if smoke {
+		return egui::ViewportBuilder::default()
+			.with_inner_size(SMOKE_WINDOW_SIZE)
+			.with_position(SMOKE_WINDOW_POS)
+			.with_title(window_title());
+	}
+	let mut builder = egui::ViewportBuilder::default()
+		.with_inner_size(initial_window_size(config))
+		.with_min_inner_size(WINDOW_MIN_SIZE)
+		.with_title(window_title())
+		.with_visible(false);
+	if config.window.fullscreen {
+		// 上次是全屏退出：本次直接全屏启动。
+		// 全屏时不再传入保存的位置——对全屏窗口调用 set_outer_position
+		// 没意义，某些平台还会干扰全屏状态；位置留着退出全屏后再用。
+		builder = builder.with_fullscreen(true);
+	} else {
+		// Windows 上最常见的是最大化后关闭；必须把最大化状态也还原，
+		// 否则只剩「最后一次正常几何」，用户看到的就是窗口大小没记住。
+		if config.window.maximized {
+			builder = builder.with_maximized(true);
+		}
+		if let Some(position) = initial_window_position(config) {
+			builder = builder.with_position(position);
+		}
+	}
+	builder
 }
 
 /// 启动时请求的窗口尺寸。
@@ -698,6 +714,8 @@ struct DaisyApp {
 	/// 窗口落位是否已检查。只做一次：重复检查会把用户手动
 	/// 摆好的位置也强行居中（副屏可见时那是合法摆放）。
 	window_checked: bool,
+	/// 首帧渲染并落位完毕后是否已经把隐藏的窗口显示出来。
+	window_shown: bool,
 	/// `DAISY_LOG` 是否在启动时指定了级别。指定了就以环境变量为准，
 	/// 不被配置里的 `log_level` 覆盖——否则调试时改配置才能看日志，
 	/// 而看日志本身又需要先知道问题出在哪。
@@ -790,6 +808,8 @@ impl DaisyApp {
 			toasts: ToastState::default(),
 			bootstrapped: false,
 			window_checked: false,
+			// 烟雾测试窗口是可见启动的，不需要再发 Visible 命令
+			window_shown: smoke_after.is_some(),
 			log_env_override: Logging::env_override(),
 			smoke_term_input: None,
 			smoke_term_sent: false,
@@ -2153,6 +2173,13 @@ impl eframe::App for DaisyApp {
 				actual.y.round(),
 				position.map(|rect| [rect.min.x.round(), rect.min.y.round()])
 			);
+			// 落位命令（如有）排在前面，最后再显示窗口：用户看到的第一眼
+			// 已经是最终尺寸 / 位置 / 最大化状态，且首帧界面已绘制完成。
+			if !self.window_shown {
+				self.window_shown = true;
+				ui.ctx()
+					.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+			}
 		}
 		// 先记几何再同步配置：这样「攒够时间」的那一帧就能立刻落盘，
 		// 不用等下一次输入事件把事件循环叫醒
@@ -3177,5 +3204,26 @@ mod tests {
 		assert_eq!(initial_window_position(&config), None);
 		config.window.position = Some([f32::NAN, 10.0]);
 		assert_eq!(initial_window_position(&config), None);
+	}
+
+	/// 正常启动隐藏建窗，等几何落定、首帧画好后再显示，避免尺寸闪动。
+	#[test]
+	fn startup_viewport_hides_window_until_geometry_is_applied() {
+		let config = AppConfig {
+			window: daisy_core::config::WindowConfig {
+				width: 1710.0,
+				height: 1041.0,
+				maximized: true,
+				..daisy_core::config::WindowConfig::default()
+			},
+			..AppConfig::default()
+		};
+		let viewport = startup_viewport(&config, false);
+		assert_eq!(viewport.visible, Some(false));
+		assert_eq!(viewport.maximized, Some(true));
+		assert_eq!(viewport.inner_size, Some(egui::vec2(1710.0, 1041.0)));
+
+		// 烟雾测试要求建窗即可见（截图比对）
+		assert_eq!(startup_viewport(&config, true).visible, None);
 	}
 }
