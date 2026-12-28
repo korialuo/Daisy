@@ -404,6 +404,13 @@ fn generate_bindings(manifest: &Path, prefix: &Path, out_dir: &Path) {
 		// 其中 remdesk 依赖几个没被引用的辅助符号，直接链接失败。
 		// 我们自己实现 provider（display.rs），只认 disp 一支。
 		.allowlist_function("freerdp_client_add_dynamic_channel")
+		// 通道连接事件走 PubSub 订阅（官方客户端模式）：连接前订阅一次，
+		// core 的 drdynvc 处理器会把每个动态通道的「已连接」发布出来——
+		// 时序上不可能像「每帧轮询接管 drdynvc 回调」那样错过 rdpgfx。
+		// `PubSub_SubscribeChannelConnected` 是头文件里的 static inline，
+		// bindgen 抓不到，只能调泛型的 PubSub_Subscribe（事件名用字符串）。
+		.allowlist_function("PubSub_Subscribe")
+		.allowlist_function("PubSub_Unsubscribe")
 		// GDI
 		.allowlist_function("gdi_init")
 		.allowlist_function("gdi_init_ex")

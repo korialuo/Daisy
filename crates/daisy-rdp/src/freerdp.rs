@@ -454,8 +454,6 @@ pub struct RdpClient {
 	clipboard_bound: std::sync::atomic::AtomicBool,
 	/// 动态分辨率（S8-64）。只保留一份 `Arc`，指针通过扩展内存给回调。
 	display: Option<Arc<crate::display::DisplayControl>>,
-	/// drdynvc 的回调是否已经接管（同剪贴板：握手后才拿得到接口）。
-	drdynvc_bound: std::sync::atomic::AtomicBool,
 	/// 证书指纹校验（S8-65）。连接前写入期望值，连接后取观察结果。
 	certificate: Arc<crate::certificate::CertificateGuard>,
 	/// 链路实测读数（带宽）。与界面共享一份：收包线程写、界面每帧读。
@@ -806,7 +804,6 @@ impl RdpClient {
 			clipboard: None,
 			clipboard_bound: std::sync::atomic::AtomicBool::new(false),
 			display: None,
-			drdynvc_bound: std::sync::atomic::AtomicBool::new(false),
 			certificate,
 			net,
 			connect_params: None,
@@ -1058,6 +1055,13 @@ impl RdpClient {
 				}
 			}
 		}
+
+		// 通道连接事件（disp / rdpgfx）走 PubSub 订阅：必须在 freerdp_connect
+		// **之前**订阅——core 的 drdynvc 处理器无条件发布事件，连接过程中
+		// 任何时刻连上的通道都不会被错过。（旧版「每帧轮询接管 drdynvc
+		// 回调」会错过第一轮 pump 里就连接完成的 rdpgfx，画面永远出不来。）
+		// SAFETY: instance 有效，且只在会话线程调用。
+		unsafe { crate::display::subscribe_channel_events(&mut *self.instance) };
 
 		let connected = unsafe { ffi::freerdp_connect(self.instance) };
 		if connected == 0 {
@@ -1399,25 +1403,8 @@ impl RdpClient {
 		}
 
 		self.flush_clipboard();
-		self.bind_drdynvc();
 
 		Ok(true)
-	}
-
-	/// 接管 drdynvc 的通道连接回调（disp / rdpgfx 共用）。每帧一次，接管后不再查表。
-	///
-	/// **无条件调**——rdpgfx 不依赖 `enable_display`，display 没开也得挂。
-	fn bind_drdynvc(&self) {
-		if self
-			.drdynvc_bound
-			.load(std::sync::atomic::Ordering::Relaxed)
-		{
-			return;
-		}
-		// SAFETY: instance 有效；且只在会话线程里调用（pump 的契约）。
-		let ok = unsafe { crate::display::bind_on_connected(&mut *self.instance) };
-		self.drdynvc_bound
-			.store(ok, std::sync::atomic::Ordering::Relaxed);
 	}
 
 	/// 服务端带宽测量窗口的累计结果，换算成 kbps。
