@@ -2913,8 +2913,9 @@ fn build_connection_plan(
 
 /// 构造 RDP 连接参数。
 ///
-/// RDP 目前**只支持直连**：经代理或跳板机需要 FreeRDP 侧的通道支持，
-/// 而 SSH 那套 `Dialer` 是 tokio 的，交给 FreeRDP 用不上。
+/// 代理走 FreeRDP 内置的 SOCKS5/HTTP CONNECT（写进 settings），**只走代理、
+/// 没有直连回退**：代理软件没开时连接直接失败并报错。跳板机仍不支持
+/// （需要 FreeRDP 侧的通道转发）。
 fn build_rdp_plan(store: &Store, host: &Host) -> Result<ConnectionPlan, String> {
 	if host.jump_host_id.is_some() {
 		return Err("RDP 经 SSH 跳板机转发尚未实现，请先取消跳板机（直连）".to_string());
@@ -2950,6 +2951,12 @@ fn build_rdp_plan(store: &Store, host: &Host) -> Result<ConnectionPlan, String> 
 		.with_resolution(width, height)
 		// 主机配置里的「映射剪贴板」勾选项（对应 mstsc 连接前那个）
 		.with_clipboard(host.clipboard);
+	// 配了代理就真的走代理（此前是静默忽略——用户以为在走代理其实直连）。
+	// 代理记录被删除时这里直接报错，绝不静默直连。
+	let params = match proxy_endpoint(store, host.proxy_id)? {
+		Some(endpoint) => params.with_proxy(rdp_proxy_from_endpoint(&endpoint)),
+		None => params,
+	};
 
 	Ok(ConnectionPlan::Rdp(params))
 }
@@ -3003,11 +3010,12 @@ fn base_ssh_params(store: &Store, host: &Host) -> Result<SshParams, String> {
 	)
 }
 
-/// 按代理主键构造拨号器。没有代理或未保存时返回 `None`（直连）。
-fn proxy_dialer(
-	store: &Store,
-	proxy_id: Option<i64>,
-) -> Result<Option<Box<dyn daisy_net::Dialer>>, String> {
+/// 按代理主键取代理端点（含认证）。没有代理或未保存时返回 `None`（直连）。
+///
+/// SSH 与 RDP 共用：SSH 转成 [`daisy_net::ProxyDialer`]，RDP 转成
+/// FreeRDP 内置的 SOCKS5/HTTP CONNECT 配置。代理记录被删除时报错——
+/// 「配了代理却悄悄直连」会误导用户以为流量在走代理。
+fn proxy_endpoint(store: &Store, proxy_id: Option<i64>) -> Result<Option<ProxyEndpoint>, String> {
 	let Some(proxy_id) = proxy_id else {
 		return Ok(None);
 	};
@@ -3031,7 +3039,37 @@ fn proxy_dialer(
 		endpoint = endpoint.with_auth(ProxyAuth::new(username, password.as_str()));
 	}
 
-	Ok(Some(build_dialer(Some(endpoint), Duration::from_secs(8))))
+	Ok(Some(endpoint))
+}
+
+/// 按代理主键构造拨号器。没有代理或未保存时返回 `None`（直连）。
+fn proxy_dialer(
+	store: &Store,
+	proxy_id: Option<i64>,
+) -> Result<Option<Box<dyn daisy_net::Dialer>>, String> {
+	Ok(proxy_endpoint(store, proxy_id)?
+		.map(|endpoint| build_dialer(Some(endpoint), Duration::from_secs(8))))
+}
+
+/// 把代理端点转成 RDP 连接参数里的 [`daisy_rdp::RdpProxy`]。
+///
+/// 配置了用户名就必须有密码（`proxy_endpoint` 已保证）；匿名则两者都空。
+fn rdp_proxy_from_endpoint(endpoint: &ProxyEndpoint) -> daisy_rdp::RdpProxy {
+	let kind = match endpoint.kind() {
+		daisy_core::model::ProxyKind::Socks5 => daisy_rdp::RdpProxyKind::Socks5,
+		daisy_core::model::ProxyKind::Http => daisy_rdp::RdpProxyKind::Http,
+	};
+	let (username, password) = endpoint
+		.auth()
+		.map(|auth| (Some(auth.username.clone()), Some(auth.password.to_string())))
+		.unwrap_or((None, None));
+	daisy_rdp::RdpProxy {
+		kind,
+		host: endpoint.host().to_string(),
+		port: endpoint.port(),
+		username,
+		password,
+	}
 }
 
 #[cfg(test)]
@@ -3139,6 +3177,62 @@ mod tests {
 		assert_eq!(
 			(params.width, params.height),
 			(FIT_WINDOW_START_WIDTH, FIT_WINDOW_START_HEIGHT)
+		);
+	}
+
+	/// RDP 主机配了代理就真的带上代理参数；代理被删除则显式报错。
+	///
+	/// 此前代理对 RDP 是**静默忽略**的——用户以为流量在走代理，实际一直
+	/// 直连（「退出代理软件还能连上」的困惑正源于此）。现在必须生效，
+	/// 且代理没了要报错，绝不静默直连。
+	#[test]
+	fn rdp_plan_carries_proxy_and_rejects_deleted_proxy() {
+		let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+		let store = Store::open_at(&AppPaths::from_base(dir.path())).expect("开库失败");
+
+		let proxy = Proxy {
+			id: None,
+			name: "本地代理".to_string(),
+			kind: daisy_core::model::ProxyKind::Socks5,
+			host: "127.0.0.1".to_string(),
+			port: 7890,
+			username: None,
+		};
+		let proxy_id = store.save_proxy(&proxy, None).expect("保存代理失败");
+
+		let mut host = Host::draft(Protocol::Rdp);
+		host.name = "走代理的RDP".to_string();
+		host.host = "10.0.0.9".to_string();
+		host.username = Some("tester".to_string());
+		host.proxy_id = Some(proxy_id);
+		let id = store
+			.save_host(&host, &HostSecrets::with_password("p"))
+			.expect("保存失败");
+		let reloaded = store
+			.hosts()
+			.expect("列表失败")
+			.into_iter()
+			.find(|candidate| candidate.id == Some(id))
+			.expect("主机应存在");
+
+		let plan = build_rdp_plan(&store, &reloaded).expect("构造连接参数失败");
+		let ConnectionPlan::Rdp(params) = plan else {
+			panic!("RDP 主机应给出 RDP 计划");
+		};
+		let proxy = params.proxy.expect("配了代理的 RDP 主机必须带代理参数");
+		assert_eq!((proxy.host.as_str(), proxy.port), ("127.0.0.1", 7890));
+		assert_eq!(proxy.kind, daisy_rdp::RdpProxyKind::Socks5);
+		assert_eq!(proxy.username, None, "匿名代理不携带凭据");
+
+		// 代理被删除后必须显式报错，不能静默直连
+		store.delete_proxy(proxy_id).expect("删除代理失败");
+		let error = match build_rdp_plan(&store, &reloaded) {
+			Err(error) => error,
+			Ok(_) => panic!("代理已删除，构造连接参数必须报错"),
+		};
+		assert!(
+			error.contains("代理不存在或已删除"),
+			"错误应指向代理配置：{error}"
 		);
 	}
 

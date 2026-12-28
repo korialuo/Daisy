@@ -368,6 +368,7 @@ fn generate_bindings(manifest: &Path, prefix: &Path, out_dir: &Path) {
 		.allowlist_function("freerdp_settings_set_string")
 		.allowlist_function("freerdp_settings_set_string_len")
 		.allowlist_function("freerdp_settings_set_uint32")
+		.allowlist_function("freerdp_settings_set_uint16")
 		.allowlist_function("freerdp_settings_set_bool")
 		.allowlist_function("freerdp_settings_get_uint32")
 		// 输入注入

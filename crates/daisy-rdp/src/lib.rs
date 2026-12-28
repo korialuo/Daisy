@@ -7,7 +7,9 @@
 //! - 主要只链 `libfreerdp3.a` + `libwinpr3.a`；**剪贴板通道额外链
 //!   `libfreerdp-client3.a`**（S8-63）——它的入口 `cliprdr_VirtualChannelEntryEx`
 //!   与静态插件表在那个库里。仍不走 client common 那套高层次 API
-//! - 必须显式设 `FreeRDP_ProxyType = PROXY_TYPE_NONE`，否则本机代理会劫持 RDP 流量
+//! - 必须显式设 `FreeRDP_ProxyType`：配了代理走 FreeRDP 内置 SOCKS5/HTTP
+//!   CONNECT（代理不通即失败，无直连回退）；没配则 NONE + 清环境变量
+//!   双保险，否则本机代理会劫持 RDP 流量
 //! - 像素格式名按**内存字节序**命名：`XRGB32` 在内存中是 `X,R,G,B`
 //! - 帧行宽用 `gdi->stride`，它不等于 `width × 4`
 //!
@@ -42,7 +44,9 @@ pub use clipboard::{Clipboard, LocalFile, RemoteFile, RemoteFileMeta};
 pub use cursor::{CursorBitmap, CursorSprite, decode};
 pub use display::DisplayControl;
 pub use error::{RdpError, Result};
-pub use freerdp::{ConnectionParams, FrameBuffer, InputWaker, NetStats, RdpClient};
+pub use freerdp::{
+	ConnectionParams, FrameBuffer, InputWaker, NetStats, RdpClient, RdpProxy, RdpProxyKind,
+};
 pub use input::{InputEvent, Key, PointerButton, Scancode, WHEEL_DELTA, WheelAxis};
 pub use render::{FrameUpdate, PixelRect, RgbaFrame, to_rgba};
 pub use target::{DEFAULT_RDP_PORT, RdpTarget};

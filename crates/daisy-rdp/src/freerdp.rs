@@ -45,6 +45,14 @@ use crate::input::InputEvent;
 
 /// FreeRDP 的 `PROXY_TYPE_NONE`——关掉代理，否则本机代理会劫持 RDP 流量。
 const PROXY_TYPE_NONE: u32 = 0;
+/// FreeRDP 的 `PROXY_TYPE_HTTP`（HTTP CONNECT 代理，`settings_types.h:510`）。
+const PROXY_TYPE_HTTP: u32 = 1;
+/// FreeRDP 的 `PROXY_TYPE_SOCKS`（SOCKS5 代理，`settings_types.h:511`）。
+///
+/// 设了非 NONE 的代理类型后，FreeRDP 传输层只拨代理
+/// （`transport.c::transport_connect` → `proxy_prepare`/`proxy_connect`）：
+/// 代理拨不通时 `freerdp_connect` 直接失败，**没有直连回退**。
+const PROXY_TYPE_SOCKS: u32 = 2;
 /// `PIXEL_FORMAT_XRGB32` 的数值。XRGB32 在内存里是 `X,R,G,B`。
 ///
 /// FreeRDP 里它是**宏**而非常量，bindgen 导不出宏，只能在这里按定义复刻：
@@ -86,13 +94,14 @@ const MAX_PUMP_ROUNDS: u32 = 8;
 
 /// 临时清空代理环境变量的 guard。
 ///
-/// FreeRDP 的 `proxy_prepare` 会无条件读 `https_proxy`/`HTTPS_PROXY` 环境变量，
-/// 若存在就把 `ProxyType` 从 `NONE` 改成 `HTTP`（自动发现 HTTPS 代理）。
-/// 这会让 Daisy 的直连 RDP 被本机代理劫持——S1-6 的 C 程序就是靠
-/// `unset http_proxy https_proxy` 才连通的。
+/// FreeRDP 的 `proxy_prepare` 在 `ProxyType == NONE` 时会读
+/// `https_proxy`/`HTTPS_PROXY` 环境变量，若存在就把代理改成 HTTP
+/// （自动发现 HTTPS 代理）。这会让没配代理的直连 RDP 被本机代理劫持
+/// ——S1-6 的 C 程序就是靠 `unset http_proxy https_proxy` 才连通的。
 ///
-/// Daisy 的代理走自己的 `Dialer`（S7），是显式配置项。因此直连时必须
-/// 屏蔽环境变量，连接建立后由 guard 恢复原值。
+/// Daisy 的代理是**显式配置项**（[`RdpProxy`]，经 FreeRDP 内置的
+/// SOCKS5/HTTP CONNECT），环境变量里那套自动发现永远不该生效。
+/// 因此这里临时清空这些变量，连接建立后由 guard 恢复原值。
 struct ProxyEnvGuard {
 	saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -256,6 +265,60 @@ pub struct FrameBuffer {
 	pub data: Vec<u8>,
 }
 
+/// RDP 会话走的代理（显式配置）。
+///
+/// 经 FreeRDP 内置的 SOCKS5 / HTTP CONNECT 支持实现（`libfreerdp/core/proxy.c`）：
+/// FreeRDP 在传输层只拨代理、再向代理请求连接目标主机。代理拨不通时
+/// `freerdp_connect` 直接失败，**绝不回退直连**。
+#[derive(Clone, PartialEq, Eq)]
+pub struct RdpProxy {
+	/// 代理类型。
+	pub kind: RdpProxyKind,
+	/// 代理主机名或 IP（不带 scheme；IPv6 不带方括号）。
+	pub host: String,
+	/// 代理端口。
+	pub port: u16,
+	/// 用户名（SOCKS5 用户名/密码认证，RFC 1928；或 HTTP Basic）。
+	///
+	/// `None` = 匿名连接。配置了用户名却不给密码会被上层拒绝。
+	pub username: Option<String>,
+	/// 密码。不参与 `Debug`，见下方手写实现。
+	pub password: Option<String>,
+}
+
+/// [`RdpProxy`] 的类型。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RdpProxyKind {
+	/// SOCKS5 代理。
+	Socks5,
+	/// HTTP CONNECT 代理。
+	Http,
+}
+
+impl RdpProxyKind {
+	/// 对应 FreeRDP 的 `PROXY_TYPE_*` 值。
+	fn free_rdp_type(self) -> u32 {
+		match self {
+			RdpProxyKind::Socks5 => PROXY_TYPE_SOCKS,
+			RdpProxyKind::Http => PROXY_TYPE_HTTP,
+		}
+	}
+}
+
+impl std::fmt::Debug for RdpProxy {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		// 密码绝不进日志；scheme 风格的展示与 daisy-net 的 ProxyEndpoint 一致
+		let scheme = match self.kind {
+			RdpProxyKind::Socks5 => "socks5",
+			RdpProxyKind::Http => "http",
+		};
+		f.debug_struct(&format!("{scheme}://{}:{}", self.host, self.port))
+			.field("username", &self.username)
+			.field("password", &self.password.as_ref().map(|_| "<已脱敏>"))
+			.finish()
+	}
+}
+
 /// 连接参数。
 ///
 /// 对应 STEPS.md 步骤 59：host / port / user / password / domain / 分辨率 / 色深。
@@ -287,6 +350,11 @@ pub struct ConnectionParams {
 	/// [`crate::display::device_scale_factor`] 推导（只能是 100/140/180）。
 	/// 只有「自动（适应本机 DPI）」模式在 Retina 上才填 200。
 	pub dpi_scale: u32,
+	/// 代理（显式配置）。`None` = 直连。
+	///
+	/// 配了代理就**只**走代理：FreeRDP 传输层只拨代理，代理拨不通时
+	/// 连接失败并报错，没有任何直连回退。
+	pub proxy: Option<RdpProxy>,
 }
 
 impl ConnectionParams {
@@ -308,6 +376,7 @@ impl ConnectionParams {
 			// 剪贴板默认开：远程桌面的主要用途就是跨机搬文本
 			clipboard: true,
 			dpi_scale: 100,
+			proxy: None,
 		}
 	}
 
@@ -339,6 +408,13 @@ impl ConnectionParams {
 		self.height = height;
 		self
 	}
+
+	/// 指定代理。配了就**只**走代理，代理拨不通时连接失败（无直连回退）。
+	#[must_use]
+	pub fn with_proxy(mut self, proxy: RdpProxy) -> Self {
+		self.proxy = Some(proxy);
+		self
+	}
 }
 
 impl std::fmt::Debug for ConnectionParams {
@@ -352,6 +428,7 @@ impl std::fmt::Debug for ConnectionParams {
 			.field("width", &self.width)
 			.field("height", &self.height)
 			.field("dpi_scale", &self.dpi_scale)
+			.field("proxy", &self.proxy)
 			.field("password", &"<已脱敏>")
 			.finish()
 	}
@@ -785,10 +862,10 @@ impl RdpClient {
 		// 存一份给 `enable_clipboard` 用（它必须在 connect 之前调用）
 		self.connect_params = Some(params.clone());
 
-		// FreeRDP 的 proxy_prepare 会**无条件**读 https_proxy/HTTPS_PROXY 环境变量，
-		// 若存在就把 ProxyType 从 NONE 改成 HTTP（自动发现 HTTPS 代理）。
-		// Daisy 的代理走自己的 Dialer（S7），直连时绝不能被环境变量劫持，
-		// 因此这里临时清空这些变量，连接期间不受影响。
+		// FreeRDP 的 proxy_prepare 在 ProxyType == NONE 时会读
+		// https_proxy/HTTPS_PROXY 环境变量自动发现代理，把直连劫持成走代理。
+		// Daisy 的代理是显式配置项（写入 settings，见下面的 proxy 段），
+		// 环境变量那套自动发现绝不该生效，因此连接期间临时清空。
 		let _proxy_guard = ProxyEnvGuard::clear();
 
 		// SAFETY: instance/context 有效。
@@ -856,19 +933,15 @@ impl RdpClient {
 				settings,
 				ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopPhysicalHeight,
 				physical_mm(params.height),
-			) != 0 && ffi::freerdp_settings_set_uint32(
-				settings,
-				ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_ColorDepth,
-				32,
-			) != 0 && ffi::freerdp_settings_set_uint32(
-				settings,
-				ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_ProxyType,
-				PROXY_TYPE_NONE,
-			) != 0 && ffi::freerdp_settings_set_bool(
-				settings,
-				ffi::FreeRDP_Settings_Keys_Bool::FreeRDP_SoftwareGdi,
-				1,
-			) != 0
+		) != 0 && ffi::freerdp_settings_set_uint32(
+			settings,
+			ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_ColorDepth,
+			32,
+		) != 0 && ffi::freerdp_settings_set_bool(
+			settings,
+			ffi::FreeRDP_Settings_Keys_Bool::FreeRDP_SoftwareGdi,
+			1,
+		) != 0
 			// 网络特征检测：Daisy 没调 `freerdp_settings_set_default_order_support`，
 			// 这一项默认是 FALSE，等于把整个 connect-time autodetect 阶段跳过——
 			// 服务端不会测 RTT/带宽，`autodetect` 里的读数恒为 0。
@@ -898,6 +971,74 @@ impl RdpClient {
 
 		if !ok {
 			return Err(RdpError::InvalidParams("写入连接参数失败".to_string()));
+		}
+
+		// 代理（显式配置）：走 FreeRDP 内置的 SOCKS5 / HTTP CONNECT
+		// （`transport.c::transport_connect` → `proxy_prepare`/`proxy_connect`）。
+		// 设了代理后传输层**只拨代理**，代理拨不通时 `freerdp_connect` 直接
+		// 失败——绝无直连回退（Daisy 的约定：走不通就报错）。
+		// 没配代理则显式关掉（NONE）：`proxy_prepare` 在 NONE 时还会读
+		// https_proxy 环境变量自动发现代理，`ProxyEnvGuard` 负责清掉它们，
+		// 两者一起保证「没配代理 = 纯直连」。
+		// SAFETY: settings 非空；下面各 CString 在调用期间有效。
+		let proxy_ok = match params.proxy.as_ref() {
+			Some(proxy) => {
+				let host_c = std::ffi::CString::new(proxy.host.as_str())
+					.map_err(|_| RdpError::InvalidParams("代理地址含 NUL 字节".to_string()))?;
+				// FreeRDP 的用户名/密码传 NULL 表示匿名；传空串会被当成
+				// 空凭据参与认证，语义不同，所以 None 时必须显式置 NULL。
+				let user_c = match &proxy.username {
+					Some(username) => {
+						Some(std::ffi::CString::new(username.as_str()).map_err(|_| {
+							RdpError::InvalidParams("代理用户名含 NUL 字节".to_string())
+						})?)
+					},
+					None => None,
+				};
+				let pass_c = match &proxy.password {
+					Some(password) => {
+						Some(std::ffi::CString::new(password.as_str()).map_err(|_| {
+							RdpError::InvalidParams("代理密码含 NUL 字节".to_string())
+						})?)
+					},
+					None => None,
+				};
+				let user_ptr = user_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+				let pass_ptr = pass_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+				unsafe {
+					ffi::freerdp_settings_set_uint32(
+						settings,
+						ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_ProxyType,
+						proxy.kind.free_rdp_type(),
+					) != 0 && ffi::freerdp_settings_set_string(
+						settings,
+						ffi::FreeRDP_Settings_Keys_String::FreeRDP_ProxyHostname,
+						host_c.as_ptr(),
+					) != 0 && ffi::freerdp_settings_set_uint16(
+						settings,
+						ffi::FreeRDP_Settings_Keys_UInt16::FreeRDP_ProxyPort,
+						proxy.port,
+					) != 0 && ffi::freerdp_settings_set_string(
+						settings,
+						ffi::FreeRDP_Settings_Keys_String::FreeRDP_ProxyUsername,
+						user_ptr,
+					) != 0 && ffi::freerdp_settings_set_string(
+						settings,
+						ffi::FreeRDP_Settings_Keys_String::FreeRDP_ProxyPassword,
+						pass_ptr,
+					) != 0
+				}
+			},
+			None => unsafe {
+				ffi::freerdp_settings_set_uint32(
+					settings,
+					ffi::FreeRDP_Settings_Keys_UInt32::FreeRDP_ProxyType,
+					PROXY_TYPE_NONE,
+				) != 0
+			},
+		};
+		if !proxy_ok {
+			return Err(RdpError::InvalidParams("写入代理配置失败".to_string()));
 		}
 
 		// SAFETY: instance 有效，settings 已写入。
@@ -946,7 +1087,19 @@ impl RdpClient {
 					.to_string_lossy()
 					.into_owned()
 			};
-			return Err(Self::classify_connect_error(code, message));
+			let error = Self::classify_connect_error(code, message);
+			// 走代理时点明「败在哪一段」：TCP 阶段失败最常见的原因就是
+			// 代理软件没开 / 端口不对。没有直连回退，必须把话说清楚。
+			return Err(match (params.proxy.as_ref(), error) {
+				(Some(proxy), RdpError::Connect { code, message }) => RdpError::Connect {
+					code,
+					message: format!(
+						"经代理 {}:{} 连接失败（代理软件在运行、端口正确吗？）——\n{}",
+						proxy.host, proxy.port, message
+					),
+				},
+				(_, error) => error,
+			});
 		}
 
 		self.connected = true;
@@ -2404,6 +2557,43 @@ unsafe extern "C" fn desktop_resize_trampoline(context: *mut ffi::rdpContext) ->
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// 代理的 Debug 输出绝不能带密码；默认参数不带代理。
+	#[test]
+	fn proxy_debug_redacts_password_and_params_default_direct() {
+		let params = ConnectionParams::new("10.0.0.5", "user", "secret");
+		assert!(params.proxy.is_none(), "没配代理必须直连");
+
+		let proxy = RdpProxy {
+			kind: RdpProxyKind::Socks5,
+			host: "127.0.0.1".to_string(),
+			port: 7890,
+			username: Some("alice".to_string()),
+			password: Some("hunter2".to_string()),
+		};
+		let text = format!("{proxy:?}");
+		assert!(
+			text.contains("socks5://127.0.0.1:7890"),
+			"应按 scheme 展示：{text}"
+		);
+		assert!(text.contains("alice"), "用户名可以进日志：{text}");
+		assert!(!text.contains("hunter2"), "密码绝不能进日志：{text}");
+
+		let params = params.with_proxy(proxy);
+		assert_eq!(params.proxy.as_ref().map(|p| p.port), Some(7890));
+		let text = format!("{params:?}");
+		assert!(!text.contains("hunter2"), "整体 Debug 也不能漏密码：{text}");
+	}
+
+	/// 代理类型映射到 FreeRDP 的 `PROXY_TYPE_*` 值。
+	#[test]
+	fn proxy_kinds_map_to_free_rdp_types() {
+		assert_eq!(PROXY_TYPE_NONE, 0);
+		assert_eq!(RdpProxyKind::Socks5.free_rdp_type(), PROXY_TYPE_SOCKS);
+		assert_eq!(RdpProxyKind::Http.free_rdp_type(), PROXY_TYPE_HTTP);
+		assert_eq!(PROXY_TYPE_SOCKS, 2, "settings_types.h:511");
+		assert_eq!(PROXY_TYPE_HTTP, 1, "settings_types.h:510");
+	}
 
 	/// 协议日志开关默认关——常开会把 `$TMPDIR` 灌满报文。
 	///
