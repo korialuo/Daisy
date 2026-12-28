@@ -3,6 +3,12 @@
 //! 落盘是为了「事后复盘」——界面上的 toast 只活 6 秒，
 //! 用户回头想看清一条连接失败的具体原因时，得有个地方能翻。
 //!
+//! ## 为什么是同步写
+//!
+//! 曾经用 `tracing_appender::non_blocking`：缓冲在进程被 SEGV/abort 杀死
+//! 的瞬间全丢，最后几条日志恰恰最关键（见 [`file_writer`] 文档）。
+//! 现在与 FreeRDP 日志一样逐条落盘，崩溃后两份日志才对得上。
+//!
 //! ## 级别优先级
 //!
 //! `DAISY_LOG` 环境变量 > 配置文件里的 `log_level`。调试时改配置才能看日志、
@@ -10,12 +16,12 @@
 //!
 //! ## 为什么文件层要单独暴露
 //!
-//! [`file_layer`] 独立成函数是为了**可测**：全局 subscriber 只能注册一次，
+//! [`file_writer`] 独立成函数是为了**可测**：全局 subscriber 只能注册一次，
 //! 测试里用 `tracing::subscriber::with_default` 局部注册就能验证真的写了文件。
 
 use std::path::Path;
 
-use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
+use tracing_appender::rolling::RollingFileAppender;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry};
@@ -29,18 +35,12 @@ pub const LOG_ENV: &str = "DAISY_LOG";
 /// 日志文件保留天数。
 const KEEP_DAYS: usize = 7;
 
-/// 写盘线程守卫。它的类型在 `tracing-appender` 里没有公开别名。
-type Guard = WorkerGuard;
-
 /// 日志初始化句柄。
 ///
-/// 必须活到进程结束：`_guard` 一旦 drop，后台写盘线程收工，
-/// 最后几条日志就丢了（退出时的报错恰恰是最需要留下的）。
+/// 保留为独立类型以便后续扩展；同步写盘模式下无需后台线程守卫。
 pub struct Logging {
 	/// 级别热替换句柄。设置页改级别即时生效靠它。
 	reload: tracing_subscriber::reload::Handle<EnvFilter, Registry>,
-	/// 写盘线程守卫，drop 时 flush。
-	_guard: WorkerGuard,
 }
 
 impl Logging {
@@ -50,7 +50,7 @@ impl Logging {
 	pub fn init(paths: &AppPaths, level: &str) -> Result<Self> {
 		let filter = initial_filter(level);
 		let (reload_layer, reload) = tracing_subscriber::reload::Layer::new(filter);
-		let (writer, guard) = file_writer(&paths.log_dir())?;
+		let writer = file_writer(&paths.log_dir())?;
 
 		let subscriber = Registry::default()
 			.with(reload_layer)
@@ -65,10 +65,7 @@ impl Logging {
 
 		let _ = subscriber.try_init();
 
-		Ok(Self {
-			reload,
-			_guard: guard,
-		})
+		Ok(Self { reload })
 	}
 
 	/// 切换日志级别。句柄失效（极早期调用）时静默跳过。
@@ -87,14 +84,24 @@ impl Logging {
 	}
 }
 
-/// 构造日志文件写入器（非阻塞，后台线程写盘）与守卫。
+/// 构造日志文件写入器（**同步**落盘）。
 ///
-/// 返回 writer 而不是 layer：`fmt::Layer<S>` 只对同一个 `S` 实现 `Layer`，
+/// 曾经用 `tracing_appender::non_blocking`（后台线程 + 缓冲）：2026-12-28
+/// 排查 Windows 连接崩溃时发现，SEGV/abort 杀死进程的瞬间，缓冲里没来得及
+/// 写盘的最后几行**全丢**——而那几条恰恰是定位崩溃最关键的
+/// （「rdpgfx 通道已连接」「GFX 管线已接管」）。FreeRDP 自己的日志是逐行
+/// `fflush` 的，所以它的文件可信而我们的不可信，同一时刻两份日志对不上。
+///
+/// 因此改为同步写：每条日志当场落盘，与 FreeRDP 日志同样崩溃可靠。代价是
+/// 每条日志一次系统调用——默认 INFO 级别下日志稀疏，不构成热点；排查用的
+/// DEBUG 级别由用户显式开启，慢一点可以接受。
+///
+/// 返回 appender 而不是 layer：`fmt::Layer<S>` 只对同一个 `S` 实现 `Layer`，
 /// 预先写死订阅者类型就没法再组合进分层订阅者。交给调用点用
 /// `.with_writer(writer)` 构造，类型由推断决定。
 ///
 /// 独立出来也是为了测试能用 `with_default` 局部注册——见模块文档。
-pub fn file_writer(dir: &Path) -> Result<(NonBlocking, Guard)> {
+pub fn file_writer(dir: &Path) -> Result<RollingFileAppender> {
 	std::fs::create_dir_all(dir).map_err(|error| {
 		CoreError::InvalidConfig(format!("无法创建日志目录 {}：{error}", dir.display()))
 	})?;
@@ -107,8 +114,7 @@ pub fn file_writer(dir: &Path) -> Result<(NonBlocking, Guard)> {
 		.build(dir)
 		.map_err(|error| CoreError::InvalidConfig(format!("初始化日志文件失败：{error}")))?;
 
-	let (writer, guard) = tracing_appender::non_blocking(appender);
-	Ok((writer, guard))
+	Ok(appender)
 }
 
 /// 启动时的级别过滤器：环境变量优先，其次配置。
@@ -164,7 +170,7 @@ mod tests {
 		let dir = tempfile::TempDir::new().expect("创建临时目录失败");
 		let paths = AppPaths::from_base(dir.path());
 
-		let (writer, guard) = file_writer(&paths.log_dir()).expect("构造写入器失败");
+		let writer = file_writer(&paths.log_dir()).expect("构造写入器失败");
 		let subscriber = tracing_subscriber::registry().with(
 			tracing_subscriber::fmt::layer()
 				.with_ansi(false)
@@ -174,8 +180,6 @@ mod tests {
 		tracing::subscriber::with_default(subscriber, || {
 			tracing::info!("落盘验证：唯一标记 DAISY_LOG_MARKER");
 		});
-		// guard drop 会 flush 后台线程
-		drop(guard);
 
 		let content = read_log_dir(&paths.log_dir());
 		assert!(
@@ -189,7 +193,7 @@ mod tests {
 		let dir = tempfile::TempDir::new().expect("创建临时目录失败");
 		let paths = AppPaths::from_base(dir.path());
 
-		let (writer, guard) = file_writer(&paths.log_dir()).expect("构造写入器失败");
+		let writer = file_writer(&paths.log_dir()).expect("构造写入器失败");
 		let subscriber = tracing_subscriber::registry().with(
 			tracing_subscriber::fmt::layer()
 				.with_ansi(false)
@@ -198,7 +202,6 @@ mod tests {
 		tracing::subscriber::with_default(subscriber, || {
 			tracing::warn!("带颜色的告警");
 		});
-		drop(guard);
 
 		let content = read_log_dir(&paths.log_dir());
 		assert!(
@@ -212,7 +215,7 @@ mod tests {
 		let dir = tempfile::TempDir::new().expect("创建临时目录失败");
 		let nested = dir.path().join("还没有").join("这层目录");
 
-		let (_writer, _guard) = file_writer(&nested).expect("应自动创建目录");
+		let _writer = file_writer(&nested).expect("应自动创建目录");
 		assert!(nested.is_dir(), "日志目录应被创建");
 	}
 

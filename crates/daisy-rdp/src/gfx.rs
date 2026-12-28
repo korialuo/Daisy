@@ -59,7 +59,18 @@ static GFX: AtomicPtr<ffi::RdpgfxClientContext> = AtomicPtr::new(std::ptr::null_
 ///
 /// 和 disp 同理：`freerdp_connect` 会重建 `context->channels`，
 /// 通道宣告必须在 `LoadChannels` 钩子里做。
+///
+/// ## 应急开关
+///
+/// `DAISY_NO_GFX=1` 时整个函数 no-op：不宣告 GFX 能力、不加通道，
+/// 服务端只能发裸位图更新（慢，但绕开整条 GFX 解码/接管路径）。
+/// 用于真机排查「是不是 GFX 路径把会话搞崩」——不开它复现、开了它
+/// 不复现，即可锁定 GFX。
 pub fn prepare(instance: &mut ffi::freerdp) -> Result<()> {
+	if std::env::var("DAISY_NO_GFX").ok().as_deref() == Some("1") {
+		tracing::info!("[画面] DAISY_NO_GFX=1，跳过 GFX 管线宣告，画面走裸位图更新");
+		return Ok(());
+	}
 	// SAFETY: 引用参数保证 instance 有效；context 由 FreeRDP 持有。
 	let context = unsafe { instance.context.as_ref() }
 		.ok_or_else(|| RdpError::Gdi("context 为空，无法装 GFX 通道".to_string()))?;
