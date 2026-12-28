@@ -1,0 +1,174 @@
+//! GFX 图形管线：`rdpgfx`（`Microsoft::Windows::RDS::Graphics`）动态通道。
+//!
+//! ## 为什么必须要它（弱网优化）
+//!
+//! 没有 GFX 时，服务端只能走**老式 GDI 位图更新**：每个脏区域按 32bpp
+//! 原始位图逐块（64×64 小块）发。弱网下这些块一点点爬进来，视觉上就是
+//! 「一行一行方块逐行更新」，慢且明显。
+//!
+//! 协商到 GFX 能力后，服务端改发 **RemoteFX / progressive 编码流**：
+//! 有损渐进、压缩率高得多，弱网下同等画面体积只有裸位图的零头，
+//! 且能按可用带宽自适应调整质量。
+//!
+//! ## H264 不用管
+//!
+//! FreeRDP 编译时 `WITH_FFMPEG=OFF`（静态库没有 H264 解码器），rdpgfx
+//! 就**不会宣告** H264 能力（`rdpgfx_main.c` 里相关 caps 都在
+//! `#ifdef WITH_GFX_H264` 里），服务端自动退到纯 CPU 可解的
+//! RemoteFX/progressive——所以这里不需要（也不能）设置 `GfxH264`。
+//!
+//! ## 解出来的画面怎么进主缓冲
+//!
+//! GFX 解码出的是**独立的 surface**，不会自动出现在 `gdi->primary_buffer`
+//! 里。`gdi_graphics_pipeline_init`（官方 SDL/Xcode 客户端同款）把 GFX 的
+//! 表面更新接进软件 GDI 的主缓冲：surface 落到哪块，就往主缓冲的对应
+//! 区域合并、并集进 invalid rect——之后 [`crate::freerdp`] 的
+//! `end_paint_trampoline` 照常整屏拷贝 + 脏矩形上送，下游完全无感。
+//!
+//! ## 生命周期
+//!
+//! - `prepare`：`LoadChannels` 钩子里调用（连接前宣告通道）。
+//! - `note_context`：`PostConnect` 里 gdi_init 之后记下 context——
+//!   `DrdynvcClientContext` 里拿不到 `rdpContext`，回调只能从模块级静态
+//!   回查（Daisy 同时只跑一个会话，与 [`crate::display`] 同一套约定）。
+//! - `on_channel_connected`：rdpgfx 通道连上（经 display.rs 的 drdynvc
+//!   回调转发），初始化图形管线。
+//! - `shutdown`：`PostDisconnect` 里调用，解除管线与主缓冲的挂接。
+//!
+//! 连接失败不拖垮会话：GFX 装不上时服务端继续发裸位图，画面只是退回
+//! 原来的样子，不会黑屏。
+
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+use crate::error::{RdpError, Result};
+use crate::ffi;
+
+/// rdpgfx 的 DVC 通道名（`RDPGFX_DVC_CHANNEL_NAME`）。
+pub(crate) const GFX_CHANNEL: &std::ffi::CStr = c"Microsoft::Windows::RDS::Graphics";
+
+/// 当前会话的 `rdpContext`（PostConnect 后有效）。回调里回查 gdi 用。
+static RDP_CONTEXT: AtomicPtr<ffi::rdpContext> = AtomicPtr::new(std::ptr::null_mut());
+
+/// 当前会话的 `RdpgfxClientContext`（rdpgfx 通道连上后有效）。
+static GFX: AtomicPtr<ffi::RdpgfxClientContext> = AtomicPtr::new(std::ptr::null_mut());
+
+/// 在 `connect` **之前**宣告 GFX 能力与通道。
+///
+/// 和 disp 同理：`freerdp_connect` 会重建 `context->channels`，
+/// 通道宣告必须在 `LoadChannels` 钩子里做。
+pub fn prepare(instance: &mut ffi::freerdp) -> Result<()> {
+	// SAFETY: 引用参数保证 instance 有效；context 由 FreeRDP 持有。
+	let context = unsafe { instance.context.as_ref() }
+		.ok_or_else(|| RdpError::Gdi("context 为空，无法装 GFX 通道".to_string()))?;
+	let settings = context.settings;
+	if settings.is_null() {
+		return Err(RdpError::Gdi("settings 为空，无法装 GFX 通道".to_string()));
+	}
+
+	// SAFETY: settings 非空。
+	unsafe {
+		let ok = ffi::freerdp_settings_set_bool(
+			settings,
+			ffi::FreeRDP_Settings_Keys_Bool::FreeRDP_SupportGraphicsPipeline,
+			1,
+		);
+		if ok == 0 {
+			return Err(RdpError::Gdi("宣告 GFX 能力失败".to_string()));
+		}
+		// 名字必须是 DVC 通道名（服务端按这个名字认），不是短名 "rdpgfx"。
+		let names = [GFX_CHANNEL.as_ptr()];
+		let ok = ffi::freerdp_client_add_dynamic_channel(settings, names.len(), names.as_ptr());
+		if ok == 0 {
+			return Err(RdpError::Gdi("把 rdpgfx 加进动态通道表失败".to_string()));
+		}
+	}
+	tracing::info!("[画面] GFX 图形管线已宣告（弱网下改发 RemoteFX/progressive 编码流）");
+	Ok(())
+}
+
+/// `PostConnect` 里 gdi_init 成功后调用：记下 context，供 GFX 回调回查 gdi。
+///
+/// 重复调用只是覆盖；断开后 `shutdown` 清掉。
+pub(crate) fn note_context(context: *mut ffi::rdpContext) {
+	RDP_CONTEXT.store(context, Ordering::Release);
+}
+
+/// rdpgfx 通道已连上：把 GFX 解码输出接进软件 GDI 主缓冲。
+///
+/// 由 [`crate::display`] 的 drdynvc「通道已连接」转发调进来。
+pub(crate) fn on_channel_connected(gfx_ctx: *mut ffi::RdpgfxClientContext) {
+	let context = RDP_CONTEXT.load(Ordering::Acquire);
+	if context.is_null() {
+		tracing::warn!("[画面] rdpgfx 连上但还没有会话 context，忽略");
+		return;
+	}
+	// SAFETY: context 是 PostConnect 记下的有效指针。
+	let gdi = unsafe { (*context).gdi };
+	if gdi.is_null() {
+		tracing::warn!("[画面] rdpgfx 连上但 gdi 未初始化，忽略");
+		return;
+	}
+	// SAFETY: gdi 有效；gfx_ctx 由 rdpgfx 插件创建，生命周期覆盖会话。
+	let ok = unsafe { ffi::gdi_graphics_pipeline_init(gdi, gfx_ctx) };
+	if ok == 0 {
+		tracing::warn!("[画面] GFX 管线初始化失败，画面退回裸位图更新");
+		return;
+	}
+	GFX.store(gfx_ctx, Ordering::Release);
+	tracing::info!("[画面] GFX 管线已接管画面更新");
+}
+
+/// `PostDisconnect`：解除 GFX 管线与主缓冲的挂接，清空会话指针。
+///
+/// `gdi_free` 不管这条线（`gdi.c` 里没有对应的清理调用），不解除的话
+/// gdi 释放后 rdpgfx 插件手里还攥着 dangling 的 gdi 指针。
+pub(crate) fn shutdown() {
+	let gfx = GFX.swap(std::ptr::null_mut(), Ordering::AcqRel);
+	let context = RDP_CONTEXT.swap(std::ptr::null_mut(), Ordering::AcqRel);
+	if gfx.is_null() || context.is_null() {
+		return;
+	}
+	// SAFETY: context 是 PostConnect 记下的有效指针。
+	let gdi = unsafe { (*context).gdi };
+	if !gdi.is_null() {
+		// SAFETY: gdi 与 gfx 都是会话期内创建的有效指针。
+		unsafe { ffi::gdi_graphics_pipeline_uninit(gdi, gfx) };
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 空会话上 shutdown 必须是 no-op——重复调用 / 没连上过都要安全。
+	#[test]
+	fn shutdown_without_session_is_noop() {
+		shutdown();
+		shutdown();
+	}
+
+	/// 没有会话 context 时回调必须直接忽略，不能碰空指针。
+	#[test]
+	fn connected_without_context_is_ignored() {
+		on_channel_connected(std::ptr::null_mut());
+		assert!(GFX.load(Ordering::Acquire).is_null());
+	}
+
+	/// 通道名必须与服务端认的 DVC 名字一致。
+	#[test]
+	fn channel_name_matches_protocol() {
+		assert_eq!(
+			GFX_CHANNEL.to_str().expect("ASCII"),
+			"Microsoft::Windows::RDS::Graphics"
+		);
+	}
+
+	/// `shutdown` 总会清空两个静态指针——重复断开时不能残留上一场会话。
+	/// （不塞真实指针进来测：那需要完整的 FreeRDP 会话，集成验证走运行期。）
+	#[test]
+	fn shutdown_clears_statics() {
+		shutdown();
+		assert!(RDP_CONTEXT.load(Ordering::Acquire).is_null());
+		assert!(GFX.load(Ordering::Acquire).is_null());
+	}
+}

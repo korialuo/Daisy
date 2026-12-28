@@ -16,12 +16,14 @@
 //! OnChannelConnected(name="Microsoft::Windows::RDS::DisplayControl", pInterface=DispClientContext*)
 //! ```
 //!
-//! 有两处库模式不会自动做，必须自己补：
+//! 有两处库模式不会自动做，必须自己补（在 `LoadChannels` 钩子里统一做，
+//! 见 [`crate::freerdp::load_channels_trampoline`]，disp 与 rdpgfx 共用）：
 //!
 //! 1. **`freerdp_register_addin_provider`**：它只被 `freerdp_client_context_new`
 //!    （`client/common/client.c:240`）调用过。我们不走高层 API，没有 provider 时
 //!    `freerdp_load_channel_addin_entry` 会退化成 `dlopen` 找 `.so`——静态链接下必然失败，
-//!    表现是「disp 通道静悄悄没注册」，没有任何报错。
+//!    表现是「disp 通道静悄悄没注册」，没有任何报错。全局只有一个 provider，
+//!    由 [`daisy_addin_provider`] 一处认 disp 与 rdpgfx 两个名字。
 //! 2. **加载 drdynvc**：`freerdp_client_load_addins` 的 step 5 会做，我们同样不走它。
 //!
 //! ## 回调为什么要链式覆盖
@@ -50,14 +52,19 @@ const MONITOR_PRIMARY: u32 = 1;
 /// 所以走模块级指针。Daisy 一次只有一个 RDP 会话。
 static ACTIVE: AtomicPtr<DisplayControl> = AtomicPtr::new(std::ptr::null_mut());
 
+/// drdynvc 上原本的 `OnChannelConnected`（FreeRDP core 设的），链式转发用。
+///
+/// 挂钩本身是全局的（disp 与 rdpgfx 都靠这条回调），所以放在模块级而不是
+/// `DisplayControl` 里——display 是可选能力，rdpgfx 没有它也得能挂上。
+static PREV_ON_CONNECTED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// drdynvc 接口只取一次。
+static BOUND: AtomicBool = AtomicBool::new(false);
+
 /// 动态分辨率控制句柄。
 pub struct DisplayControl {
 	/// disp 通道连上后由回调填入。空 = 还没连上。
 	disp: AtomicPtr<ffi::DispClientContext>,
-	/// drdynvc 上原本的 `OnChannelConnected`（FreeRDP core 设的），链式转发用。
-	prev_on_connected: AtomicPtr<c_void>,
-	/// drdynvc 接口只取一次。
-	bound: AtomicBool,
 }
 
 impl Default for DisplayControl {
@@ -78,8 +85,6 @@ impl DisplayControl {
 	pub fn new() -> Self {
 		Self {
 			disp: AtomicPtr::new(std::ptr::null_mut()),
-			prev_on_connected: AtomicPtr::new(std::ptr::null_mut()),
-			bound: AtomicBool::new(false),
 		}
 	}
 
@@ -88,35 +93,26 @@ impl DisplayControl {
 		!self.disp.load(Ordering::Acquire).is_null()
 	}
 
-	/// 在 `connect` **之前**准备好动态通道。
+	/// 在 `connect` **之前**准备好 disp 通道。
 	///
 	/// 和剪贴板同理：`freerdp_connect` 会重建整个 `context->channels`，
 	/// 连接后装会拿到 `CHANNEL_RC_ALREADY_CONNECTED`。
+	///
+	/// addin provider 注册与 drdynvc 装载在 `LoadChannels` 钩子里统一做
+	/// （disp 与 rdpgfx 共用，见 [`crate::freerdp::load_channels_trampoline`]），
+	/// 这里只宣告能力、加通道名、挂实例指针。
 	pub fn prepare(&self, instance: &mut ffi::freerdp) -> Result<()> {
 		// SAFETY: 引用参数保证 instance 有效；context 由 FreeRDP 持有。
 		let context = unsafe { instance.context.as_ref() }
 			.ok_or_else(|| RdpError::Gdi("context 为空，无法装 disp 通道".to_string()))?;
-		let channels = context.channels;
 		let settings = context.settings;
-		if channels.is_null() || settings.is_null() {
+		if settings.is_null() {
 			return Err(RdpError::Gdi(
-				"context->channels/settings 为空，无法装 disp 通道".to_string(),
+				"context->settings 为空，无法装 disp 通道".to_string(),
 			));
 		}
 
-		// ① 注册 addin provider——库模式下没人做过这件事。
-		//
-		// **不能直接用 FreeRDP 的 `freerdp_channels_load_static_addin_entry`**：
-		// 它引用的 `CLIENT_STATIC_ADDIN_TABLE` 会把每个已编译通道的 .o
-		// 一起拖进链接，其中 remdesk 引用了几个没人提供的辅助符号，
-		// 结果是整个二进制链接失败。我们自己当 provider，只回答 disp。
-		//
-		// SAFETY: 符号由 FreeRDP 导出；重复注册只是覆盖函数指针，幂等。
-		unsafe {
-			ffi::freerdp_register_addin_provider(Some(disp_addin_provider), 0);
-		}
-
-		// ② 宣告能力：GCC 报文里带 Display Control，并让 drdynvc 知道要开 disp。
+		// 宣告能力：GCC 报文里带 Display Control，并让 drdynvc 知道要开 disp。
 		// SAFETY: settings 非空。
 		unsafe {
 			ffi::freerdp_settings_set_bool(
@@ -132,64 +128,10 @@ impl DisplayControl {
 			}
 		}
 
-		// ③ 装 drdynvc：disp 的插件入口靠它在通道打开时按名字查出来。
-		// SAFETY: channels/settings 非空；入口是库里导出的函数。
-		let rc = unsafe {
-			ffi::freerdp_channels_client_load_ex(
-				channels,
-				settings,
-				Some(ffi::drdynvc_VirtualChannelEntryEx),
-				std::ptr::null_mut(),
-			)
-		};
-		if rc != 0 {
-			return Err(RdpError::Gdi(format!("加载 drdynvc 通道失败（返回 {rc}）")));
-		}
-
 		// 回调要能回到本实例。
 		ACTIVE.store(std::ptr::from_ref(self).cast_mut(), Ordering::Release);
-		tracing::info!("[分辨率] drdynvc 已加载，disp 动态通道待服务端打开");
+		tracing::info!("[分辨率] disp 动态通道待服务端打开");
 		Ok(())
-	}
-
-	/// 接管 drdynvc 的「通道已连接」回调。**每帧调一次**，取到就装。
-	///
-	/// 返回 `true` 表示已接管。
-	pub fn try_bind(&self, instance: &mut ffi::freerdp) -> bool {
-		if self.bound.load(Ordering::Acquire) {
-			return true;
-		}
-		// SAFETY: 引用参数保证 instance 有效。
-		let Some(context) = (unsafe { instance.context.as_ref() }) else {
-			return false;
-		};
-		let channels = context.channels;
-		if channels.is_null() {
-			return false;
-		}
-		// SAFETY: channels 非空；"drdynvc" 是静态通道名。
-		let interface = unsafe {
-			ffi::freerdp_channels_get_static_channel_interface(channels, c"drdynvc".as_ptr())
-		};
-		if interface.is_null() {
-			// 通道还没建好——正常，等下一帧
-			return false;
-		}
-		// SAFETY: drdynvc 建的就是 DrdynvcClientContext
-		// （FreeRDP 自己在 client.c:549 也是这么转的）。
-		let drdynvc = unsafe { &mut *(interface as *mut ffi::DrdynvcClientContext) };
-		// 链式：先存原回调（core 设为 freerdp_drdynvc_on_channel_connected），
-		// 再换成我们的——直接覆盖会掐断 FreeRDP 自己的通道事件分发。
-		self.prev_on_connected.store(
-			drdynvc
-				.OnChannelConnected
-				.map_or(std::ptr::null_mut(), |f| f as *mut c_void),
-			Ordering::Release,
-		);
-		drdynvc.OnChannelConnected = Some(on_channel_connected_trampoline);
-		self.bound.store(true, Ordering::Release);
-		tracing::info!("[分辨率] 已接管 drdynvc 的通道连接回调");
-		true
 	}
 
 	/// 请求远端把桌面切成 `width × height`，并带上远端 DPI 缩放 `dpi_scale`（百分比）。
@@ -237,6 +179,48 @@ impl DisplayControl {
 		);
 		Ok(())
 	}
+}
+
+/// 接管 drdynvc 的「通道已连接」回调。每帧调一次，取到就装。
+///
+/// 返回 `true` 表示已接管。disp 与 rdpgfx 共用这条回调，无条件接管——
+/// display 是可选能力，rdpgfx 没有它也得能挂上，所以不放
+/// `DisplayControl` 里（那个实例只在 `enable_display` 之后才存在）。
+pub fn bind_on_connected(instance: &mut ffi::freerdp) -> bool {
+	if BOUND.load(Ordering::Acquire) {
+		return true;
+	}
+	// SAFETY: 引用参数保证 instance 有效。
+	let Some(context) = (unsafe { instance.context.as_ref() }) else {
+		return false;
+	};
+	let channels = context.channels;
+	if channels.is_null() {
+		return false;
+	}
+	// SAFETY: channels 非空；"drdynvc" 是静态通道名。
+	let interface = unsafe {
+		ffi::freerdp_channels_get_static_channel_interface(channels, c"drdynvc".as_ptr())
+	};
+	if interface.is_null() {
+		// 通道还没建好——正常，等下一帧
+		return false;
+	}
+	// SAFETY: drdynvc 建的就是 DrdynvcClientContext
+	// （FreeRDP 自己在 client.c:549 也是这么转的）。
+	let drdynvc = unsafe { &mut *(interface as *mut ffi::DrdynvcClientContext) };
+	// 链式：先存原回调（core 设为 freerdp_drdynvc_on_channel_connected），
+	// 再换成我们的——直接覆盖会掐断 FreeRDP 自己的通道事件分发。
+	PREV_ON_CONNECTED.store(
+		drdynvc
+			.OnChannelConnected
+			.map_or(std::ptr::null_mut(), |f| f as *mut c_void),
+		Ordering::Release,
+	);
+	drdynvc.OnChannelConnected = Some(on_channel_connected_trampoline);
+	BOUND.store(true, Ordering::Release);
+	tracing::info!("[画面] 已接管 drdynvc 的通道连接回调");
+	true
 }
 
 /// `DesktopScaleFactor` → 规范允许的 `DeviceScaleFactor`（100 / 140 / 180）。
@@ -297,12 +281,20 @@ pub(crate) fn physical_mm(px: u32) -> u32 {
 /// `FREERDP_ADDIN_CHANNEL_DYNAMIC`（`include/freerdp/addin.h:37`）。
 const ADDIN_CHANNEL_DYNAMIC: ffi::DWORD = 0x0000_2000;
 
-/// 我们自己当 addin provider：只回答 disp 这一个动态通道插件。
+/// 我们自己当 addin provider：回答 disp 与 rdpgfx 两个动态通道插件。
 ///
 /// FreeRDP 只在自己没找到插件时才用这个 provider；返回空指针表示「不认识」。
 ///
+/// **不能直接用 FreeRDP 的 `freerdp_channels_load_static_addin_entry`**：
+/// 它引用的 `CLIENT_STATIC_ADDIN_TABLE` 会把每个已编译通道的 .o
+/// 一起拖进链接，其中 remdesk 引用了几个没人提供的辅助符号，
+/// 结果是整个二进制链接失败。我们自己当 provider，只回答这两支。
+///
+/// 注册在 `LoadChannels` 钩子里统一做（全局只有一个 provider，
+/// 必须一处注册同时认两个名字，后注册的会覆盖前面的）。
+///
 /// SAFETY: 由 FreeRDP 在 `dvcman_load_addin` 里调用，`psz_name` 是 NUL 结尾串。
-unsafe extern "C" fn disp_addin_provider(
+pub(crate) unsafe extern "C" fn daisy_addin_provider(
 	psz_name: ffi::LPCSTR,
 	_psz_subsystem: ffi::LPCSTR,
 	_psz_type: ffi::LPCSTR,
@@ -312,18 +304,24 @@ unsafe extern "C" fn disp_addin_provider(
 		return None;
 	}
 	// SAFETY: psz_name 由 FreeRDP 传入，NUL 结尾。
-	if unsafe { std::ffi::CStr::from_ptr(psz_name) } != DISP_CHANNEL {
+	let name = unsafe { std::ffi::CStr::from_ptr(psz_name) };
+	// disp / rdpgfx 的入口签名都是 `UINT(*)(IDRDYNVC_ENTRY_POINTS*)`，与通道
+	// 入口的通用函数指针类型不同，但 C 里都只是地址——按地址转
+	// （`PVIRTUALCHANNELENTRY` 本身就是 `Option<fn>`，这里一次转到位）。
+	let entry: *const c_void = if name == DISP_CHANNEL {
+		ffi::disp_DVCPluginEntry as *const c_void
+	} else if name == crate::gfx::GFX_CHANNEL {
+		ffi::rdpgfx_DVCPluginEntry as *const c_void
+	} else {
 		return None;
-	}
-	// disp 的入口签名是 `UINT(*)(IDRDYNVC_ENTRY_POINTS*)`，与通道入口的
-	// 通用函数指针类型不同，但 C 里都只是地址——按地址转（`PVIRTUALCHANNELENTRY`
-	// 本身就是 `Option<fn>`，这里一次转到位）。
-	let raw: *const c_void = ffi::disp_DVCPluginEntry as *const c_void;
+	};
 	// SAFETY: 两者都是函数指针，宽度一致（8 字节）。
-	unsafe { std::mem::transmute::<*const c_void, ffi::PVIRTUALCHANNELENTRY>(raw) }
+	unsafe { std::mem::transmute::<*const c_void, ffi::PVIRTUALCHANNELENTRY>(entry) }
 }
 
 /// drdynvc 的「通道已连接」回调。
+///
+/// disp 与 rdpgfx 都从这里进；其余名字只链式转发给 FreeRDP core。
 ///
 /// SAFETY: 由 FreeRDP 在通道连接时调用；`name` 是 NUL 结尾的 C 串。
 unsafe extern "C" fn on_channel_connected_trampoline(
@@ -331,21 +329,28 @@ unsafe extern "C" fn on_channel_connected_trampoline(
 	name: *const std::os::raw::c_char,
 	p_interface: *mut c_void,
 ) -> ffi::UINT {
-	let display = ACTIVE.load(Ordering::Acquire);
 	let mut rc = 0;
-	// SAFETY: name 由 FreeRDP 传入，NUL 结尾。
-	if !display.is_null() && !name.is_null() {
-		let current = unsafe { &*display };
-		let is_disp = unsafe { std::ffi::CStr::from_ptr(name) } == DISP_CHANNEL;
-		if is_disp {
-			tracing::info!("[分辨率] disp 通道已连接，可以调整分辨率了");
-			current.disp.store(
-				p_interface.cast::<ffi::DispClientContext>(),
-				Ordering::Release,
-			);
+	if !name.is_null() {
+		// SAFETY: name 由 FreeRDP 传入，NUL 结尾。
+		let current = unsafe { std::ffi::CStr::from_ptr(name) };
+		if current == DISP_CHANNEL {
+			let display = ACTIVE.load(Ordering::Acquire);
+			if !display.is_null() {
+				// SAFETY: ACTIVE 由 DisplayControl::drop 清空，非空即有效。
+				let display = unsafe { &*display };
+				tracing::info!("[分辨率] disp 通道已连接，可以调整分辨率了");
+				display.disp.store(
+					p_interface.cast::<ffi::DispClientContext>(),
+					Ordering::Release,
+				);
+			}
+		} else if current == crate::gfx::GFX_CHANNEL {
+			tracing::info!("[画面] rdpgfx 通道已连接，接管画面更新");
+			// SAFETY: p_interface 是 rdpgfx 插件创建的 RdpgfxClientContext。
+			crate::gfx::on_channel_connected(p_interface.cast());
 		}
 		// 链式转发给 FreeRDP core 原来的处理（它转成 PubSub 事件）。
-		let prev = current.prev_on_connected.load(Ordering::Acquire);
+		let prev = PREV_ON_CONNECTED.load(Ordering::Acquire);
 		if !prev.is_null() {
 			// SAFETY: prev 是 core 设的同签名函数指针。
 			let prev: unsafe extern "C" fn(
@@ -406,19 +411,23 @@ mod tests {
 		assert_eq!(clamped.DeviceScaleFactor, 180);
 	}
 
-	/// provider 只回答 disp，别的名字一律「不认识」。
+	/// provider 只回答 disp 与 rdpgfx，别的名字一律「不认识」。
 	///
 	/// 返回非空会让 FreeRDP 拿错误的入口去初始化通道——
 	/// 那种错误在运行期表现成莫名其妙的通道崩溃，所以要在这一层挡住。
 	#[test]
-	fn provider_only_answers_disp_dynamic_channel() {
+	fn provider_only_answers_known_dynamic_channels() {
 		// SAFETY: 传进去的都是 static 的 NUL 结尾串。
 		let call = |name: &std::ffi::CStr, flags: ffi::DWORD| unsafe {
-			disp_addin_provider(name.as_ptr(), std::ptr::null(), std::ptr::null(), flags)
+			daisy_addin_provider(name.as_ptr(), std::ptr::null(), std::ptr::null(), flags)
 		};
 		assert!(
 			call(DISP_CHANNEL, ADDIN_CHANNEL_DYNAMIC).is_some(),
 			"disp + DYNAMIC 必须给入口"
+		);
+		assert!(
+			call(crate::gfx::GFX_CHANNEL, ADDIN_CHANNEL_DYNAMIC).is_some(),
+			"rdpgfx + DYNAMIC 必须给入口"
 		);
 		assert!(
 			call(c"cliprdr", ADDIN_CHANNEL_DYNAMIC).is_none(),
@@ -431,7 +440,7 @@ mod tests {
 		// SAFETY: 空指针是 provider 必须能承受的输入（FreeRDP 可能传 NULL name）
 		assert!(
 			unsafe {
-				disp_addin_provider(
+				daisy_addin_provider(
 					std::ptr::null(),
 					std::ptr::null(),
 					std::ptr::null(),

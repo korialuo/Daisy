@@ -378,7 +378,7 @@ pub struct RdpClient {
 	/// 动态分辨率（S8-64）。只保留一份 `Arc`，指针通过扩展内存给回调。
 	display: Option<Arc<crate::display::DisplayControl>>,
 	/// drdynvc 的回调是否已经接管（同剪贴板：握手后才拿得到接口）。
-	display_bound: std::sync::atomic::AtomicBool,
+	drdynvc_bound: std::sync::atomic::AtomicBool,
 	/// 证书指纹校验（S8-65）。连接前写入期望值，连接后取观察结果。
 	certificate: Arc<crate::certificate::CertificateGuard>,
 	/// 链路实测读数（带宽）。与界面共享一份：收包线程写、界面每帧读。
@@ -716,6 +716,10 @@ impl RdpClient {
 		// SAFETY: context 非空，扩展内存已由 ContextSize 预留。
 		unsafe {
 			*ext_slot_mut((*instance).context) = ext;
+			// GFX 通道不依赖剪贴板 / 动态分辨率开关，钩子必须在**这里**就挂上：
+			// `freerdp_connect` 会重建 channels 再调 LoadChannels，GFX 走不了
+			// `enable_*` 那条路（那是可选能力的挂法）。
+			(*instance).LoadChannels = Some(load_channels_trampoline);
 		}
 
 		Ok(Self {
@@ -725,7 +729,7 @@ impl RdpClient {
 			clipboard: None,
 			clipboard_bound: std::sync::atomic::AtomicBool::new(false),
 			display: None,
-			display_bound: std::sync::atomic::AtomicBool::new(false),
+			drdynvc_bound: std::sync::atomic::AtomicBool::new(false),
 			certificate,
 			net,
 			connect_params: None,
@@ -1242,25 +1246,24 @@ impl RdpClient {
 		}
 
 		self.flush_clipboard();
-		self.bind_display();
+		self.bind_drdynvc();
 
 		Ok(true)
 	}
 
-	/// 接管 drdynvc 的通道连接回调（S8-64）。每帧一次，接管后不再查表。
-	fn bind_display(&self) {
-		let Some(display) = self.display.clone() else {
-			return;
-		};
+	/// 接管 drdynvc 的通道连接回调（disp / rdpgfx 共用）。每帧一次，接管后不再查表。
+	///
+	/// **无条件调**——rdpgfx 不依赖 `enable_display`，display 没开也得挂。
+	fn bind_drdynvc(&self) {
 		if self
-			.display_bound
+			.drdynvc_bound
 			.load(std::sync::atomic::Ordering::Relaxed)
 		{
 			return;
 		}
 		// SAFETY: instance 有效；且只在会话线程里调用（pump 的契约）。
-		let ok = unsafe { display.try_bind(&mut *self.instance) };
-		self.display_bound
+		let ok = unsafe { crate::display::bind_on_connected(&mut *self.instance) };
+		self.drdynvc_bound
 			.store(ok, std::sync::atomic::Ordering::Relaxed);
 	}
 
@@ -1658,8 +1661,44 @@ unsafe extern "C" fn context_new_trampoline(
 /// 返回值：剪贴板装不上也返回 TRUE，因为它是可选能力，不该拖垮画面与输入。
 unsafe extern "C" fn load_channels_trampoline(instance: *mut ffi::freerdp) -> ffi::BOOL {
 	// SAFETY: instance 有效；扩展内存已按 ClientExt 预留。
-	// 动态分辨率（S8-64）与剪贴板共用这个钩子：它俩都得在
-	// `context->channels` 重建之后、握手之前装。
+	// ① addin provider：disp / rdpgfx 都靠它按名字找到插件入口。
+	//    全局只有一个 provider，必须在这里一处注册认两个名字；
+	//    重复注册只是覆盖函数指针，幂等。
+	// SAFETY: 符号由 FreeRDP 导出。
+	unsafe {
+		ffi::freerdp_register_addin_provider(Some(crate::display::daisy_addin_provider), 0);
+	}
+	// ② GFX 图形管线（弱网优化）：改发 RemoteFX/progressive 编码流。
+	//    装不上不拖垮画面与输入——退回裸位图更新而已。
+	if let Err(error) = unsafe { crate::gfx::prepare(&mut *instance) } {
+		tracing::warn!("GFX 通道装载失败：{error}");
+	}
+	// ③ 装 drdynvc：disp / rdpgfx 都是 DVC 插件，插件入口靠它在通道打开时
+	//    按名字查出来。**无条件装**——原先在 display.prepare 里装，但
+	//    display 是可选能力，rdpgfx 没有它也得能挂上。
+	// SAFETY: channels/settings 由 FreeRDP 建好（channels 刚重建）；入口是库里导出的函数。
+	{
+		let channels = unsafe { (*instance).context.as_ref() }.map(|c| c.channels);
+		let settings = unsafe { (*instance).context.as_ref() }.map(|c| c.settings);
+		match (channels, settings) {
+			(Some(channels), Some(settings)) if !channels.is_null() && !settings.is_null() => {
+				// SAFETY: channels/settings 非空。
+				let rc = unsafe {
+					ffi::freerdp_channels_client_load_ex(
+						channels,
+						settings,
+						Some(ffi::drdynvc_VirtualChannelEntryEx),
+						std::ptr::null_mut(),
+					)
+				};
+				if rc != 0 {
+					tracing::warn!("加载 drdynvc 通道失败（返回 {rc}）");
+				}
+			},
+			_ => tracing::warn!("LoadChannels 被调但 channels/settings 还没建好"),
+		}
+	}
+	// ④ 动态分辨率（S8-64，可选）。
 	if let Some(display) = unsafe { display_of(instance) } {
 		match unsafe { display.prepare(&mut *instance) } {
 			Ok(()) => {},
@@ -1667,9 +1706,9 @@ unsafe extern "C" fn load_channels_trampoline(instance: *mut ffi::freerdp) -> ff
 			Err(error) => tracing::warn!("动态分辨率通道装载失败：{error}"),
 		}
 	}
+	// ⑤ 剪贴板（S8-63，可选）。
 	// SAFETY: 同上。
 	let Some(clipboard) = (unsafe { clipboard_of(instance) }) else {
-		tracing::warn!("LoadChannels 被调但扩展内存里没有剪贴板");
 		return 1;
 	};
 	// SAFETY: instance 有效，此时 channels 已由 FreeRDP 建好。
@@ -1912,6 +1951,10 @@ unsafe extern "C" fn post_connect_trampoline(instance: *mut ffi::freerdp) -> ffi
 	if ok == 0 {
 		return 0;
 	}
+
+	// GFX 管线要从这里回查 gdi（DrdynvcClientContext 里拿不到 rdpContext）。
+	// SAFETY: context 由 FreeRDP 建好，非空。
+	unsafe { crate::gfx::note_context((*instance).context) };
 
 	// SAFETY: context/update 有效。
 	unsafe {
@@ -2185,6 +2228,9 @@ unsafe extern "C" fn pointer_cached_trampoline(
 ///
 /// SAFETY: 由 FreeRDP 调用，instance 有效。
 unsafe extern "C" fn post_disconnect_trampoline(instance: *mut ffi::freerdp) {
+	// 先解除 GFX 管线与主缓冲的挂接，再放 gdi——顺序反了 rdpgfx
+	// 插件手里会留下 dangling 的 gdi 指针。
+	crate::gfx::shutdown();
 	// SAFETY: instance 有效。
 	unsafe { ffi::gdi_free(instance) };
 }

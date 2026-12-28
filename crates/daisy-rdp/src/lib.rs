@@ -20,6 +20,7 @@
 //! | [`clipboard`] | 剪贴板 `cliprdr` 文本双向 | ✅ 步骤 63 |
 //! | [`certificate`] | 服务端证书指纹（首连记录、变更拒绝） | ✅ 步骤 65 |
 //! | [`display`] | 分辨率动态调整 | ✅ 步骤 64 |
+//! | [`gfx`] | GFX 图形管线（弱网改发 RemoteFX/progressive） | ✅ 弱网优化 |
 //!
 //! **当前状态**：S8 库层已可用（连接、事件泵、整屏帧回调、像素格式转换、
 //! 键鼠输入注入、剪贴板双向都通），画面已在界面中显示；分辨率待做。
@@ -31,6 +32,7 @@ pub mod display;
 pub mod error;
 pub mod ffi;
 pub mod freerdp;
+pub mod gfx;
 pub mod input;
 pub mod render;
 pub mod target;

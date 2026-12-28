@@ -43,5 +43,18 @@ extern BOOL VCAPITYPE drdynvc_VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_EX pEn
 // 入口函数靠 `FREERDP_ENTRY_POINT` 宏导出，公开头里没有声明。
 // **不通过 `freerdp_channels_load_static_addin_entry` 查表**——那张表会把
 // 所有通道的 .o 一起拖进链接（remdesk 那几个辅助符号没人提供，直接链接失败），
-// 我们自己当 provider 只返回这一支。
+// 我们自己当 provider（display.rs），认 disp 与 rdpgfx 两支。
 extern UINT VCAPITYPE disp_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* pEntryPoints);
+
+// ---- GFX 图形管线（弱网优化：服务端改发 RemoteFX/progressive 编码块，压缩率远高于裸位图）----
+//
+// rdpgfx 同样是 DVC 插件（`Microsoft::Windows::RDS::Graphics`）。服务端协商到
+// GFX 能力后，画面更新从 32bpp 裸位图块变成 RemoteFX/progressive 编码流，
+// 弱网下不再「一行一行方块慢慢爬」。编译时 `WITH_GFX_H264=OFF`（无 ffmpeg），
+// rdpgfx 不会宣告 H264 能力，服务端自动退到纯 CPU 可解的 RemoteFX/progressive。
+#include <freerdp/channels/rdpgfx.h>
+#include <freerdp/gdi/gfx.h>
+
+// 与 disp 同理：入口靠 `FREERDP_ENTRY_POINT` 宏导出
+// （channels/rdpgfx/client/rdpgfx_main.c:2694），公开头里没有声明。
+extern UINT VCAPITYPE rdpgfx_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* pEntryPoints);

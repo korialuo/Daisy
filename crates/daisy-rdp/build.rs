@@ -391,6 +391,13 @@ fn generate_bindings(manifest: &Path, prefix: &Path, out_dir: &Path) {
 		.allowlist_type("FREERDP_LOAD_CHANNEL_ADDIN_ENTRY_FN")
 		.allowlist_function("drdynvc_VirtualChannelEntryEx")
 		.allowlist_function("disp_DVCPluginEntry")
+		// GFX 图形管线：rdpgfx 也是 DVC 插件，provider 要能按名字返回它的
+		// 入口；`gdi_graphics_pipeline_init` 把 GFX 解码出的表面接进软件 GDI
+		// 的主缓冲——没有这一步，GFX 帧到了也画不出来。
+		.allowlist_type("RdpgfxClientContext")
+		.allowlist_function("rdpgfx_DVCPluginEntry")
+		.allowlist_function("gdi_graphics_pipeline_init")
+		.allowlist_function("gdi_graphics_pipeline_uninit")
 		// 不 allowlist `freerdp_channels_load_static_addin_entry`：它引用的
 		// `CLIENT_STATIC_ADDIN_TABLE` 会把每个通道的 .o 都拖进链接，
 		// 其中 remdesk 依赖几个没被引用的辅助符号，直接链接失败。
