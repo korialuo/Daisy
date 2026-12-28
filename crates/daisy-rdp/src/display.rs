@@ -26,25 +26,36 @@
 //!    由 [`daisy_addin_provider`] 一处认 disp 与 rdpgfx 两个名字。
 //! 2. **加载 drdynvc**：`freerdp_client_load_addins` 的 step 5 会做，我们同样不走它。
 //!
-//! ## 「通道已连接」怎么收：PubSub 订阅（官方客户端模式）
+//! ## 「通道已连接」怎么收：接管 drdynvc 回调（connect 返回后立即挂）
 //!
-//! FreeRDP core 在 `freerdp_channels_attach` 里把 drdynvc 的
+//! FreeRDP core 在 `freerdp_channels_post_connect` 里把 drdynvc 的
 //! `OnChannelConnected` 设成它自己的 `freerdp_drdynvc_on_channel_connected`
-//! （client.c:555），它把每个动态通道的连接事件发布到
-//! `context->pubSub`（client.c:542）。我们在 **connect 之前**订阅一次
-//! [`on_channel_connected_pubsub`]，disp / rdpgfx 谁先连上都能收到。
+//! （client.c:555，内部转成 PubSub 事件发布）。我们在 **connect 返回之后、
+//! 第一轮 pump 之前**把它换成 [`on_channel_connected_trampoline`]——
+//! disp / rdpgfx 谁先连上都能收到。
 //!
-//! 早期版本是「每帧轮询接管 drdynvc 回调」：rdpgfx 可能在第一轮 pump
+//! 为什么不能像 0.50.x 那样「每帧轮询接管」：rdpgfx 可能在第一轮 pump
 //! 里就连接完成、早于接管——事件错过，图形管线永远不初始化，服务端
 //! 已切到 GFX 的画面就一帧都出不来（表现为「已连接，等待首帧画面」
-//! 卡死）。PubSub 订阅发生在连接之前，时序上不可能错过。
+//! 卡死）。现在绑定发生在 connect 返回后的第一行代码，先于任何事件
+//! 处理，时序上不可能错过。
+//!
+//! 为什么不走 PubSub 订阅（2026-12-29 定案）：`PubSub_Subscribe` 是
+//! **variadic** 函数（`PubSub.c:127`，处理器经 `va_arg` 取出）。Windows
+//! ARM64（MSVC）下 Rust 对 C variadic 调用的代码gen与 C 侧 `va_arg`
+//! 的读取位置不匹配，存进事件表的是垃圾函数指针——订阅成功、connect
+//! 期间第一次派发 ChannelConnected（client.c:542 对每个静态通道都会发）
+//! 就跳垃圾指针 SEGV。真机 A/B：订阅开着必崩（`DAISY_NO_GFX=1` 下仍崩，
+//! 排除 GFX 路径），跳过订阅则整场会话完好。macOS 的 AAPCS64 下 Rust
+//! variadic 正确所以侥幸不崩。直挂字段指针赋值无任何 ABI 风险，
+//! 故整体弃用 PubSub。
 //!
 //! `DrdynvcClientContext.custom` 已经被 core 占用（指向 `rdpChannels`），
 //! 不能拿来放自己的状态，所以 disp 实例走模块级 `ACTIVE`——Daisy 同时
 //! 只跑一个 RDP 会话。
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::error::{RdpError, Result};
 use crate::ffi;
@@ -58,6 +69,15 @@ const MONITOR_PRIMARY: u32 = 1;
 /// 当前活跃实例。回调只能拿到通道名与接口指针，回不到 Rust 侧，
 /// 所以走模块级指针。Daisy 一次只有一个 RDP 会话。
 static ACTIVE: AtomicPtr<DisplayControl> = AtomicPtr::new(std::ptr::null_mut());
+
+/// drdynvc 上原本的 `OnChannelConnected`（FreeRDP core 设的），链式转发用。
+///
+/// 挂钩本身是全局的（disp 与 rdpgfx 都靠这条回调），所以放在模块级而不是
+/// `DisplayControl` 里——display 是可选能力，rdpgfx 没有它也得能挂上。
+static PREV_ON_CONNECTED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// drdynvc 接口只取一次。
+static BOUND: AtomicBool = AtomicBool::new(false);
 
 /// 动态分辨率控制句柄。
 pub struct DisplayControl {
@@ -179,83 +199,96 @@ impl DisplayControl {
 	}
 }
 
-/// 在 `connect` **之前**订阅通道连接事件（官方客户端模式）。
+/// 接管 drdynvc 的「通道已连接」回调：disp 与 rdpgfx 的统一分发入口。
 ///
-/// 订阅一次管整个会话：core 的 drdynvc 处理器
-/// （`freerdp_drdynvc_on_channel_connected`）把每个动态通道的
-/// 「已连接」发布到 PubSub，这里统一分发——disp 记下接口指针、
-/// rdpgfx 初始化图形管线。重复订阅会重复分发，所以先退订再订阅
-/// （同一实例重连时幂等）。
-pub fn subscribe_channel_events(instance: &mut ffi::freerdp) {
-	// 诊断开关：DAISY_NO_PUBSUB=1 时整个订阅 no-op。连接照常建立、静态
-	// 通道照常收发，只是 disp / rdpgfx 接口不再被接管（分辨率动态调整、
-	// GFX 管线随之失效）。用于真机 A/B 定位「是不是订阅本身把连接搞崩」。
-	if std::env::var("DAISY_NO_PUBSUB").ok().as_deref() == Some("1") {
-		tracing::info!(
-			"[通道] DAISY_NO_PUBSUB=1，跳过 ChannelConnected 订阅（disp/rdpgfx 不接管）"
-		);
-		return;
+/// **在 `freerdp_connect` 成功返回后立刻调一次**（pump 循环里发现没绑上
+/// 也可以再调，幂等）——必须先于第一轮事件处理，否则第一轮 pump 里
+/// 连接完成的 rdpgfx 会错过（见模块文档的竞态说明）。
+///
+/// drdynvc 接口在 `freerdp_channels_post_connect`（连接内部）就挂好了
+/// （client.c:549-559），所以 connect 返回后必然能取到；返回 `false`
+/// 表示还没取到（drdynvc 没装上），pump 循环里可重试。
+///
+/// 不走 PubSub 订阅的原因见模块文档：variadic 在 MSVC ARM64 下的
+/// Rust/C ABI 不匹配，真机必崩。
+pub fn bind_channel_events(instance: &mut ffi::freerdp) -> bool {
+	if BOUND.load(Ordering::Acquire) {
+		return true;
 	}
-	// SAFETY: instance 有效。
-	let pub_sub = unsafe { instance.context.as_ref() }.map(|c| c.pubSub);
-	let Some(pub_sub) = pub_sub else {
-		tracing::warn!("context->pubSub 为空，通道连接事件将收不到");
-		return;
+	// SAFETY: 引用参数保证 instance 有效。
+	let Some(context) = (unsafe { instance.context.as_ref() }) else {
+		return false;
 	};
-	if pub_sub.is_null() {
-		tracing::warn!("context->pubSub 为空，通道连接事件将收不到");
-		return;
+	let channels = context.channels;
+	if channels.is_null() {
+		return false;
 	}
-	// SAFETY: pub_sub 由 FreeRDP 持有；事件名是静态 NUL 串。
-	unsafe {
-		ffi::PubSub_Unsubscribe(
-			pub_sub,
-			c"ChannelConnected".as_ptr(),
-			Some(on_channel_connected_pubsub),
-		);
-		let subscribed = ffi::PubSub_Subscribe(
-			pub_sub,
-			c"ChannelConnected".as_ptr(),
-			Some(on_channel_connected_pubsub),
-		);
-		if subscribed < 0 {
-			tracing::warn!("订阅通道连接事件失败（返回 {subscribed}）");
-		} else {
-			tracing::info!("[通道] 已订阅 ChannelConnected 事件（disp / rdpgfx 共用）");
-		}
+	// SAFETY: channels 非空；"drdynvc" 是静态通道名。
+	let interface = unsafe {
+		ffi::freerdp_channels_get_static_channel_interface(channels, c"drdynvc".as_ptr())
+	};
+	if interface.is_null() {
+		// 通道还没建好——正常，等下一轮 pump 再试
+		return false;
 	}
+	// SAFETY: drdynvc 建的就是 DrdynvcClientContext
+	// （FreeRDP 自己在 client.c:549 也是这么转的）。
+	let drdynvc = unsafe { &mut *(interface as *mut ffi::DrdynvcClientContext) };
+	// 链式：先存原回调（core 设为 freerdp_drdynvc_on_channel_connected），
+	// 再换成我们的——直接覆盖会掐断 FreeRDP 自己的通道事件分发。
+	PREV_ON_CONNECTED.store(
+		drdynvc
+			.OnChannelConnected
+			.map_or(std::ptr::null_mut(), |f| f as *mut c_void),
+		Ordering::Release,
+	);
+	drdynvc.OnChannelConnected = Some(on_channel_connected_trampoline);
+	BOUND.store(true, Ordering::Release);
+	tracing::info!("[通道] 已接管 drdynvc 的通道连接回调（disp / rdpgfx 共用）");
+	true
 }
 
-/// PubSub「通道已连接」回调：disp 与 rdpgfx 的统一分发入口。
+/// drdynvc 的「通道已连接」回调。
 ///
-/// SAFETY: 由 FreeRDP 的 PubSub 调用；`e` 指向
-/// `ChannelConnectedEventArgs`（`wEventArgs` 是它的第一个成员）。
-unsafe extern "C" fn on_channel_connected_pubsub(_context: *mut c_void, e: *const ffi::wEventArgs) {
-	if e.is_null() {
-		return;
-	}
-	// SAFETY: wEventArgs 是 ChannelConnectedEventArgs 的第一个成员，
-	// `repr(C)` 保证可以按基地址还原整个结构。
-	let args = unsafe { &*(e.cast::<ffi::ChannelConnectedEventArgs>()) };
-	if args.name.is_null() {
-		return;
-	}
-	// SAFETY: name 由 FreeRDP 传入，NUL 结尾。
-	let name = unsafe { std::ffi::CStr::from_ptr(args.name) };
-	if name == DISP_CHANNEL {
-		let display = ACTIVE.load(Ordering::Acquire);
-		if let Some(display) = unsafe { display.as_ref() } {
-			tracing::info!("[分辨率] disp 通道已连接，可以调整分辨率了");
-			display.disp.store(
-				args.pInterface.cast::<ffi::DispClientContext>(),
-				Ordering::Release,
-			);
+/// disp 与 rdpgfx 都从这里进；其余名字只链式转发给 FreeRDP core 原处理。
+///
+/// SAFETY: 由 FreeRDP 在通道连接时调用；`name` 是 NUL 结尾的 C 串。
+unsafe extern "C" fn on_channel_connected_trampoline(
+	context: *mut ffi::DrdynvcClientContext,
+	name: *const std::os::raw::c_char,
+	p_interface: *mut c_void,
+) -> ffi::UINT {
+	let mut rc = 0;
+	if !name.is_null() {
+		// SAFETY: name 由 FreeRDP 传入，NUL 结尾。
+		let current = unsafe { std::ffi::CStr::from_ptr(name) };
+		if current == DISP_CHANNEL {
+			let display = ACTIVE.load(Ordering::Acquire);
+			if let Some(display) = unsafe { display.as_ref() } {
+				tracing::info!("[分辨率] disp 通道已连接，可以调整分辨率了");
+				display.disp.store(
+					p_interface.cast::<ffi::DispClientContext>(),
+					Ordering::Release,
+				);
+			}
+		} else if current == crate::gfx::GFX_CHANNEL {
+			tracing::info!("[画面] rdpgfx 通道已连接，接管画面更新");
+			// SAFETY: p_interface 是 rdpgfx 插件创建的 RdpgfxClientContext。
+			crate::gfx::on_channel_connected(p_interface.cast());
 		}
-	} else if name == crate::gfx::GFX_CHANNEL {
-		tracing::info!("[画面] rdpgfx 通道已连接，接管画面更新");
-		// SAFETY: pInterface 是 rdpgfx 插件创建的 RdpgfxClientContext。
-		crate::gfx::on_channel_connected(args.pInterface.cast());
+		// 链式转发给 FreeRDP core 原来的处理（它转成 PubSub 事件）。
+		let prev = PREV_ON_CONNECTED.load(Ordering::Acquire);
+		if !prev.is_null() {
+			// SAFETY: prev 是 core 设的同签名函数指针。
+			let prev: unsafe extern "C" fn(
+				*mut ffi::DrdynvcClientContext,
+				*const std::os::raw::c_char,
+				*mut c_void,
+			) -> ffi::UINT = unsafe { std::mem::transmute(prev) };
+			rc = unsafe { prev(context, name, p_interface) };
+		}
 	}
+	rc
 }
 
 /// `DesktopScaleFactor` → 规范允许的 `DeviceScaleFactor`（100 / 140 / 180）。

@@ -1056,12 +1056,12 @@ impl RdpClient {
 			}
 		}
 
-		// 通道连接事件（disp / rdpgfx）走 PubSub 订阅：必须在 freerdp_connect
-		// **之前**订阅——core 的 drdynvc 处理器无条件发布事件，连接过程中
-		// 任何时刻连上的通道都不会被错过。（旧版「每帧轮询接管 drdynvc
-		// 回调」会错过第一轮 pump 里就连接完成的 rdpgfx，画面永远出不来。）
-		// SAFETY: instance 有效，且只在会话线程调用。
-		unsafe { crate::display::subscribe_channel_events(&mut *self.instance) };
+		// 通道连接事件的接管已移到 connect 成功之后（见下方 bind_channel_events）：
+		// 必须等 core 在 freerdp_connect 内部把 drdynvc 的 OnChannelConnected
+		// 挂好（client.c:549-559）才能覆盖它；而 disp / rdpgfx 的连接事件只
+		// 会发生在此后的 pump 里（服务端 DVC create 响应先于此到达不了），
+		// 所以「connect 返回后、第一轮 pump 前」绑定不漏任何事件。
+		// 不走 PubSub 订阅的原因见 display.rs 模块文档（MSVC ARM64 variadic）。
 
 		let connected = unsafe { ffi::freerdp_connect(self.instance) };
 		if connected == 0 {
@@ -1105,6 +1105,12 @@ impl RdpClient {
 				(_, error) => error,
 			});
 		}
+
+		// connect 成功后的第一件事：接管 drdynvc 的「通道已连接」回调。
+		// 此刻第一轮 pump 还没跑，disp / rdpgfx 无论多快连接都不会错过。
+		// （绑不上只可能是 drdynvc 没装上——那是配置问题，pump 里会再试。）
+		// SAFETY: instance 有效，且只在会话线程调用。
+		unsafe { crate::display::bind_channel_events(&mut *self.instance) };
 
 		self.connected = true;
 		Ok(())
@@ -1320,6 +1326,12 @@ impl RdpClient {
 				reason: "context 为空".to_string(),
 			});
 		}
+
+		// connect 后的接管如果没成功（drdynvc 当时还没挂好——理论不该发生，
+		// 但兜底），每轮 pump 顶部再试一次；绑上后幂等，开销是一次原子读。
+		// 必须先于本轮 check_event_handles：通道连接事件只能被已挂的回调看到。
+		// SAFETY: instance 是本会话持有的有效指针，会话线程单线程访问。
+		unsafe { crate::display::bind_channel_events(&mut *self.instance) };
 
 		let mut handles = [ptr::null_mut::<std::ffi::c_void>(); MAXIMUM_WAIT_OBJECTS];
 		// 留一格给唤醒事件；Win32 的等待上限是 64 个句柄。
