@@ -224,6 +224,119 @@ fn color_pixels(pixels: Vec<u32>) -> Vec<egui::Color32> {
 	unsafe { std::mem::transmute::<Vec<u32>, Vec<egui::Color32>>(pixels) }
 }
 
+/// winit `CustomCursor::from_rgba` 允许的位图尺寸上限。
+const CURSOR_MAX_SIZE: u16 = 2048;
+
+/// 「远端桌面像素 → 界面逻辑点」的显示比例，用于缩放光标位图。
+///
+/// 自动 DPI 下远端 200% 渲染：例如 2560×1600 的帧铺进 1280×800 逻辑点，
+/// 比例是 0.5；Windows 的 32×32 光标（物理像素）于是占 16×16 逻辑点，
+/// 在 Retina 上正好还是 32×32 物理像素，与本机光标同尺寸。
+fn cursor_display_scale(image_rect: egui::Rect, frame: [u32; 2]) -> [f32; 2] {
+	let axis = |displayed: f32, remote: u32| {
+		if remote == 0 || !displayed.is_finite() || displayed <= 0.0 {
+			1.0
+		} else {
+			(displayed / remote as f32).clamp(0.05, 8.0)
+		}
+	};
+	[
+		axis(image_rect.width(), frame[0]),
+		axis(image_rect.height(), frame[1]),
+	]
+}
+
+/// 把远端像素单位的光标重采样成逻辑点单位的 `CustomCursorImage`。
+///
+/// 用面积加权的箱式滤波（预乘 alpha 求平均再还原直通 RGBA）：缩小时薄线条
+/// 不会因为抽点而消失或发黑，放大时也不会出现硬锯齿。
+fn scaled_cursor_image(
+	sprite: &daisy_rdp::CursorSprite,
+	scale: [f32; 2],
+) -> egui::CustomCursorImage {
+	let convert_size = |value: u16, s: f32| -> u16 {
+		((value as f32 * s).round() as u32).clamp(1, u32::from(CURSOR_MAX_SIZE)) as u16
+	};
+	let size = [
+		convert_size(sprite.width, scale[0]),
+		convert_size(sprite.height, scale[1]),
+	];
+	let clamp_hotspot = |value: u16, s: f32, limit: u16| -> u16 {
+		((value as f32 * s).round() as u32).min(u32::from(limit) - 1) as u16
+	};
+	let hotspot = [
+		clamp_hotspot(sprite.hot_x, scale[0], size[0]),
+		clamp_hotspot(sprite.hot_y, scale[1], size[1]),
+	];
+	// 1:1 直接拷贝，不损失任何像素（普通屏 / 远端 100% 的常见情形）
+	if size == [sprite.width, sprite.height] {
+		return egui::CustomCursorImage {
+			rgba: sprite.pixels.clone().into(),
+			size,
+			hotspot: [
+				sprite.hot_x.min(sprite.width.saturating_sub(1)),
+				sprite.hot_y.min(sprite.height.saturating_sub(1)),
+			],
+		};
+	}
+	let mut rgba = vec![0u8; usize::from(size[0]) * usize::from(size[1]) * 4];
+	for dy in 0..usize::from(size[1]) {
+		let sy0 = dy as f32 / scale[1];
+		let sy1 = (dy + 1) as f32 / scale[1];
+		let y_start = (sy0.floor() as i32).max(0);
+		let y_end = (sy1.ceil() as i32).min(i32::from(sprite.height));
+		for dx in 0..usize::from(size[0]) {
+			let sx0 = dx as f32 / scale[0];
+			let sx1 = (dx + 1) as f32 / scale[0];
+			let x_start = (sx0.floor() as i32).max(0);
+			let x_end = (sx1.ceil() as i32).min(i32::from(sprite.width));
+			let mut sum = [0.0f32; 4];
+			let mut weight_sum = 0.0f32;
+			for sy in y_start..y_end {
+				let wy = (sy1.min((sy + 1) as f32) - sy0.max(sy as f32)).max(0.0);
+				for sx in x_start..x_end {
+					let wx = (sx1.min((sx + 1) as f32) - sx0.max(sx as f32)).max(0.0);
+					let weight = wx * wy;
+					if weight <= 0.0 {
+						continue;
+					}
+					let idx = (usize::try_from(sy).unwrap_or(0) * usize::from(sprite.width)
+						+ usize::try_from(sx).unwrap_or(0))
+						* 4;
+					let Some(src) = sprite.pixels.get(idx..idx + 4) else {
+						continue;
+					};
+					let alpha = f32::from(src[3]) / 255.0;
+					sum[0] += f32::from(src[0]) * alpha * weight;
+					sum[1] += f32::from(src[1]) * alpha * weight;
+					sum[2] += f32::from(src[2]) * alpha * weight;
+					sum[3] += f32::from(src[3]) * weight;
+					weight_sum += weight;
+				}
+			}
+			let out = (dy * usize::from(size[0]) + dx) * 4;
+			if weight_sum <= 0.0 {
+				continue;
+			}
+			let alpha = sum[3] / weight_sum;
+			let rgb = if alpha > 0.001 {
+				[sum[0], sum[1], sum[2]].map(|c| (c * 255.0 / sum[3]).clamp(0.0, 255.0))
+			} else {
+				[0.0; 3]
+			};
+			rgba[out] = rgb[0].round() as u8;
+			rgba[out + 1] = rgb[1].round() as u8;
+			rgba[out + 2] = rgb[2].round() as u8;
+			rgba[out + 3] = alpha.round().clamp(0.0, 255.0) as u8;
+		}
+	}
+	egui::CustomCursorImage {
+		rgba: rgba.into(),
+		size,
+		hotspot,
+	}
+}
+
 /// 远端分辨率预设（S8-64）。顺序即下拉里的顺序。
 /// 第三项是屏幕宽高比标签，显示在下拉项右侧。
 const RESOLUTION_PRESETS: [((u32, u32), &str, &str); 7] = [
@@ -808,17 +921,21 @@ pub struct RdpView {
 	texture: Option<egui::TextureHandle>,
 	/// 纹理对应的帧序号，用来跳过重复上传。
 	uploaded_seq: u64,
-	/// 服务端下发的 Windows 光标（注册成系统自定义光标，不是画进画面帧）。
+	/// 按当前画面比例缩放后的系统自定义光标（不是画进画面帧）。
 	///
 	/// `eframe` 按 `Arc` 指针去重，复用同一个 `CustomCursorImage` 不会每帧
 	/// 重复向 OS 上传位图。
 	cursor_image: Option<egui::CustomCursorImage>,
+	/// 服务端下发的原始光标位图（远端像素单位），缩放时从这里重采样。
+	cursor_sprite: Option<daisy_rdp::CursorSprite>,
+	/// `cursor_image` 对应的 `(光标序号, 缩放千分比)`，避免每帧重采样。
+	cursor_image_key: Option<(u64, [u32; 2])>,
 	/// 服务端是否明确要求**隐藏**光标（`SYSPTR_NULL`）。
 	///
 	/// 为真时不显示远端光标，但本机光标在画布上仍必须藏住——
 	/// 服务端要的是「完全看不到指针」，不是「换回本机箭头」。
 	cursor_hidden: bool,
-	/// 已应用光标的序号，用来跳过重复处理。
+	/// 已接收光标的序号，用来跳过重复处理。
 	cursor_seq: u64,
 	/// 当前画面的像素尺寸（绘制时按它做等比缩放）。
 	frame_size: [u32; 2],
@@ -1295,6 +1412,8 @@ impl RdpView {
 			texture: None,
 			uploaded_seq: 0,
 			cursor_image: None,
+			cursor_sprite: None,
+			cursor_image_key: None,
 			cursor_hidden: false,
 			cursor_seq: 0,
 			frame_size,
@@ -1511,6 +1630,17 @@ impl RdpView {
 			} else {
 				self.paint_frame(ui, true);
 			}
+			// `paint_frame` 刚量出真实可用区域（首次进入时 `self.avail` 还是 0），
+			// 所以紧接着补算一次跟随请求；否则首次连接会一直停在建连尺寸
+			// （自动 DPI 下相当于放大 200%），直到用户点一下缩放才重绘补发。
+			// 有未发请求时只续一帧到防抖到期，发完即停，不会变成持续轮询。
+			if self.resolution.follow {
+				self.queue_follow_resize();
+			}
+			if let Some((_, since)) = self.resolution.pending {
+				ui.ctx()
+					.request_repaint_after(RESIZE_DEBOUNCE.saturating_sub(since.elapsed()));
+			}
 			// 画面帧/光标/状态由会话线程主动唤醒（见 `attach_ui_context`），
 			// 静止桌面不再按帧轮询——虚拟机软件渲染下那等于持续烧 CPU。
 			// 剪贴板本地轮询（CLIPBOARD_POLL_INTERVAL）的心跳由会话线程每
@@ -1697,6 +1827,8 @@ impl RdpView {
 	fn drop_frames(&mut self) {
 		self.texture = None;
 		self.cursor_image = None;
+		self.cursor_sprite = None;
+		self.cursor_image_key = None;
 		self.cursor_hidden = false;
 		self.uploaded_seq = 0;
 		self.cursor_seq = 0;
@@ -2790,39 +2922,67 @@ impl RdpView {
 				});
 		}
 	}
-	/// 应用服务端的光标状态：`Some(sprite)` 注册成系统光标，`None` 隐藏光标。
+	/// 接收服务端的光标状态：`Some(sprite)` 存下原始位图，`None` 隐藏光标。
+	///
+	/// 缩放要等绘制时量出「远端像素 → 逻辑点」的比例才能做，所以这里只保存
+	/// 原始位图，由 [`Self::refresh_cursor_image`] 在 `draw_cursor` 里按当前
+	/// 画面比例生成并缓存系统光标。
 	fn upload_cursor(&mut self, seq: u64, cursor: Option<&daisy_rdp::CursorSprite>) {
 		if seq == self.cursor_seq {
 			return;
 		}
 		self.cursor_seq = seq;
+		self.cursor_image_key = None;
 		let Some(cursor) = cursor else {
 			// 服务端让光标消失（全屏视频、触摸模式等）：丢掉旧位图，
 			// 别把上一张过期形状继续显示
 			self.cursor_hidden = true;
+			self.cursor_sprite = None;
 			self.cursor_image = None;
 			tracing::debug!("服务端要求隐藏光标");
 			return;
 		};
 		self.cursor_hidden = false;
-		// `CursorSprite::pixels` 是直通 RGBA，正好是 `CustomCursorImage` 要的格式；
-		// 热点夹在尺寸内，避免 winit 的 `HotspotOutOfBounds` 让整张光标失效。
-		let hotspot = [
-			cursor.hot_x.min(cursor.width.saturating_sub(1)),
-			cursor.hot_y.min(cursor.height.saturating_sub(1)),
-		];
-		self.cursor_image = Some(egui::CustomCursorImage {
-			rgba: cursor.pixels.clone().into(),
-			size: [cursor.width, cursor.height],
-			hotspot,
-		});
+		self.cursor_sprite = Some(cursor.clone());
 		tracing::debug!(
-			"已更新系统光标：{}x{} 热点({}, {})",
+			"已接收服务端光标：{}x{} 热点({}, {})",
 			cursor.width,
 			cursor.height,
-			hotspot[0],
-			hotspot[1]
+			cursor.hot_x,
+			cursor.hot_y
 		);
+	}
+
+	/// 按当前画面显示比例更新 [`Self::cursor_image`]。
+	///
+	/// 光标序号与缩放都不变时直接复用缓存，避免每帧重采样与重复上传系统光标。
+	fn refresh_cursor_image(&mut self, image_rect: egui::Rect) {
+		let Some(sprite) = self.cursor_sprite.as_ref() else {
+			return;
+		};
+		let scale = cursor_display_scale(image_rect, self.frame_size);
+		let key = (
+			self.cursor_seq,
+			[
+				(scale[0] * 1000.0).round() as u32,
+				(scale[1] * 1000.0).round() as u32,
+			],
+		);
+		if self.cursor_image_key == Some(key) {
+			return;
+		}
+		let image = scaled_cursor_image(sprite, scale);
+		tracing::debug!(
+			"已更新系统光标：{}x{} → {}x{} 热点({}, {})",
+			sprite.width,
+			sprite.height,
+			image.size[0],
+			image.size[1],
+			image.hotspot[0],
+			image.hotspot[1]
+		);
+		self.cursor_image = Some(image);
+		self.cursor_image_key = Some(key);
 	}
 
 	/// 无人值守验证：按 [`SMOKE_CLIP_FILES_ENV`] 把文件挂上系统剪贴板。
@@ -3160,6 +3320,10 @@ impl RdpView {
 	/// 那个坐标再也不会更新——本机光标又被 `CursorIcon::None` 藏了，
 	/// 用户看到的就是「鼠标僵在断开那一刻的位置，怎么动都不走」。
 	fn paint_frame(&mut self, ui: &mut egui::Ui, interactive: bool) {
+		// 「跟随窗口」要用下一帧的可用区域，无论纹理到没到都先量下来：
+		// `DisplayReady` 常常早于首帧，之前只在有纹理时才量，会让首次
+		// 跟随请求一直排不上队。
+		self.avail = ui.available_size();
 		let Some(texture) = self.texture.as_ref().map(|handle| handle.id()) else {
 			if interactive {
 				ui.vertical_centered(|ui| {
@@ -3173,9 +3337,7 @@ impl RdpView {
 		};
 
 		let frame = egui::vec2(self.frame_size[0] as f32, self.frame_size[1] as f32);
-		let avail = ui.available_size();
-		// 「跟随窗口」要用下一帧的可用区域，这里记下来
-		self.avail = avail;
+		let avail = self.avail;
 		if frame.x <= 0.0 || frame.y <= 0.0 || avail.x <= 0.0 || avail.y <= 0.0 {
 			return;
 		}
@@ -3248,6 +3410,8 @@ impl RdpView {
 	/// 现在通过 [`egui::Context::set_cursor_image`] 安装自定义光标：OS 直接
 	/// 按当前指针位置绘制，不等本帧重绘也不等画面回传；嵌套时 A 的 RDP
 	/// 服务端还会通过独立的 pointer 消息把形状/位置转发给本机，同样零画面延迟。
+	/// 位图尺寸与热点按 [`cursor_display_scale`] 从远端像素折算成逻辑点，
+	/// 避免自动 DPI（远端 200%）下系统光标大出一倍。
 	///
 	/// `set_cursor_image` 在 `PlatformOutput` 里是 sticky 的，所以每帧开头
 	/// 必须先清空，只有满足全部条件时才重新设上；否则移出画布后远端光标
@@ -3284,6 +3448,7 @@ impl RdpView {
 			self.hide_local_cursor = true;
 			return;
 		}
+		self.refresh_cursor_image(image_rect);
 		let Some(image) = self.cursor_image.clone() else {
 			return;
 		};
@@ -4565,6 +4730,63 @@ mod tests {
 		assert_eq!(geometry.size.y * 2.0, remote.1 as f32);
 	}
 
+	/// 首次连接（特别是自适应 DPI）不等用户点缩放就得发出跟随尺寸请求。
+	///
+	/// `self.avail` 是在 `paint_frame` 里量出来的，而旧代码只在上游的
+	/// `queue_follow_resize` 用上一帧的 `avail`（首次是 0），且防抖窗口到期
+	/// 后没有重绘驱动 `flush_resolution`：画面于是停在 1280×800 建连尺寸
+	/// （远端 200% DPI 下显示出来相当于放大 200%），直到用户碰一下界面触发
+	/// 重绘才突然正常。
+	#[test]
+	fn first_follow_resize_does_not_wait_for_user_interaction() {
+		let ctx = egui::Context::default();
+		let mut params = ConnectionParams::new("127.0.0.1", "daisy", "x");
+		params.port = 1;
+		let mut view = RdpView::new(
+			"首次跟随".to_string(),
+			params,
+			None,
+			daisy_core::model::DisplaySettings::default(),
+			None,
+			2.0,
+		);
+		assert_eq!(view.remote_dpi, 200, "Retina 自动 DPI 会话远端按 200% 渲染");
+		assert!(view.resolution.follow);
+		assert_eq!(view.avail, egui::Vec2::ZERO);
+		view.state = ViewState::Live;
+		view.resolution.ready = true;
+		view.resolution.last_sent = None; // 模拟 DisplayReady 清掉建连尺寸
+		let image = egui::ColorImage::new([64, 64], vec![egui::Color32::RED; 64 * 64]);
+		view.texture =
+			Some(ctx.load_texture("daisy-test-frame", image, egui::TextureOptions::NEAREST));
+
+		ctx.set_pixels_per_point(2.0);
+		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+		let input = egui::RawInput {
+			screen_rect: Some(screen),
+			focused: true,
+			..Default::default()
+		};
+		let mut output = ctx.run_ui(input, |ui| {
+			let _ = view.ui(ui);
+		});
+		output.textures_delta.clear();
+		assert!(
+			view.avail.x > 0.0 && view.avail.y > 0.0,
+			"应量出画布可用区域"
+		);
+		let expected = follow_target(view.avail, 2.0);
+		assert_eq!(
+			view.resolution.pending.map(|(size, _)| size),
+			Some(expected),
+			"首帧就应排上物理像素的跟随请求"
+		);
+		assert!(
+			output.viewport_output[&egui::ViewportId::ROOT].repaint_delay < Duration::MAX,
+			"应续一帧到防抖到期，确保请求真的发出去"
+		);
+	}
+
 	/// 预乘 RGBA 的 u32 零拷贝成 egui Color32 后字节不变（内存序 R,G,B,A）。
 	#[test]
 	fn color_pixels_keeps_rgba_bytes() {
@@ -5617,11 +5839,12 @@ mod tests {
 			pixels: vec![255; 16 * 16 * 4],
 		};
 		view.upload_cursor(1, Some(&sprite));
-		assert!(!view.cursor_hidden && view.cursor_image.is_some());
+		assert!(!view.cursor_hidden && view.cursor_sprite.is_some());
 
 		// 服务端要求隐藏：旧位图必须丢掉，不能继续展示过期形状
 		view.upload_cursor(2, None);
 		assert!(view.cursor_hidden);
+		assert!(view.cursor_sprite.is_none());
 		assert!(view.cursor_image.is_none());
 
 		let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
@@ -5650,6 +5873,10 @@ mod tests {
 		// 服务端恢复显示：隐藏解除、位图重建
 		view.upload_cursor(3, Some(&sprite));
 		assert!(!view.cursor_hidden);
+		view.refresh_cursor_image(egui::Rect::from_min_size(
+			egui::pos2(0.0, 0.0),
+			egui::vec2(64.0, 64.0),
+		));
 		assert!(view.cursor_image.is_some());
 	}
 
@@ -5675,10 +5902,62 @@ mod tests {
 			pixels: (0..16 * 12 * 4).map(|i| (i % 256) as u8).collect(),
 		};
 		view.upload_cursor(1, Some(&sprite));
+		view.frame_size = [16, 12];
+		view.refresh_cursor_image(egui::Rect::from_min_size(
+			egui::pos2(0.0, 0.0),
+			egui::vec2(16.0, 12.0),
+		));
 		let image = view.cursor_image.expect("应注册系统光标位图");
 		assert_eq!(image.size, [16, 12]);
 		assert_eq!(image.hotspot, [15, 11], "越界热点应夹到尺寸内");
 		assert_eq!(image.rgba.as_ref(), sprite.pixels.as_slice());
+	}
+
+	/// 自动 DPI（远端 200%）下光标位图必须按「远端像素 → 逻辑点」缩小，
+	/// 否则系统光标会大出一倍；同一序号与比例下应复用缓存。
+	#[test]
+	fn cursor_image_is_scaled_to_displayed_frame_size() {
+		let mut params = ConnectionParams::new("127.0.0.1", "daisy", "x");
+		params.port = 1;
+		let mut view = RdpView::new(
+			"自动 DPI 光标".to_string(),
+			params,
+			None,
+			daisy_core::model::DisplaySettings::default(),
+			None,
+			2.0,
+		);
+		// 远端 2560×1600（200% DPI）铺进 1280×800 逻辑点
+		view.frame_size = [2560, 1600];
+		let sprite = daisy_rdp::CursorSprite {
+			width: 32,
+			height: 32,
+			hot_x: 10,
+			hot_y: 6,
+			pixels: vec![255; 32 * 32 * 4],
+		};
+		view.upload_cursor(1, Some(&sprite));
+		let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+		view.refresh_cursor_image(rect);
+		let image = view.cursor_image.clone().expect("应生成缩放后的系统光标");
+		assert_eq!(image.size, [16, 16], "远端 32px 光标应缩成 16 逻辑点");
+		assert_eq!(image.hotspot, [5, 3], "热点应随比例缩放");
+		assert_eq!(image.rgba.len(), 16 * 16 * 4);
+		assert!(image.rgba.iter().all(|&byte| byte == 255));
+
+		// 同一光标、同一比例：复用同一份 Arc，不重采样也不重复上传系统光标
+		view.refresh_cursor_image(rect);
+		assert!(std::sync::Arc::ptr_eq(
+			&image.rgba,
+			&view.cursor_image.as_ref().expect("光标仍在").rgba
+		));
+
+		// 窗口/缩放变化后必须按新比例重建
+		view.refresh_cursor_image(egui::Rect::from_min_size(
+			egui::pos2(0.0, 0.0),
+			egui::vec2(640.0, 400.0),
+		));
+		assert_eq!(view.cursor_image.expect("应重建光标").size, [8, 8]);
 	}
 
 	/// 指针在画面上时安装系统自定义光标；移出画面后必须清掉。
