@@ -187,6 +187,15 @@ impl DisplayControl {
 /// rdpgfx 初始化图形管线。重复订阅会重复分发，所以先退订再订阅
 /// （同一实例重连时幂等）。
 pub fn subscribe_channel_events(instance: &mut ffi::freerdp) {
+	// 诊断开关：DAISY_NO_PUBSUB=1 时整个订阅 no-op。连接照常建立、静态
+	// 通道照常收发，只是 disp / rdpgfx 接口不再被接管（分辨率动态调整、
+	// GFX 管线随之失效）。用于真机 A/B 定位「是不是订阅本身把连接搞崩」。
+	if std::env::var("DAISY_NO_PUBSUB").ok().as_deref() == Some("1") {
+		tracing::info!(
+			"[通道] DAISY_NO_PUBSUB=1，跳过 ChannelConnected 订阅（disp/rdpgfx 不接管）"
+		);
+		return;
+	}
 	// SAFETY: instance 有效。
 	let pub_sub = unsafe { instance.context.as_ref() }.map(|c| c.pubSub);
 	let Some(pub_sub) = pub_sub else {
