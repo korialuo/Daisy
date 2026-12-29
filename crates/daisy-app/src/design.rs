@@ -99,6 +99,9 @@ pub struct Tokens {
 	pub bg_hover: Color32,
 	/// 选中底色。
 	pub bg_active: Color32,
+	/// 分段控件（segmented）的轨道底色——必须比选中块 `bg_raised` 深，
+	/// 否则选中的白色滑块贴在轨道上看不出来。
+	pub bg_track: Color32,
 	/// 分隔线、控件描边。
 	pub border: Color32,
 	/// 更弱的分隔线（面板之间的接缝）。
@@ -143,6 +146,7 @@ impl Tokens {
 			bg_raised: Color32::from_rgb(0x2E, 0x2E, 0x34),
 			bg_hover: Color32::from_rgb(0x2A, 0x2A, 0x2F),
 			bg_active: Color32::from_rgb(0x26, 0x27, 0x2B),
+			bg_track: Color32::from_rgb(0x14, 0x14, 0x16),
 			border: Color32::from_rgb(0x33, 0x33, 0x3A),
 			border_soft: Color32::from_rgb(0x2B, 0x2B, 0x31),
 			text: Color32::from_rgb(0xED, 0xED, 0xF1),
@@ -160,32 +164,42 @@ impl Tokens {
 		}
 	}
 
-	/// 浅色。对齐 electerm 的 GitHub 主题：`#F4F4F4` 页面、`#FEFEFE` 白色卡片、
-	/// `#0088CC` 强调蓝与中性灰文字；正文与次级文字满足 WCAG AA 对比度。
+	/// 浅色。参考 VS Code 默认浅色主题（中性灰 + 近黑字 + 蓝强调）：
+	///
+	/// - 层次：侧边栏 `bg_surface` #F3F3F3、标签栏 `bg_base` #E8E8E8、内容区
+	///   `bg_deep` 纯白 #FFFFFF——与参考图一致的中性灰，不是冷蓝色调；
+	/// - 文字：近黑 `text` #0D0D0D（白底 19.4:1，对灰底 14.7–17.5:1）、
+	///   `text_dim` #262626、`text_muted` #4A4A4A、`text_faint` #737373——
+	///   参考图里代码正文就是纯黑，整体再压深一档才够「黑得干净」；
+	/// - 强调：参考图的关键词蓝 `accent` #0000FF（白底 8.6:1），徽标
+	///   淡蓝底 `accent_fill` #ECF1FF + 深蓝字 `accent_text` #0000CC；
+	/// - 描边 #DDDDDD（参考图侧栏分割线）、#E8E8E8；
+	/// - 语义：绿 #388A34、红 #C62828、琥珀 #9A6700（VS Code 测试/错误配色）。
 	#[must_use]
 	pub fn light() -> Self {
 		Self {
 			mode: Mode::Light,
-			bg_deep: Color32::from_rgb(0xFA, 0xFA, 0xFA),
-			bg_base: Color32::from_rgb(0xF4, 0xF4, 0xF4),
-			bg_surface: Color32::from_rgb(0xF4, 0xF4, 0xF4),
-			bg_raised: Color32::from_rgb(0xFE, 0xFE, 0xFE),
-			bg_hover: Color32::from_rgb(0xEC, 0xEC, 0xEC),
-			bg_active: Color32::from_rgb(0xFE, 0xFE, 0xFE),
-			border: Color32::from_rgb(0xDF, 0xDF, 0xDF),
-			border_soft: Color32::from_rgb(0xEB, 0xEB, 0xEB),
-			text: Color32::from_rgb(0x44, 0x44, 0x44),
-			text_dim: Color32::from_rgb(0x55, 0x55, 0x55),
-			text_muted: Color32::from_rgb(0x77, 0x77, 0x77),
-			text_faint: Color32::from_rgb(0x8A, 0x8A, 0x8A),
-			accent: Color32::from_rgb(0x00, 0x88, 0xCC),
-			accent_fill: Color32::from_rgb(0xE1, 0xF4, 0xFB),
-			accent_text: Color32::from_rgb(0x00, 0x6A, 0x9E),
-			success: Color32::from_rgb(0x06, 0xD6, 0xA0),
-			success_fill: Color32::from_rgb(0xDF, 0xF7, 0xEF),
-			success_text: Color32::from_rgb(0x00, 0x7A, 0x5A),
-			danger: Color32::from_rgb(0xC4, 0x2B, 0x4F),
-			warn: Color32::from_rgb(0xB0, 0x47, 0x1F),
+			bg_deep: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+			bg_base: Color32::from_rgb(0xE8, 0xE8, 0xE8),
+			bg_surface: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+			bg_raised: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+			bg_hover: Color32::from_rgb(0xE9, 0xE9, 0xE9),
+			bg_active: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+			bg_track: Color32::from_rgb(0xE3, 0xE3, 0xE3),
+			border: Color32::from_rgb(0xDD, 0xDD, 0xDD),
+			border_soft: Color32::from_rgb(0xE8, 0xE8, 0xE8),
+			text: Color32::from_rgb(0x0D, 0x0D, 0x0D),
+			text_dim: Color32::from_rgb(0x26, 0x26, 0x26),
+			text_muted: Color32::from_rgb(0x4A, 0x4A, 0x4A),
+			text_faint: Color32::from_rgb(0x73, 0x73, 0x73),
+			accent: Color32::from_rgb(0x00, 0x00, 0xFF),
+			accent_fill: Color32::from_rgb(0xEC, 0xF1, 0xFF),
+			accent_text: Color32::from_rgb(0x00, 0x00, 0xCC),
+			success: Color32::from_rgb(0x38, 0x8A, 0x34),
+			success_fill: Color32::from_rgb(0xE5, 0xF2, 0xE2),
+			success_text: Color32::from_rgb(0x2A, 0x7A, 0x2E),
+			danger: Color32::from_rgb(0xC6, 0x28, 0x28),
+			warn: Color32::from_rgb(0x9A, 0x67, 0x00),
 		}
 	}
 }
@@ -223,6 +237,24 @@ pub fn apply(ctx: &Context, mode: Mode) {
 fn style_from(tokens: &Tokens, style: &mut egui::Style) {
 	let visuals = &mut style.visuals;
 	visuals.dark_mode = tokens.mode.is_dark();
+
+	// ---- 字体渲染 ----
+	// `text_options` 必须显式按当前模式写：egui 两套 style 自带的默认值不同
+	// （浅色是 Off、深色是 2c−c²），而 `all_styles_mut` 把同一套浅色令牌写进
+	// 两份 style 时，若系统是深色而应用内强制浅色，活跃 style 会带着深色那套
+	// alpha 曲线去画浅底深字，再加上默认开启的亚像素分桶，小字发糊
+	// （2026-12-29 真机反馈「浅色下字体不清晰」）。
+	// 分桶（subpixel_binning）epaint 自己注明「让字看起来更糊」，这里关掉，
+	// 拉丁字形直接落整像素，清晰度立竿见影；中文本来就不参与分桶。
+	visuals.text_options = egui::epaint::TextOptions {
+		color_transfer_function: if tokens.mode.is_dark() {
+			egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT
+		} else {
+			egui::epaint::FontColorTransferFunction::LIGHT_MODE_DEFAULT
+		},
+		subpixel_binning: false,
+		..visuals.text_options
+	};
 
 	// ---- 面板与弹层 ----
 	visuals.panel_fill = tokens.bg_base;
@@ -602,7 +634,9 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize>
 	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 	let painter = ui.painter();
 
-	painter.rect_filled(rect, RADIUS_MD, tokens.bg_deep);
+	// 轨道用 bg_track 而不是 bg_deep：浅色下 bg_deep 是纯白，白色滑块
+	// 贴在纯白轨道上就看不见选中态了（2026-12-29 浅色重调）。
+	painter.rect_filled(rect, RADIUS_MD, tokens.bg_track);
 
 	let padding = 2.0;
 	let segment = (rect.width() - padding * 2.0) / labels.len() as f32;
@@ -703,8 +737,10 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 		.x + 18.0;
 	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
 
+	// 选中态用淡强调底 + 强调色文字：浅色下白底 chip 压在近白的工具栏上
+	// 几乎看不见（2026-12-29 浅色重调）。
 	let fill = if selected {
-		tokens.bg_raised
+		tokens.accent_fill
 	} else if response.hovered() {
 		tokens.bg_hover
 	} else {
@@ -714,7 +750,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 		ui.painter().rect_filled(rect, RADIUS_SM, fill);
 	}
 	let color = if selected {
-		tokens.text
+		tokens.accent_text
 	} else if response.hovered() {
 		tokens.text_dim
 	} else {
@@ -806,7 +842,8 @@ pub fn menu_option(ui: &mut Ui, label: &str, tag: Option<&str>, selected: bool) 
 			egui::pos2(rect.right() - 8.0 - tag_width / 2.0, rect.center().y),
 			Vec2::new(tag_width, 16.0),
 		);
-		painter.rect_filled(tag_rect, RADIUS_SM, tokens.bg_deep);
+		// 用 bg_active 而不是 bg_deep：浅色下白底 tag 压在白色选中行上看不见
+		painter.rect_filled(tag_rect, RADIUS_SM, tokens.bg_active);
 		painter.text(
 			tag_rect.center(),
 			Align2::CENTER_CENTER,
@@ -981,11 +1018,23 @@ mod tests {
 		}
 
 		let tokens = Tokens::light();
-		for background in [tokens.bg_base, tokens.bg_surface, tokens.bg_active] {
+		for background in [
+			tokens.bg_deep,
+			tokens.bg_base,
+			tokens.bg_surface,
+			tokens.bg_active,
+			tokens.bg_track,
+			tokens.bg_hover,
+		] {
 			let ratio = contrast(tokens.text, background);
 			assert!(ratio >= 4.5, "正文对比度只有 {ratio:.2}:1");
 			let ratio = contrast(tokens.text_dim, background);
 			assert!(ratio >= 4.5, "副标题对比度只有 {ratio:.2}:1");
+		}
+		// 列表项的端点副标题用 text_muted，压在侧边栏底上也要过 AA
+		for background in [tokens.bg_surface, tokens.bg_active] {
+			let ratio = contrast(tokens.text_muted, background);
+			assert!(ratio >= 4.5, "弱文字对比度只有 {ratio:.2}:1");
 		}
 	}
 
@@ -1062,6 +1111,27 @@ mod tests {
 		);
 	}
 
+	/// 字体渲染参数必须跟着令牌模式走：浅色用 `LIGHT_MODE_DEFAULT` 的 alpha
+	/// 曲线、深色用 `DARK_MODE_DEFAULT`，并关掉会让小字发糊的亚像素分桶。
+	#[test]
+	fn text_options_follow_theme() {
+		let mut style = egui::Style::default();
+		style_from(&Tokens::light(), &mut style);
+		assert_eq!(
+			style.visuals.text_options.color_transfer_function,
+			egui::epaint::FontColorTransferFunction::LIGHT_MODE_DEFAULT
+		);
+		assert!(!style.visuals.text_options.subpixel_binning, "分桶让字发糊");
+
+		let mut style = egui::Style::default();
+		style_from(&Tokens::dark(), &mut style);
+		assert_eq!(
+			style.visuals.text_options.color_transfer_function,
+			egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT
+		);
+		assert!(!style.visuals.text_options.subpixel_binning);
+	}
+
 	/// 没初始化过令牌时也不能炸。
 	#[test]
 	fn tokens_fall_back_to_dark() {
@@ -1069,14 +1139,33 @@ mod tests {
 		assert_eq!(tokens(&ctx).mode, Mode::Dark);
 	}
 
-	/// 浅色主题直接对齐 electerm 的 GitHub 主题。
+	/// 浅色主题参考 VS Code 默认浅色主题：中性灰侧边栏 #F3F3F3、标签栏
+	/// #E8E8E8、内容区纯白、近黑正文 #1F1F1F、强调蓝 #0000FF。
 	#[test]
-	fn light_theme_matches_electerm_github() {
+	fn light_theme_matches_vscode_light_reference() {
 		let tokens = Tokens::light();
-		assert_eq!(tokens.bg_base, Color32::from_rgb(0xF4, 0xF4, 0xF4));
-		assert_eq!(tokens.bg_raised, Color32::from_rgb(0xFE, 0xFE, 0xFE));
-		assert_eq!(tokens.accent, Color32::from_rgb(0x00, 0x88, 0xCC));
-		assert_eq!(tokens.text, Color32::from_rgb(0x44, 0x44, 0x44));
+		assert_eq!(tokens.bg_deep, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+		assert_eq!(tokens.bg_base, Color32::from_rgb(0xE8, 0xE8, 0xE8));
+		assert_eq!(tokens.bg_surface, Color32::from_rgb(0xF3, 0xF3, 0xF3));
+		assert_eq!(tokens.bg_raised, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+		assert_eq!(tokens.border, Color32::from_rgb(0xDD, 0xDD, 0xDD));
+		assert_eq!(tokens.text, Color32::from_rgb(0x0D, 0x0D, 0x0D));
+		assert_eq!(tokens.text_dim, Color32::from_rgb(0x26, 0x26, 0x26));
+		assert_eq!(tokens.text_muted, Color32::from_rgb(0x4A, 0x4A, 0x4A));
+		assert_eq!(tokens.accent, Color32::from_rgb(0x00, 0x00, 0xFF));
+		// 参考图是三段中性灰：侧栏亮于标签栏、内容区最亮（白）
+		let brightness = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+		assert!(brightness(tokens.bg_deep) > brightness(tokens.bg_surface));
+		assert!(brightness(tokens.bg_surface) > brightness(tokens.bg_base));
+		// 分段控件：轨道必须比选中块（bg_raised）深，否则滑块看不见
+		assert!(
+			brightness(tokens.bg_track) < brightness(tokens.bg_raised),
+			"浅色下分段轨道应深于选中滑块"
+		);
+		assert!(
+			brightness(tokens.bg_hover) > brightness(tokens.bg_track),
+			"悬停应比轨道更浅，扫过未选中段时才有反馈"
+		);
 	}
 
 	/// 深浅两套必须真的不同，否则「跟随系统」等于没做。

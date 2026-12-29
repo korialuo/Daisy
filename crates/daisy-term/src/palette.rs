@@ -91,7 +91,10 @@ impl Palette {
 		}
 	}
 
-	/// Daisy 浅色配色。
+	/// Daisy 浅色配色（参考 VS Code 默认浅色主题）。
+	///
+	/// 与界面浅色主题同源：纯白画布（#FFFFFF，同编辑器）、近黑前景
+	/// （#0A0A0A，同代码正文的纯黑）、蓝块状光标与淡蓝选区。
 	///
 	/// ANSI 0–15 仍走标准表——终端内容里显式指定颜色的部分不该随主题变，
 	/// 否则同一个 `ls --color` 输出在深浅主题下颜色不同，反而难认。
@@ -99,12 +102,11 @@ impl Palette {
 	#[must_use]
 	pub fn daisy_light() -> Self {
 		Self {
-			// electerm GitHub 主题的终端配色
-			foreground: Color32::from_rgb(0x3E, 0x3E, 0x3E),
-			background: Color32::from_rgb(0xF4, 0xF4, 0xF4),
-			cursor: Color32::from_rgb(0x3F, 0x3F, 0x3F),
-			cursor_text: Color32::from_rgb(0xF4, 0xF4, 0xF4),
-			selection: Color32::from_rgb(0xA9, 0xC1, 0xE2),
+			foreground: Color32::from_rgb(0x0A, 0x0A, 0x0A),
+			background: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+			cursor: Color32::from_rgb(0x00, 0x58, 0xD6),
+			cursor_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+			selection: Color32::from_rgb(0xCF, 0xE0, 0xFA),
 			ansi: ANSI_GITHUB_LIGHT,
 		}
 	}
@@ -196,11 +198,12 @@ mod tests {
 	}
 
 	#[test]
-	fn light_palette_uses_electerm_github_colors() {
+	fn light_palette_uses_vscode_light_colors() {
 		let palette = Palette::daisy_light();
-		assert_eq!(palette.background, Color32::from_rgb(0xF4, 0xF4, 0xF4));
-		assert_eq!(palette.foreground, Color32::from_rgb(0x3E, 0x3E, 0x3E));
-		assert_eq!(palette.selection, Color32::from_rgb(0xA9, 0xC1, 0xE2));
+		assert_eq!(palette.background, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+		assert_eq!(palette.foreground, Color32::from_rgb(0x0A, 0x0A, 0x0A));
+		assert_eq!(palette.cursor, Color32::from_rgb(0x00, 0x58, 0xD6));
+		assert_eq!(palette.selection, Color32::from_rgb(0xCF, 0xE0, 0xFA));
 		assert_eq!(palette.ansi, ANSI_GITHUB_LIGHT);
 	}
 
