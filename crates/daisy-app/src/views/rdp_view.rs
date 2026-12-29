@@ -3735,16 +3735,14 @@ impl RdpView {
 		});
 
 		let events = ui.ctx().input(|input| input.events.clone());
-		// 带 Cmd/Ctrl 的组合键**不转发裸键**给远端。
+		// 剪贴板组合（Cmd/Ctrl+V、macOS 的 Cmd+C/Cmd+X）由上面那段专门处理
+		// （同步剪贴板 + 按节拍注入按键），这里不再把裸键发给远端——
+		// 否则远端会多粘一次 / 粘出字面的 `v`。
 		//
-		// macOS 上 Cmd 在 egui 里就是一个 `Event::Key`，
-		// 按住 Cmd+V 会依次产出 `Cmd↓`、`V↓`、`V↑`、`Cmd↑`——
-		// 那个 `V` 会从这里原样发给远端，在 Windows 里粘出**字面的字母 v**。
-		// 用户实测现象正是「按 Ctrl+V 结果显示 v」。
-		//
-		// Cmd+C / Cmd+V / Ctrl+V 这类组合由上面那段专门处理（同步剪贴板 + 注入按键），
-		// 不该再走「转发裸键」这条路。其他组合键（远端自己的 Ctrl+Alt+Del、
-		// 终端里的 Ctrl+C 等）仍照常转发——判定细节见 `should_forward_key`。
+		// **其余组合键照常转发**，包括 macOS 的 Cmd+字母：Cmd 在转发层映射成
+		// Control（见 `rdp_key_for_forwarding`），⌘S 到远端就是 Ctrl+S。
+		// 之前 `should_forward_bare_key` 把「Cmd 按着」整个挡掉，只剩 Cmd+C/V
+		// 因剪贴板专用路径能走——用户按 ⌘S / ⌘A / ⌘Z 全无反应。
 		// **焦点门控诊断**：Cmd+V 走不通时，先分清是「事件没来」还是
 		// 「事件来了被吃掉」。这一行能直接告出答案。
 		// 每帧都会调用，用 debug 免得刷屏；
@@ -3777,7 +3775,7 @@ impl RdpView {
 				} => {
 					// Cmd 按着（或 Ctrl+V 粘贴）时不要把裸键发过去，
 					// 否则远端会多收一次按键（见 `should_forward_key`）
-					if !should_forward_key(ui.ctx(), key, physical_key) {
+					if !should_forward_key(modifiers, key, physical_key) {
 						continue;
 					}
 					// 独立窗口里 F11 是「切全屏」的快捷键，被本机消费掉，
@@ -3797,8 +3795,9 @@ impl RdpView {
 						self.user_tried_remote_copy = true;
 						self.copy_attempt_at = Some(std::time::Instant::now());
 					}
-					// 优先物理键：它按位置给键、忽略键盘布局，正是远端要的
-					if let Some(key) = rdp_key(physical_key.unwrap_or(key)) {
+					// 优先物理键：它按位置给键、忽略键盘布局，正是远端要的。
+					// macOS 的 Cmd 在这里映射成 Control（⌘S → 远端 Ctrl+S）。
+					if let Some(key) = rdp_key_for_forwarding(physical_key.unwrap_or(key)) {
 						self.session.send_input(InputEvent::Key {
 							key,
 							down: pressed,
@@ -4320,10 +4319,6 @@ fn save_into(
 /// （同步剪贴板 + 注入按键），不该再走「转发裸键」这条路。
 /// 其他组合键（远端自己的 Ctrl+Alt+Del 等）仍照常转发——
 /// 这里只挡 macOS 的 command 修饰，不动 ctrl/shift/alt。
-fn should_forward_bare_key(ctx: &egui::Context) -> bool {
-	!ctx.input(|input| input.modifiers.command)
-}
-
 /// 这一下按键是不是「粘贴」组合（Cmd+V 或 Ctrl+V）。
 ///
 /// 用户两个习惯都有：Windows 下按 Ctrl+V，mac 下按 Cmd（外接键盘上
@@ -4343,30 +4338,40 @@ fn is_paste_shortcut(
 	key == egui::Key::V || physical_key == Some(egui::Key::V)
 }
 
-/// 具体到某个键：这一下要不要作为裸键转发。
+/// 这一下按键要不要作为普通按键转发给远端。
 ///
-/// 在 [`should_forward_bare_key`] 之外多挡一条：**Ctrl+V**。
+/// 用事件自带的 `modifiers`（不是本帧全局状态）：用户松手很快时，
+/// 那一帧的全局修饰键可能已经归零。
 ///
-/// 用户是从 Windows 过来的，习惯按 Ctrl+V。macOS 上 egui 同样把
-/// Ctrl+V 认成粘贴（我们的兜底逻辑就是按 `command || ctrl` 判的），
-/// 于是同一个动作会走两条路：
-/// 1. 兜底「同步内容 + 注入 Ctrl+V」——正确的粘贴；
-/// 2. 裸键转发，把物理 V 原样发给远端——远端再粘一次。
+/// 只有剪贴板组合被挡在通用转发之外：
+/// - `Cmd/Ctrl + V`：粘贴路径（同步剪贴板 + 按节拍注入 Ctrl+V），
+///   再转发裸 `V` 会粘两遍；Ctrl+V（Windows 习惯）也同样处理。
+/// - macOS 的 `Cmd+C` / `Cmd+X`：egui-winit 会转成 `Event::Copy` /
+///   `Event::Cut`（不再产出 Key 事件）；这里再兜一层，万一漏成普通 Key
+///   也不重复转发。
 ///
-/// 结果是**粘两遍**。这里把 2 掐掉。
+/// **其余全部转发**（含 macOS 的 Cmd+字母）：Cmd 在 [`rdp_key_for_forwarding`]
+/// 里映射成 Control，所以 ⌘S → 远端 Ctrl+S。之前把「Cmd 按着」整类挡掉，
+/// 导致 ⌘C/⌘V 因剪贴板专用路径能用、而 ⌘S/⌘A/⌘Z 到不了远端
+/// （2026-12-29 真机反馈「ctrl+s 传不到远端」）。
 ///
-/// 只挡 V：Ctrl+C / Ctrl+X 必须照常转发——远端终端里 Ctrl+C 是中断，
-/// 不能因为我们想粘贴就吞掉。
+/// Ctrl+C / Ctrl+X **不挡**（非 command）：远端终端里 Ctrl+C 是中断、
+/// Ctrl+X 是剪切，必须照常转发；Windows 习惯按 Ctrl+C/X 也走这里。
 fn should_forward_key(
-	ctx: &egui::Context,
+	modifiers: egui::Modifiers,
 	key: egui::Key,
 	physical_key: Option<egui::Key>,
 ) -> bool {
-	if !should_forward_bare_key(ctx) {
+	if is_paste_shortcut(modifiers, key, physical_key) {
 		return false;
 	}
-	let modifiers = ctx.input(|input| input.modifiers);
-	!is_paste_shortcut(modifiers, key, physical_key)
+	if modifiers.command {
+		let physical = physical_key.unwrap_or(key);
+		if matches!(physical, egui::Key::C | egui::Key::X) {
+			return false;
+		}
+	}
+	true
 }
 
 /// `egui::Key` → 本层的物理键。
@@ -4496,6 +4501,27 @@ fn rdp_key(key: egui::Key) -> Option<RdpKey> {
 		// `BrowserBack` 没有对应的 RDP 扫描码。
 		_ => return None,
 	})
+}
+
+/// 转发按键用的映射：egui 键 → 远端键。
+///
+/// macOS 上 **Command（⌘）映射为远端 Control**：⌘S → Ctrl+S、⌘A → Ctrl+A、
+/// ⌘Z → Ctrl+Z……剪贴板组合（⌘C/⌘V/⌘X）走专用路径不受影响。不这样做的话，
+/// Cmd 组合键要么被当成 Win 键发给远端（远端不认），要么被整类丢弃——
+/// 真机上表现为「⌘C/⌘V 能用，⌘S 传不到远端」。
+///
+/// 非 macOS 不动 Super 的语义：那是 Win 键，远端要用它打开开始菜单。
+fn rdp_key_for_forwarding(key: egui::Key) -> Option<RdpKey> {
+	let rdp = rdp_key(key)?;
+	#[cfg(target_os = "macos")]
+	{
+		match rdp {
+			RdpKey::SuperLeft => return Some(RdpKey::ControlLeft),
+			RdpKey::SuperRight => return Some(RdpKey::ControlRight),
+			_ => {},
+		}
+	}
+	Some(rdp)
 }
 
 /// `egui::PointerButton` → 本层的鼠标按键。
@@ -5113,63 +5139,77 @@ mod tests {
 		);
 	}
 
-	// ---- Cmd+V 的裸键转发 ----
+	// ---- 组合键转发（含 macOS 的 Cmd → Ctrl 映射） ----
 
-	/// **回归**：Cmd 按着时不能把裸键转发给远端。
+	/// **回归（2026-12-29）**：⌘S 必须能转发到远端（Cmd 映射为 Control）。
 	///
-	/// macOS 的 Cmd 是真实的 `Event::Key`，Cmd+V 会产出
-	/// `Cmd↓ V↓ V↑ Cmd↑`。那个 `V` 若照常转发，
-	/// 远端就会**粘出字面的字母 v**（用户实测现象）。
-	/// 实测日志里一次 Cmd+V 同时出现了
-	/// 「兜底捕获 Cmd/Ctrl+V」与「收到按键 V pressed=true」——
-	/// 同一个 V 走了两条路。
+	/// 真机反馈「ctrl+s 传不到远端去，ctrl+c 和 ctrl+v 都可以」：
+	/// ⌘C/⌘V 走剪贴板专用路径所以能用，旧规则把「Cmd 按着」整类挡掉，
+	/// ⌘S / ⌘A / ⌘Z 全丢。现在除剪贴板组合外一律转发。
 	#[test]
-	fn command_modifier_suppresses_bare_key_forwarding() {
-		let ctx = egui::Context::default();
-		// 无修饰键：正常转发
-		ctx.input_mut(|input| input.modifiers = egui::Modifiers::default());
+	fn command_shortcuts_other_than_clipboard_are_forwarded() {
+		let cmd = egui::Modifiers {
+			command: true,
+			mac_cmd: true,
+			..Default::default()
+		};
 		assert!(
-			should_forward_bare_key(&ctx),
-			"没有修饰键时按键必须转发，否则远端完全打不了字"
+			should_forward_key(cmd, egui::Key::S, Some(egui::Key::S)),
+			"Cmd+S 必须转发（映射成远端 Ctrl+S）"
 		);
-		// Cmd 按着：不转发裸键
-		ctx.input_mut(|input| {
-			input.modifiers.command = true;
-			input.modifiers.alt = true;
-		});
 		assert!(
-			!should_forward_bare_key(&ctx),
-			"Cmd 按着时不能转发裸键，否则远端粘出字面的 v"
+			should_forward_key(cmd, egui::Key::A, Some(egui::Key::A)),
+			"Cmd+A 必须转发"
+		);
+		assert!(
+			should_forward_key(cmd, egui::Key::Z, Some(egui::Key::Z)),
+			"Cmd+Z 必须转发"
+		);
+		// Cmd 键本身也要转发（映射成 ControlLeft/Right 见 rdp_key_for_forwarding）
+		assert!(
+			should_forward_key(cmd, egui::Key::SuperLeft, Some(egui::Key::SuperLeft)),
+			"Cmd 按下要转发，否则远端收不到 Ctrl 修饰"
+		);
+		// 剪贴板组合仍由专用路径处理，不在这里转发
+		assert!(
+			!should_forward_key(cmd, egui::Key::V, Some(egui::Key::V)),
+			"Cmd+V 由粘贴路径处理"
+		);
+		assert!(
+			!should_forward_key(cmd, egui::Key::C, Some(egui::Key::C)),
+			"Cmd+C 由复制路径处理"
+		);
+		assert!(
+			!should_forward_key(cmd, egui::Key::X, Some(egui::Key::X)),
+			"Cmd+X 由剪切路径处理"
 		);
 	}
 
-	/// **回归**：只挡 command，不牵连 ctrl / shift / alt。
-	///
-	/// 远端自己的组合键（Ctrl+Alt+Del 等）必须照常转发——
-	/// 在 Windows 那边，ctrl 才是主修饰键，挡掉它会让远端键盘失效。
+	/// 非 command 修饰（ctrl / shift / alt）一律不影响转发——
+	/// 远端自己的组合键（Ctrl+Alt+Del、终端 Ctrl+C 等）靠它。
 	#[test]
-	fn only_command_modifier_is_suppressed() {
-		let ctx = egui::Context::default();
-		let cases = [
-			("ctrl", egui::Modifiers::default(), true),
-			("shift", egui::Modifiers::default(), false),
-			("alt", egui::Modifiers::default(), false),
-		];
-		for (name, base, which) in cases {
-			let mut modifiers = base;
-			match which {
-				true => modifiers.ctrl = true,
-				false => {
-					modifiers.shift = true;
-					modifiers.alt = true;
-				},
-			}
-			ctx.input_mut(|input| input.modifiers = modifiers);
-			assert!(
-				should_forward_bare_key(&ctx),
-				"{name} 修饰不应影响转发——远端组合键靠它"
-			);
-		}
+	fn ctrl_shift_alt_do_not_suppress_forwarding() {
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			..Default::default()
+		};
+		assert!(should_forward_key(ctrl, egui::Key::S, Some(egui::Key::S)));
+		let shift_alt = egui::Modifiers {
+			shift: true,
+			alt: true,
+			..Default::default()
+		};
+		assert!(should_forward_key(
+			shift_alt,
+			egui::Key::S,
+			Some(egui::Key::S)
+		));
+		// 无修饰键：正常转发
+		assert!(should_forward_key(
+			egui::Modifiers::default(),
+			egui::Key::S,
+			Some(egui::Key::S)
+		));
 	}
 
 	// ---- 缩放几何 ----
@@ -5183,27 +5223,25 @@ mod tests {
 	/// Ctrl+C 是中断，不能吞）。
 	#[test]
 	fn ctrl_v_is_not_forwarded_but_ctrl_c_is() {
-		let ctx = egui::Context::default();
-		ctx.input_mut(|input| {
-			input.modifiers = egui::Modifiers::default();
-			input.modifiers.ctrl = true;
-		});
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			..Default::default()
+		};
 		assert!(
-			!should_forward_key(&ctx, egui::Key::V, Some(egui::Key::V)),
+			!should_forward_key(ctrl, egui::Key::V, Some(egui::Key::V)),
 			"Ctrl+V 由我们自己注入，再转发裸 V 会粘两次"
 		);
 		assert!(
-			should_forward_key(&ctx, egui::Key::C, Some(egui::Key::C)),
+			should_forward_key(ctrl, egui::Key::C, Some(egui::Key::C)),
 			"Ctrl+C 必须照常转发——远端终端靠它中断"
 		);
 		assert!(
-			should_forward_key(&ctx, egui::Key::X, Some(egui::Key::X)),
+			should_forward_key(ctrl, egui::Key::X, Some(egui::Key::X)),
 			"Ctrl+X 也必须照常转发"
 		);
 		// 没有修饰键时 V 正常转发
-		ctx.input_mut(|input| input.modifiers = egui::Modifiers::default());
 		assert!(
-			should_forward_key(&ctx, egui::Key::V, Some(egui::Key::V)),
+			should_forward_key(egui::Modifiers::default(), egui::Key::V, Some(egui::Key::V)),
 			"裸 V 必须转发"
 		);
 	}
@@ -5603,6 +5641,31 @@ mod tests {
 		assert_eq!(rdp_key(egui::Key::ControlLeft), Some(RdpKey::ControlLeft));
 		assert_eq!(rdp_key(egui::Key::ControlRight), Some(RdpKey::ControlRight));
 		assert_eq!(rdp_key(egui::Key::AltRight), Some(RdpKey::AltRight));
+		// macOS 上 Cmd 映射成 Control：⌘S 到远端才是 Ctrl+S（见函数文档）。
+		// 非 macOS 保持 Super（Win 键）不变。
+		#[cfg(target_os = "macos")]
+		{
+			assert_eq!(
+				rdp_key_for_forwarding(egui::Key::SuperLeft),
+				Some(RdpKey::ControlLeft)
+			);
+			assert_eq!(
+				rdp_key_for_forwarding(egui::Key::SuperRight),
+				Some(RdpKey::ControlRight)
+			);
+		}
+		#[cfg(not(target_os = "macos"))]
+		{
+			assert_eq!(
+				rdp_key_for_forwarding(egui::Key::SuperLeft),
+				Some(RdpKey::SuperLeft)
+			);
+		}
+		assert_eq!(
+			rdp_key_for_forwarding(egui::Key::S),
+			Some(RdpKey::S),
+			"普通字母不受映射影响"
+		);
 	}
 
 	/// 退回逻辑键时要认得 Shift 派生字符，否则 `?` `:` `|` 这些会丢。
