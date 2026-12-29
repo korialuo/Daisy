@@ -1062,6 +1062,11 @@ impl RdpClient {
 		// 会发生在此后的 pump 里（服务端 DVC create 响应先于此到达不了），
 		// 所以「connect 返回后、第一轮 pump 前」绑定不漏任何事件。
 		// 不走 PubSub 订阅的原因见 display.rs 模块文档（MSVC ARM64 variadic）。
+		//
+		// 本次连接开始前清掉上一场的绑定锁存（PostDisconnect 也会清；
+		// 这里兜底连接失败不走 PostDisconnect 的情形）——否则重连时
+		// 新的 drdynvc 上下文不会被接管。
+		crate::display::reset_channel_binding();
 
 		let connected = unsafe { ffi::freerdp_connect(self.instance) };
 		if connected == 0 {
@@ -2383,6 +2388,9 @@ unsafe extern "C" fn post_disconnect_trampoline(instance: *mut ffi::freerdp) {
 	// 先解除 GFX 管线与主缓冲的挂接，再放 gdi——顺序反了 rdpgfx
 	// 插件手里会留下 dangling 的 gdi 指针。
 	crate::gfx::shutdown();
+	// 清掉通道绑定的全局锁存：下一场会话是新的 drdynvc 上下文，
+	// 锁存不清会把新会话的通道连接回调整个跳过（见 reset_channel_binding）。
+	crate::display::reset_channel_binding();
 	// SAFETY: instance 有效。
 	unsafe { ffi::gdi_free(instance) };
 }

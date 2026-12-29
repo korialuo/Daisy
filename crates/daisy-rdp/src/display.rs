@@ -199,6 +199,23 @@ impl DisplayControl {
 	}
 }
 
+/// 重置会话级的通道绑定状态（断开 / 重新连接前调用）。
+///
+/// `BOUND` / `PREV_ON_CONNECTED` 是**全局**静态，但 drdynvc 上下文是
+/// **每个会话**一个新的（`freerdp_connect` 内部重建 `context->channels`）。
+/// 不重置的后果（2026-12-29 真机重连回归）：第一场会话把 `BOUND` 置 true
+/// 后，第二场会话的 [`bind_channel_events`] 命中锁存直接返回、新的
+/// drdynvc 上下文根本没挂我们的回调 → disp / rdpgfx 连接事件永远收不到
+/// → GFX 管线不初始化 → 服务端切到 GFX 的画面一帧都出不来，表现为
+/// 「已连接，等待首帧画面」一直转圈。
+///
+/// 在 `PostDisconnect` 与每次 `connect` 前各调一次：前者收尾清场，
+/// 后者兜底（连接失败可能不触发 PostDisconnect）。
+pub fn reset_channel_binding() {
+	BOUND.store(false, Ordering::Release);
+	PREV_ON_CONNECTED.store(std::ptr::null_mut(), Ordering::Release);
+}
+
 /// 接管 drdynvc 的「通道已连接」回调：disp 与 rdpgfx 的统一分发入口。
 ///
 /// **在 `freerdp_connect` 成功返回后立刻调一次**（pump 循环里发现没绑上
@@ -390,6 +407,17 @@ pub(crate) unsafe extern "C" fn daisy_addin_provider(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// 断开 / 重连必须清掉通道绑定锁存——否则第二场会话的 drdynvc
+	/// 上下文不会被接管，画面永远等不到首帧（2026-12-29 真机重连回归）。
+	#[test]
+	fn reset_channel_binding_clears_latches() {
+		BOUND.store(true, Ordering::Release);
+		PREV_ON_CONNECTED.store(usize::MAX as *mut c_void, Ordering::Release);
+		reset_channel_binding();
+		assert!(!BOUND.load(Ordering::Acquire));
+		assert!(PREV_ON_CONNECTED.load(Ordering::Acquire).is_null());
+	}
 
 	/// 物理尺寸按 96 DPI 基准折算。
 	#[test]
