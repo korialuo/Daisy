@@ -1498,6 +1498,24 @@ impl RdpView {
 		self.reconnect();
 	}
 
+	/// 用最新的主机 / 代理配置刷新「连接身份」字段。
+	///
+	/// 由应用层在主机或代理配置保存后推送（见 `DaisyApp::refresh_open_rdp_params`）。
+	/// 不刷新的话，改完代理 / 账号后在标签内「重新连接」用的仍是首次建连时
+	/// 缓存的 `self.params`——旧配置，代理开关等于不生效。
+	///
+	/// **只换连接身份**（地址 / 端口 / 账号 / 密码 / 代理 / 剪贴板开关）；
+	/// 宽高与远端 DPI 是视图按分辨率设置与窗口现算的，不覆盖。
+	pub(crate) fn refresh_identity(&mut self, fresh: &ConnectionParams) {
+		self.params.host = fresh.host.clone();
+		self.params.port = fresh.port;
+		self.params.user = fresh.user.clone();
+		self.params.password = fresh.password.clone();
+		self.params.domain = fresh.domain.clone();
+		self.params.clipboard = fresh.clipboard;
+		self.params.proxy = fresh.proxy.clone();
+	}
+
 	/// 链路读数（带宽 / 帧率）。没连上返回 `None`——断开后状态栏不该再挂着
 	/// 上一会话的数字。
 	#[must_use]
@@ -4728,6 +4746,51 @@ mod tests {
 			"设备像素数 = 远端帧像素数，1:1 不放大"
 		);
 		assert_eq!(geometry.size.y * 2.0, remote.1 as f32);
+	}
+
+	/// 配置保存后应用层推来的新参数必须真正进到重连用的 `params` 里：
+	/// 只换连接身份（主机/端口/账号/代理/剪贴板），宽高与远端 DPI 不动
+	/// （那两个是视图按分辨率设置与窗口现算的）。
+	#[test]
+	fn refresh_identity_updates_connection_fields_only() {
+		let mut params = ConnectionParams::new("127.0.0.1", "daisy", "x");
+		params.port = 1;
+		let mut view = RdpView::new(
+			"刷新参数".to_string(),
+			params,
+			None,
+			daisy_core::model::DisplaySettings::default(),
+			None,
+			2.0,
+		);
+		let width = view.params.width;
+		let height = view.params.height;
+		let dpi_scale = view.params.dpi_scale;
+
+		let mut fresh = ConnectionParams::new("10.0.0.8", "other", "secret");
+		fresh.port = 3390;
+		fresh.clipboard = false;
+		fresh.proxy = Some(daisy_rdp::RdpProxy {
+			kind: daisy_rdp::RdpProxyKind::Socks5,
+			host: "127.0.0.1".to_string(),
+			port: 7890,
+			username: None,
+			password: None,
+		});
+		view.refresh_identity(&fresh);
+
+		assert_eq!(view.params.host, "10.0.0.8");
+		assert_eq!(view.params.port, 3390);
+		assert_eq!(view.params.user, "other");
+		assert_eq!(view.params.password, "secret");
+		assert!(!view.params.clipboard);
+		assert_eq!(view.params.proxy, fresh.proxy, "代理必须换成新配置");
+		assert_eq!(
+			(view.params.width, view.params.height),
+			(width, height),
+			"宽高归视图管，不能被覆盖"
+		);
+		assert_eq!(view.params.dpi_scale, dpi_scale, "远端 DPI 归视图管");
 	}
 
 	/// 首次连接（特别是自适应 DPI）不等用户点缩放就得发出跟随尺寸请求。

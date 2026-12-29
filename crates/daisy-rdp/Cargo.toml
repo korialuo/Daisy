@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 daisy-core = { path = "../daisy-core" }
+daisy-net = { path = "../daisy-net" }
+tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

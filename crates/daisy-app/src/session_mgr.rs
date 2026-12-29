@@ -395,6 +395,24 @@ impl SessionManager {
 		);
 	}
 
+	/// 把最新的连接参数推给已打开的 RDP 视图（按主机主键匹配）。
+	///
+	/// 配置（主机 / 代理）保存后由应用层调用，保证标签内重连按新配置走
+	/// （视图重连用的是首次建连时缓存的参数）。
+	pub fn refresh_rdp_params(&mut self, fresh: &[(i64, ConnectionParams)]) {
+		for tab in &mut self.tabs {
+			let Some(host_id) = tab.host_id else {
+				continue;
+			};
+			let TabState::Live(TabContent::Rdp(view)) = &mut tab.state else {
+				continue;
+			};
+			if let Some((_, params)) = fresh.iter().find(|(id, _)| *id == host_id) {
+				view.refresh_identity(params);
+			}
+		}
+	}
+
 	/// 开一个 SSH 标签页（先显示「连接中」，结果经 [`SessionManager::poll`] 回收）。
 	///
 	/// `slot` 为 `Some` 时**替换**那一格而不是新开：右键「连接」必须连回原位，

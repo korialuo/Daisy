@@ -1892,6 +1892,33 @@ impl DaisyApp {
 	///
 	/// 「留空即保持原值」在这里兑现：`hosts::update` 整列覆盖 secret_enc，
 	/// 直接传空会把已存密码清掉，所以编辑时必须把原值读回来一起写。
+	/// 配置（主机 / 代理）变化后，把最新的 RDP 连接参数推给已打开的视图。
+	///
+	/// 标签内「重新连接」用的是首次建连时缓存的参数；推新之后改完代理 /
+	/// 账号再重连才按新配置走（否则等于改动不生效）。
+	fn refresh_open_rdp_params(&mut self) {
+		let Some(store) = self.store.as_ref() else {
+			return;
+		};
+		let fresh: Vec<(i64, ConnectionParams)> = self
+			.hosts
+			.iter()
+			.filter(|host| host.protocol == Protocol::Rdp)
+			.filter_map(|host| {
+				let id = host.id?;
+				match build_rdp_plan(store, host) {
+					Ok(ConnectionPlan::Rdp(params)) => Some((id, params)),
+					Ok(_) => None,
+					Err(error) => {
+						tracing::debug!("刷新 RDP 参数跳过「{}」：{error}", host.name);
+						None
+					},
+				}
+			})
+			.collect();
+		self.sessions.refresh_rdp_params(&fresh);
+	}
+
 	fn save_host(&mut self, input: HostFormInput) {
 		let Some(store) = self.store.as_ref() else {
 			self.toast_error("加密库未打开，无法保存");
@@ -1931,6 +1958,7 @@ impl DaisyApp {
 		match store.save_host(&input.host, &secrets) {
 			Ok(_) => {
 				self.refresh_hosts();
+				self.refresh_open_rdp_params();
 				self.toast(format!("已保存「{name}」"));
 			},
 			Err(error) => {
@@ -1987,6 +2015,7 @@ impl DaisyApp {
 		match store.save_proxy(&input.proxy, password.as_deref()) {
 			Ok(_) => {
 				self.refresh_proxies();
+				self.refresh_open_rdp_params();
 				self.toast(format!("已保存代理「{name}」"));
 			},
 			Err(error) => {
@@ -2007,12 +2036,18 @@ impl DaisyApp {
 
 		match self.store.as_ref().map(|store| store.delete_proxy(id)) {
 			Some(Ok(true)) => {
+				// 外键把引用它的主机的 proxy_id 置空——主机缓存也得重读，
+				// 否则重连仍拿着已删代理的 id
+				self.refresh_hosts();
 				self.refresh_proxies();
+				self.refresh_open_rdp_params();
 				self.toast(format!("已删除代理「{}」", proxy.name));
 			},
 			Some(Ok(false)) => {
 				self.toast(format!("代理「{}」已不存在", proxy.name));
+				self.refresh_hosts();
 				self.refresh_proxies();
+				self.refresh_open_rdp_params();
 			},
 			Some(Err(error)) => {
 				self.toast_error(format!("删除失败：{error}"));

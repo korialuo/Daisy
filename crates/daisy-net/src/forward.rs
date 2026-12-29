@@ -23,7 +23,8 @@
 //! 会话结束自动释放，不会泄漏。
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -42,6 +43,11 @@ pub struct LocalForward {
 	local_addr: SocketAddr,
 	target: TargetAddr,
 	shutdown: Arc<Notify>,
+	/// 最近一次转发拨号失败的原因（[`Self::last_error`]）。
+	last_error: Arc<Mutex<Option<String>>>,
+	/// 是否有过入站连接——没有连接就谈不上拨号失败，用来区分
+	/// 「还没试过」与「试过且失败」。
+	attempted: Arc<AtomicBool>,
 }
 
 impl LocalForward {
@@ -59,19 +65,50 @@ impl LocalForward {
 			.map_err(|source| NetError::InvalidTarget(format!("读取本地转发端口失败：{source}")))?;
 
 		let shutdown = Arc::new(Notify::new());
+		let last_error = Arc::new(Mutex::new(None));
+		let attempted = Arc::new(AtomicBool::new(false));
 
 		let task_listener = Arc::clone(&listener);
 		let task_target = target.clone();
 		let task_shutdown = Arc::clone(&shutdown);
+		let task_error = Arc::clone(&last_error);
+		let task_attempted = Arc::clone(&attempted);
 		tokio::spawn(async move {
-			accept_loop(task_listener, task_target, dialer, task_shutdown).await;
+			accept_loop(
+				task_listener,
+				task_target,
+				dialer,
+				task_shutdown,
+				task_error,
+				task_attempted,
+			)
+			.await;
 		});
 
 		Ok(Self {
 			local_addr,
 			target,
 			shutdown,
+			last_error,
+			attempted,
 		})
+	}
+
+	/// 最近一次转发拨号失败的原因；`None` = 还没失败过（或还没拨过号）。
+	///
+	/// 给调用方（如 FreeRDP 桥接）用：代理拨不通时入站连接被直接关闭，
+	/// TLS 握手只看到 EOF，真正的失败原因（代理拒绝 / 超时 / 认证失败）
+	/// 只有这里拿得到。
+	#[must_use]
+	pub fn last_error(&self) -> Option<String> {
+		self.last_error.lock().ok().and_then(|slot| slot.clone())
+	}
+
+	/// 是否已经尝试过拨号（有过入站连接）。配合 [`Self::last_error`]
+	/// 区分「还没试」与「试了但失败详情为空」。
+	#[must_use]
+	pub fn attempted(&self) -> bool {
+		self.attempted.load(Ordering::Acquire)
 	}
 
 	/// 本地监听地址。`127.0.0.1:<port>`，交给 FreeRDP 的就是这个。
@@ -113,6 +150,8 @@ async fn accept_loop(
 	target: TargetAddr,
 	dialer: Arc<dyn Dialer>,
 	shutdown: Arc<Notify>,
+	last_error: Arc<Mutex<Option<String>>>,
+	attempted: Arc<AtomicBool>,
 ) {
 	loop {
 		let incoming = tokio::select! {
@@ -133,8 +172,16 @@ async fn accept_loop(
 		// 每个连接独立 dial，因为代理隧道通常不能复用
 		let conn_target = target.clone();
 		let conn_dialer = Arc::clone(&dialer);
+		let conn_error = Arc::clone(&last_error);
+		let conn_attempted = Arc::clone(&attempted);
 		tokio::spawn(async move {
-			let _ = bridge(&mut local, &conn_target, conn_dialer.as_ref()).await;
+			conn_attempted.store(true, Ordering::Release);
+			if let Err(error) = bridge(&mut local, &conn_target, conn_dialer.as_ref()).await {
+				tracing::debug!("本地转发拨号失败（{}）：{error}", conn_target.display());
+				if let Ok(mut slot) = conn_error.lock() {
+					*slot = Some(error.to_string());
+				}
+			}
 		});
 	}
 }
@@ -265,6 +312,17 @@ mod tests {
 		let mut buf = [0u8; 8];
 		// 目标不可达，读会得到 EOF
 		let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+
+		// 失败原因要能被调用方读到：TLS 握手只看到 EOF，真正原因在这
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+		while forward.last_error().is_none() && tokio::time::Instant::now() < deadline {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		assert!(forward.attempted(), "应有拨号尝试记录");
+		assert!(
+			forward.last_error().is_some(),
+			"目标不可达时 last_error 应记录原因"
+		);
 
 		drop(forward);
 	}

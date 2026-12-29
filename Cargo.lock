@@ -1257,7 +1257,9 @@ version = "0.51.0"
 dependencies = [
  "bindgen",
  "daisy-core",
+ "daisy-net",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "windows-sys 0.59.0",
 ]
