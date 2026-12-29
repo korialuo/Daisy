@@ -3,6 +3,12 @@
 //! 落盘是为了「事后复盘」——界面上的 toast 只活 6 秒，
 //! 用户回头想看清一条连接失败的具体原因时，得有个地方能翻。
 //!
+//! ## 时间戳用本地时区
+//!
+//! `tracing-subscriber` 默认输出 UTC（行尾带 `Z`），与 FreeRDP 日志（本地
+//! 时间）对不上——排查真机问题时同一时刻的两份日志差 8 小时，对照全靠心算。
+//! 统一改用 [`ChronoLocal`] 的 RFC 3339（带本地偏移，如 `+08:00`）。
+//!
 //! ## 为什么是同步写
 //!
 //! 曾经用 `tracing_appender::non_blocking`：缓冲在进程被 SEGV/abort 杀死
@@ -22,6 +28,7 @@
 use std::path::Path;
 
 use tracing_appender::rolling::RollingFileAppender;
+use tracing_subscriber::fmt::time::ChronoLocal;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry};
@@ -34,6 +41,14 @@ pub const LOG_ENV: &str = "DAISY_LOG";
 
 /// 日志文件保留天数。
 const KEEP_DAYS: usize = 7;
+
+/// 日志时间戳：本地时区 RFC 3339（`2026-12-29T00:56:38.352601+08:00`）。
+///
+/// 默认的 `SystemTime` timer 写 UTC（`...Z`），和 FreeRDP 日志的本地
+/// 时间对不上；统一成带偏移的本地时间，两份日志直接可对照。
+fn local_timer() -> ChronoLocal {
+	ChronoLocal::rfc_3339()
+}
 
 /// 日志初始化句柄。
 ///
@@ -54,12 +69,17 @@ impl Logging {
 
 		let subscriber = Registry::default()
 			.with(reload_layer)
-			.with(tracing_subscriber::fmt::layer().with_target(false))
+			.with(
+				tracing_subscriber::fmt::layer()
+					.with_target(false)
+					.with_timer(local_timer()),
+			)
 			// 文件里不带 ANSI 转义——用编辑器打开时那些颜色码是噪音
 			.with(
 				tracing_subscriber::fmt::layer()
 					.with_target(false)
 					.with_ansi(false)
+					.with_timer(local_timer())
 					.with_writer(writer),
 			);
 
@@ -217,6 +237,42 @@ mod tests {
 
 		let _writer = file_writer(&nested).expect("应自动创建目录");
 		assert!(nested.is_dir(), "日志目录应被创建");
+	}
+
+	/// 时间戳必须带本地时区偏移，不能是默认的 UTC `Z` 后缀——
+	/// 否则与 FreeRDP 日志（本地时间）对不上。
+	#[test]
+	fn log_timestamp_uses_local_offset() {
+		let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+		let paths = AppPaths::from_base(dir.path());
+
+		let writer = file_writer(&paths.log_dir()).expect("构造写入器失败");
+		let subscriber = tracing_subscriber::registry().with(
+			tracing_subscriber::fmt::layer()
+				.with_ansi(false)
+				.with_timer(local_timer())
+				.with_writer(writer),
+		);
+		tracing::subscriber::with_default(subscriber, || {
+			tracing::info!("时区验证 DAISY_TZ_MARKER");
+		});
+
+		let content = read_log_dir(&paths.log_dir());
+		let line = content
+			.lines()
+			.find(|line| line.contains("DAISY_TZ_MARKER"))
+			.unwrap_or_else(|| panic!("应有刚写的日志行，实际：{content:?}"));
+		let stamp = line.split_whitespace().next().unwrap_or("");
+		assert!(
+			!stamp.ends_with('Z'),
+			"默认 timer 输出 UTC（Z 后缀）没被换掉：{stamp}"
+		);
+		// RFC 3339 带偏移形如 2026-12-29T00:56:38.352601+08:00：
+		// 冒号比 UTC 形式（只有 HH:MM:SS 两个）多出至少一个
+		assert!(
+			stamp.matches(':').count() >= 3,
+			"时间戳应带时区偏移（如 +08:00）：{stamp}"
+		);
 	}
 
 	/// 读出日志目录下所有文件的内容拼起来。

@@ -227,22 +227,67 @@ fn color_pixels(pixels: Vec<u32>) -> Vec<egui::Color32> {
 /// winit `CustomCursor::from_rgba` 允许的位图尺寸上限。
 const CURSOR_MAX_SIZE: u16 = 2048;
 
-/// 「远端桌面像素 → 界面逻辑点」的显示比例，用于缩放光标位图。
+/// winit 期望的光标位图尺寸单位是否需要乘 `pixels_per_point`。
 ///
-/// 自动 DPI 下远端 200% 渲染：例如 2560×1600 的帧铺进 1280×800 逻辑点，
-/// 比例是 0.5；Windows 的 32×32 光标（物理像素）于是占 16×16 逻辑点，
-/// 在 Retina 上正好还是 32×32 物理像素，与本机光标同尺寸。
-fn cursor_display_scale(image_rect: egui::Rect, frame: [u32; 2]) -> [f32; 2] {
+/// egui-winit 把 `CustomCursorImage.size` / `hotspot` 原样传给
+/// `winit::window::CustomCursor::from_rgba`，不做任何 DPI 换算；而 winit
+/// 两个平台的单位**不一致**（实测 winit 0.30 源码）：
+/// - macOS：`NSImage::initWithSize(width, height)` —— 位图按**逻辑点**摆放；
+/// - Windows：`CreateIconIndirect` 直接用给的宽高建位图 —— **物理像素**。
+///
+/// 所以 Windows 上必须把逻辑点再乘 `pixels_per_point` 换成物理像素，
+/// 否则高 DPI（自动 DPI 模式远端 200%、或系统 200% 缩放）下光标只有
+/// 一半大（2026-12-29 真机：画面正常、鼠标光标很小）。
+#[cfg(target_os = "windows")]
+const CURSOR_SIZE_IS_PHYSICAL: bool = true;
+#[cfg(not(target_os = "windows"))]
+const CURSOR_SIZE_IS_PHYSICAL: bool = false;
+
+/// 「远端桌面像素 → 光标位图尺寸」的换算比例。
+///
+/// 画面以 `image_rect`（逻辑点）显示 `frame`（远端像素）大小的桌面，
+/// 光标位图要按同一比例缩放，否则自动 DPI（远端 200%）下大小不对：
+/// 例如 2560×1600 的帧铺进 1280×800 逻辑点，比例 0.5，Windows 32×32 的
+/// 光标占 16×16 逻辑点；Windows 上还要再乘 `pixels_per_point` 换成
+/// 物理像素（见 [`CURSOR_SIZE_IS_PHYSICAL`]），Retina 上则是 16×16 逻辑点。
+fn cursor_display_scale(
+	image_rect: egui::Rect,
+	frame: [u32; 2],
+	pixels_per_point: f32,
+) -> [f32; 2] {
+	cursor_scale(
+		image_rect.width(),
+		image_rect.height(),
+		frame,
+		pixels_per_point,
+		CURSOR_SIZE_IS_PHYSICAL,
+	)
+}
+
+/// [`cursor_display_scale`] 的可测核心：显式传入「位图尺寸是否按物理像素」。
+fn cursor_scale(
+	displayed_width: f32,
+	displayed_height: f32,
+	frame: [u32; 2],
+	pixels_per_point: f32,
+	physical_size: bool,
+) -> [f32; 2] {
+	let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+		pixels_per_point
+	} else {
+		1.0
+	};
+	let platform = if physical_size { ppp } else { 1.0 };
 	let axis = |displayed: f32, remote: u32| {
 		if remote == 0 || !displayed.is_finite() || displayed <= 0.0 {
 			1.0
 		} else {
-			(displayed / remote as f32).clamp(0.05, 8.0)
+			(displayed / remote as f32 * platform).clamp(0.05, 16.0)
 		}
 	};
 	[
-		axis(image_rect.width(), frame[0]),
-		axis(image_rect.height(), frame[1]),
+		axis(displayed_width, frame[0]),
+		axis(displayed_height, frame[1]),
 	]
 }
 
@@ -2974,11 +3019,11 @@ impl RdpView {
 	/// 按当前画面显示比例更新 [`Self::cursor_image`]。
 	///
 	/// 光标序号与缩放都不变时直接复用缓存，避免每帧重采样与重复上传系统光标。
-	fn refresh_cursor_image(&mut self, image_rect: egui::Rect) {
+	fn refresh_cursor_image(&mut self, image_rect: egui::Rect, pixels_per_point: f32) {
 		let Some(sprite) = self.cursor_sprite.as_ref() else {
 			return;
 		};
-		let scale = cursor_display_scale(image_rect, self.frame_size);
+		let scale = cursor_display_scale(image_rect, self.frame_size, pixels_per_point);
 		let key = (
 			self.cursor_seq,
 			[
@@ -3428,8 +3473,8 @@ impl RdpView {
 	/// 现在通过 [`egui::Context::set_cursor_image`] 安装自定义光标：OS 直接
 	/// 按当前指针位置绘制，不等本帧重绘也不等画面回传；嵌套时 A 的 RDP
 	/// 服务端还会通过独立的 pointer 消息把形状/位置转发给本机，同样零画面延迟。
-	/// 位图尺寸与热点按 [`cursor_display_scale`] 从远端像素折算成逻辑点，
-	/// 避免自动 DPI（远端 200%）下系统光标大出一倍。
+	/// 位图尺寸与热点按 [`cursor_display_scale`] 从远端像素折算，避免自动 DPI
+	/// （远端 200%）下系统光标尺寸不对（Windows 上还要按物理像素换算）。
 	///
 	/// `set_cursor_image` 在 `PlatformOutput` 里是 sticky 的，所以每帧开头
 	/// 必须先清空，只有满足全部条件时才重新设上；否则移出画布后远端光标
@@ -3466,7 +3511,7 @@ impl RdpView {
 			self.hide_local_cursor = true;
 			return;
 		}
-		self.refresh_cursor_image(image_rect);
+		self.refresh_cursor_image(image_rect, ui.ctx().pixels_per_point());
 		let Some(image) = self.cursor_image.clone() else {
 			return;
 		};
@@ -5936,10 +5981,10 @@ mod tests {
 		// 服务端恢复显示：隐藏解除、位图重建
 		view.upload_cursor(3, Some(&sprite));
 		assert!(!view.cursor_hidden);
-		view.refresh_cursor_image(egui::Rect::from_min_size(
-			egui::pos2(0.0, 0.0),
-			egui::vec2(64.0, 64.0),
-		));
+		view.refresh_cursor_image(
+			egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(64.0, 64.0)),
+			1.0,
+		);
 		assert!(view.cursor_image.is_some());
 	}
 
@@ -5966,18 +6011,20 @@ mod tests {
 		};
 		view.upload_cursor(1, Some(&sprite));
 		view.frame_size = [16, 12];
-		view.refresh_cursor_image(egui::Rect::from_min_size(
-			egui::pos2(0.0, 0.0),
-			egui::vec2(16.0, 12.0),
-		));
+		view.refresh_cursor_image(
+			egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 12.0)),
+			1.0,
+		);
 		let image = view.cursor_image.expect("应注册系统光标位图");
 		assert_eq!(image.size, [16, 12]);
 		assert_eq!(image.hotspot, [15, 11], "越界热点应夹到尺寸内");
 		assert_eq!(image.rgba.as_ref(), sprite.pixels.as_slice());
 	}
 
-	/// 自动 DPI（远端 200%）下光标位图必须按「远端像素 → 逻辑点」缩小，
-	/// 否则系统光标会大出一倍；同一序号与比例下应复用缓存。
+	/// 自动 DPI（远端 200%、Retina ppp=2）下光标位图按显示比例缩放：
+	/// macOS 的 winit 按逻辑点摆位 → 0.5（32→16）；Windows 的 winit 按物理
+	/// 像素建位图 → 再乘 ppp → 1.0（32→32），否则 Windows 上会只有一半大。
+	/// 同一序号与比例下应复用缓存。
 	#[test]
 	fn cursor_image_is_scaled_to_displayed_frame_size() {
 		let mut params = ConnectionParams::new("127.0.0.1", "daisy", "x");
@@ -5990,7 +6037,7 @@ mod tests {
 			None,
 			2.0,
 		);
-		// 远端 2560×1600（200% DPI）铺进 1280×800 逻辑点
+		// 远端 2560×1600（200% DPI）铺进 1280×800 逻辑点（ppp=2.0）
 		view.frame_size = [2560, 1600];
 		let sprite = daisy_rdp::CursorSprite {
 			width: 32,
@@ -6001,26 +6048,65 @@ mod tests {
 		};
 		view.upload_cursor(1, Some(&sprite));
 		let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
-		view.refresh_cursor_image(rect);
+		view.refresh_cursor_image(rect, 2.0);
 		let image = view.cursor_image.clone().expect("应生成缩放后的系统光标");
-		assert_eq!(image.size, [16, 16], "远端 32px 光标应缩成 16 逻辑点");
-		assert_eq!(image.hotspot, [5, 3], "热点应随比例缩放");
-		assert_eq!(image.rgba.len(), 16 * 16 * 4);
+		let expected: u16 = if cfg!(target_os = "windows") { 32 } else { 16 };
+		assert_eq!(
+			image.size,
+			[expected, expected],
+			"windows 按物理像素（32→32），其余按逻辑点（32→16）"
+		);
+		let expected_hot = [10 * expected / 32, 6 * expected / 32];
+		assert_eq!(image.hotspot, expected_hot, "热点应随比例缩放");
+		assert_eq!(
+			image.rgba.len(),
+			usize::from(expected) * usize::from(expected) * 4
+		);
 		assert!(image.rgba.iter().all(|&byte| byte == 255));
 
 		// 同一光标、同一比例：复用同一份 Arc，不重采样也不重复上传系统光标
-		view.refresh_cursor_image(rect);
+		view.refresh_cursor_image(rect, 2.0);
 		assert!(std::sync::Arc::ptr_eq(
 			&image.rgba,
 			&view.cursor_image.as_ref().expect("光标仍在").rgba
 		));
 
 		// 窗口/缩放变化后必须按新比例重建
-		view.refresh_cursor_image(egui::Rect::from_min_size(
-			egui::pos2(0.0, 0.0),
-			egui::vec2(640.0, 400.0),
-		));
-		assert_eq!(view.cursor_image.expect("应重建光标").size, [8, 8]);
+		view.refresh_cursor_image(
+			egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 400.0)),
+			2.0,
+		);
+		assert_eq!(
+			view.cursor_image.expect("应重建光标").size,
+			[expected / 2, expected / 2]
+		);
+	}
+
+	/// Windows 的 winit 按**物理像素**建光标位图（`CreateIconIndirect`），
+	/// macOS 按逻辑点摆位（`NSImage::initWithSize`）——同一个 `pixels_per_point`
+	/// 下两种语义的换算差异必须在。
+	#[test]
+	fn cursor_scale_distinguishes_physical_and_logical_platforms() {
+		// Windows 语义（physical=true）：自动 DPI，远端 1:1 物理像素 → 1.0（不能砍半）
+		assert_eq!(
+			cursor_scale(1280.0, 800.0, [2560, 1600], 2.0, true),
+			[1.0, 1.0]
+		);
+		// Windows 语义：普通模式（远端 1280 铺满 1280 逻辑点 = 2560 物理像素）→ 2.0
+		assert_eq!(
+			cursor_scale(1280.0, 800.0, [1280, 800], 2.0, true),
+			[2.0, 2.0]
+		);
+		// macOS 语义（physical=false）：逻辑点
+		assert_eq!(
+			cursor_scale(1280.0, 800.0, [2560, 1600], 2.0, false),
+			[0.5, 0.5]
+		);
+		// ppp 非法按 1.0 兜底
+		assert_eq!(
+			cursor_scale(1280.0, 800.0, [2560, 1600], f32::NAN, true),
+			[0.5, 0.5]
+		);
 	}
 
 	/// 指针在画面上时安装系统自定义光标；移出画面后必须清掉。
