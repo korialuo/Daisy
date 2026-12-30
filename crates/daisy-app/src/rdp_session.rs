@@ -86,6 +86,11 @@ enum Command {
 		/// 搞坏**——真机对照实测，重报后它变成反复索要描述表、一次不问
 		/// 大小，文件永远不落盘；只注入 Ctrl+V 则正常。
 		announce: bool,
+		/// 是否要带 Shift 注入（Ctrl+Shift+V 粘贴纯文本）。
+		///
+		/// egui-winit 把 Ctrl+Shift+V 也简化成普通 Paste 事件，Shift 丢了；
+		/// 界面从修饰键里把它找回来传进这条命令。
+		shift: bool,
 	},
 	/// 请求远端切桌面分辨率（S8-64，经 disp 通道）。
 	///
@@ -148,45 +153,48 @@ const KEY_GAP_MS: u32 = 30;
 /// 自我验证：等服务端广播回来的上限。实测往返只要几毫秒。
 const VERIFY_TIMEOUT_MS: u32 = 2000;
 
-/// Ctrl+V 的按键序列（会话线程内直接注入）。
-fn paste_keys() -> [InputEvent; 4] {
-	[
-		InputEvent::Key {
-			key: daisy_rdp::Key::ControlLeft,
-			down: true,
-			repeat: false,
-		},
-		InputEvent::Key {
-			key: daisy_rdp::Key::V,
-			down: true,
-			repeat: false,
-		},
-		InputEvent::Key {
-			key: daisy_rdp::Key::V,
-			down: false,
-			repeat: false,
-		},
-		InputEvent::Key {
-			key: daisy_rdp::Key::ControlLeft,
-			down: false,
-			repeat: false,
-		},
-	]
+/// 粘贴组合键的按键序列（会话线程内直接注入）。
+///
+/// `shift` 为真时注入 Ctrl+Shift+V（「粘贴为纯文本」），否则 Ctrl+V。
+fn paste_keys(shift: bool) -> Vec<InputEvent> {
+	let key = |key: daisy_rdp::Key, down: bool| InputEvent::Key {
+		key,
+		down,
+		repeat: false,
+	};
+	let mut keys = vec![key(daisy_rdp::Key::ControlLeft, true)];
+	if shift {
+		keys.push(key(daisy_rdp::Key::ShiftLeft, true));
+	}
+	keys.push(key(daisy_rdp::Key::V, true));
+	keys.push(key(daisy_rdp::Key::V, false));
+	if shift {
+		keys.push(key(daisy_rdp::Key::ShiftLeft, false));
+	}
+	keys.push(key(daisy_rdp::Key::ControlLeft, false));
+	keys
 }
 
-/// 注入完 Ctrl+V 之后，如果**物理** Ctrl 还按着，补一次按下。
+/// 注入完粘贴组合键之后，把物理上还按着的修饰键补一次按下。
 ///
-/// 注入序列的最后一步是 `Ctrl↑`，它会让远端认为 Ctrl 已抬起；
-/// 但用户是按着 Ctrl 敲的 V，物理上仍按着。不补这一步，接着按 Z
-/// 远端收到的就是裸 `z`，而不是 `Ctrl+Z`——按着修饰键的下一个动作直接失效。
+/// 注入序列的最后一步是 `Ctrl↑`（带 Shift 时还有 `Shift↑`），它会让远端
+/// 认为修饰键已抬起；但用户是按着修饰键敲的 V，物理上仍按着。不补这一步，
+/// 接着按 Z 远端收到的就是裸 `z`，而不是 `Ctrl+Z`——按着修饰键的下一个
+/// 动作直接失效。
 ///
-/// 补发之后，等用户真的松手，物理 `Ctrl↑` 到来，远端状态自然配对。
-fn restore_ctrl_after_paste(held: Option<daisy_rdp::Key>) -> Option<InputEvent> {
-	held.map(|key| InputEvent::Key {
-		key,
-		down: true,
-		repeat: false,
-	})
+/// 补发之后，等用户真的松手，物理 `Ctrl↑`/`Shift↑` 到来，远端状态自然配对。
+fn restore_modifiers_after_paste(
+	ctrl: Option<daisy_rdp::Key>,
+	shift: Option<daisy_rdp::Key>,
+) -> Vec<InputEvent> {
+	ctrl.into_iter()
+		.chain(shift)
+		.map(|key| InputEvent::Key {
+			key,
+			down: true,
+			repeat: false,
+		})
+		.collect()
 }
 
 /// RDP 线程回报的状态事件。帧不走这里，见模块文档。
@@ -620,10 +628,11 @@ impl RdpSession {
 	/// 完整的一次「粘贴」：送文本 + 让远端执行 Ctrl+V。
 	///
 	/// 走同一条命令是为了保证顺序——见 [`Command::Paste`]。
-	pub fn paste(&self, text: String) {
+	pub fn paste(&self, text: String, shift: bool) {
 		if !self.dispatch(Command::Paste {
 			content: PasteContent::Text(text),
 			announce: true,
+			shift,
 		}) {
 			tracing::debug!("RDP 会话线程已退出，粘贴被丢弃");
 		}
@@ -632,10 +641,11 @@ impl RdpSession {
 	/// 把一组本地文件送进远端剪贴板并补发 Ctrl+V（S10）。
 	///
 	/// 用户在 Daisy 窗口里按 Cmd+V 时走这条——**文件不能当文本处理**。
-	pub fn paste_files(&self, files: Vec<daisy_rdp::LocalFile>, announce: bool) {
+	pub fn paste_files(&self, files: Vec<daisy_rdp::LocalFile>, announce: bool, shift: bool) {
 		if !self.dispatch(Command::Paste {
 			content: PasteContent::Files(files),
 			announce,
+			shift,
 		}) {
 			tracing::debug!("RDP 会话线程已退出，文件粘贴被丢弃");
 		}
@@ -839,6 +849,8 @@ fn run(
 	// 只在这一层维护是安全的：转发和注入都在同一个线程里按队列顺序执行，
 	// 谁先谁后是确定的，不存在跨线程竞态。
 	let mut physical_ctrl: Option<daisy_rdp::Key> = None;
+	// **物理** Shift 是否还按着（注入的 Shift 不计入），同样用于粘贴后恢复。
+	let mut physical_shift: Option<daisy_rdp::Key> = None;
 	loop {
 		// 先批量消费 UI 指令，再泵事件——输入攒在队列里等到下一轮才发，
 		// 拖动鼠标时会明显发涩
@@ -849,7 +861,12 @@ fn run(
 					should_stop = true;
 					break;
 				},
-				Ok(Command::Paste { content, announce }) => {
+				Ok(Command::Paste {
+					content,
+					announce,
+					shift,
+				}) => {
+					let combo = if shift { "Ctrl+Shift+V" } else { "Ctrl+V" };
 					// 日志里用来描述「推了什么」：文本给字数，文件给个数。
 					let pushed = match &content {
 						PasteContent::Text(text) => format!("{} 字", text.chars().count()),
@@ -921,7 +938,9 @@ fn run(
 					// 按下几十毫秒。这里每步之间 pump 一次（pump 会走完整的
 					// 发送路径，把按键真正刷出去）。
 					let started = std::time::Instant::now();
-					for (index, event) in paste_keys().into_iter().enumerate() {
+					let keys = paste_keys(shift);
+					let last = keys.len() - 1;
+					for (index, event) in keys.into_iter().enumerate() {
 						let label = match &event {
 							InputEvent::Key { key, down, .. } => {
 								format!("{key:?}{}", if *down { "↓" } else { "↑" })
@@ -940,7 +959,7 @@ fn run(
 								started.elapsed()
 							);
 						}
-						if index < 3 {
+						if index < last {
 							// **必须 pump，不能只 sleep**：`send_input` 是同步
 							// 写通道，但按键要等事件循环泵一次才真正上线。
 							// 这里原先是 `input_gap`（纯 sleep），注释写着
@@ -954,20 +973,20 @@ fn run(
 						}
 					}
 					tracing::info!(
-						"[剪贴板] Ctrl+V 注入完毕，总耗时 {:?}（预期 ≥{}ms）",
+						"[剪贴板] {combo} 注入完毕，总耗时 {:?}（预期 ≥{}ms）",
 						started.elapsed(),
-						KEY_GAP_MS * 3
+						KEY_GAP_MS * u32::try_from(last).unwrap_or(3)
 					);
 
 					// **恢复物理修饰键**：注入序列末尾的 Ctrl↑ 把远端 Ctrl
 					// 抬起了，可用户手里还按着（他是按着 Ctrl 敲的 V）。
 					// 不补这一下，紧接着的 Ctrl+Z 会变成裸 z。
-					if let Some(event) = restore_ctrl_after_paste(physical_ctrl) {
+					for event in restore_modifiers_after_paste(physical_ctrl, physical_shift) {
 						if let Err(error) = client.send_input(event) {
-							tracing::warn!("[剪贴板] 恢复物理 Ctrl 失败：{error}");
+							tracing::warn!("[剪贴板] 恢复物理修饰键失败：{error}");
 						} else {
 							tracing::info!(
-								"[剪贴板] 物理 {physical_ctrl:?} 仍按着，已补发按下以恢复远端修饰键状态"
+								"[剪贴板] 物理修饰键仍按着（Ctrl {physical_ctrl:?} / Shift {physical_shift:?}），已补发按下以恢复远端修饰键状态"
 							);
 						}
 					}
@@ -1008,16 +1027,24 @@ fn run(
 					}
 				},
 				Ok(Command::Input(event)) => {
-					// 记住物理 Ctrl 的真实状态：粘贴后要靠它把远端修饰键恢复。
-					if let InputEvent::Key { key, down, .. } = &event
-						&& matches!(
-							key,
-							daisy_rdp::Key::ControlLeft | daisy_rdp::Key::ControlRight
-						) {
-						if *down {
-							physical_ctrl = Some(*key);
-						} else if physical_ctrl == Some(*key) {
-							physical_ctrl = None;
+					// 记住物理修饰键的真实状态：粘贴后要靠它把远端修饰键恢复。
+					if let InputEvent::Key { key, down, .. } = &event {
+						match key {
+							daisy_rdp::Key::ControlLeft | daisy_rdp::Key::ControlRight => {
+								if *down {
+									physical_ctrl = Some(*key);
+								} else if physical_ctrl == Some(*key) {
+									physical_ctrl = None;
+								}
+							},
+							daisy_rdp::Key::ShiftLeft | daisy_rdp::Key::ShiftRight => {
+								if *down {
+									physical_shift = Some(*key);
+								} else if physical_shift == Some(*key) {
+									physical_shift = None;
+								}
+							},
+							_ => {},
 						}
 					}
 					// 输入失败不结束会话：远端正好在断时 pump 会给出更准确的
@@ -1199,24 +1226,81 @@ mod tests {
 	/// 紧接着按 Z 变成裸 `z`。
 	#[test]
 	fn paste_restores_ctrl_that_is_still_held() {
-		let event = restore_ctrl_after_paste(Some(daisy_rdp::Key::ControlLeft))
-			.expect("物理 Ctrl 还按着时必须补发");
-		match event {
-			InputEvent::Key { key, down, repeat } => {
-				assert_eq!(key, daisy_rdp::Key::ControlLeft);
-				assert!(down, "补发的是「按下」，让远端回到真实状态");
+		use daisy_rdp::Key;
+		let ctrl = restore_modifiers_after_paste(Some(Key::ControlLeft), None);
+		match ctrl.as_slice() {
+			[InputEvent::Key { key, down, repeat }] => {
+				assert_eq!(*key, Key::ControlLeft);
+				assert!(*down, "补发的是「按下」，让远端回到真实状态");
 				assert!(!repeat);
 			},
-			other => panic!("补发必须是按键事件，实际是 {other:?}"),
+			other => panic!("补发必须是单个按键事件，实际是 {other:?}"),
 		}
 
 		// 右键 Ctrl 同样要恢复（外接键盘右手按 Ctrl 的场景）
-		assert!(restore_ctrl_after_paste(Some(daisy_rdp::Key::ControlRight)).is_some());
+		assert_eq!(
+			restore_modifiers_after_paste(Some(Key::ControlRight), None).len(),
+			1
+		);
 
 		// 没按着（Cmd+V、或已经松手）就不能补，否则远端会卡住 Ctrl
 		assert!(
-			restore_ctrl_after_paste(None).is_none(),
+			restore_modifiers_after_paste(None, None).is_empty(),
 			"没按着 Ctrl 却补发按下，远端 Ctrl 会永远保持按下"
+		);
+
+		// Ctrl+Shift+V 之后两个修饰键都要恢复
+		let both = restore_modifiers_after_paste(Some(Key::ControlLeft), Some(Key::ShiftLeft));
+		assert_eq!(both.len(), 2, "Ctrl 与 Shift 都应恢复");
+		// 只按着 Shift 时也要恢复 Shift
+		let shift_only = restore_modifiers_after_paste(None, Some(Key::ShiftRight));
+		assert_eq!(shift_only.len(), 1);
+		assert!(matches!(
+			shift_only[0],
+			InputEvent::Key {
+				key: Key::ShiftRight,
+				down: true,
+				..
+			}
+		));
+	}
+
+	#[test]
+	fn paste_keys_include_shift_only_when_asked() {
+		let plain: Vec<_> = paste_keys(false)
+			.into_iter()
+			.map(|event| match event {
+				InputEvent::Key { key, down, .. } => (key, down),
+				other => panic!("粘贴序列里只能是按键事件，实际是 {other:?}"),
+			})
+			.collect();
+		assert_eq!(
+			plain,
+			vec![
+				(daisy_rdp::Key::ControlLeft, true),
+				(daisy_rdp::Key::V, true),
+				(daisy_rdp::Key::V, false),
+				(daisy_rdp::Key::ControlLeft, false),
+			]
+		);
+
+		let shifted: Vec<_> = paste_keys(true)
+			.into_iter()
+			.map(|event| match event {
+				InputEvent::Key { key, down, .. } => (key, down),
+				other => panic!("粘贴序列里只能是按键事件，实际是 {other:?}"),
+			})
+			.collect();
+		assert_eq!(
+			shifted,
+			vec![
+				(daisy_rdp::Key::ControlLeft, true),
+				(daisy_rdp::Key::ShiftLeft, true),
+				(daisy_rdp::Key::V, true),
+				(daisy_rdp::Key::V, false),
+				(daisy_rdp::Key::ShiftLeft, false),
+				(daisy_rdp::Key::ControlLeft, false),
+			]
 		);
 	}
 

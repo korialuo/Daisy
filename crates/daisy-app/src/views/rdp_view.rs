@@ -2816,7 +2816,8 @@ impl RdpView {
 		}
 	}
 
-	/// 把本地剪贴板内容推给远端，并注入 Ctrl+V。
+	/// 把本地剪贴板内容推给远端，并注入 Ctrl+V（`shift=true` 时注入
+	/// Ctrl+Shift+V——用于「粘贴为纯文本」/ 终端粘贴）。
 	///
 	/// **文件优先，且不能退化成文本。**
 	///
@@ -2830,7 +2831,7 @@ impl RdpView {
 	/// [输入] 兜底取到剪贴板 6 字
 	/// [剪贴板] 上报格式列表 3 种：0xd / 0x10 / 0x1   ← 文件列表被覆盖
 	/// ```
-	fn paste_clipboard_to_remote(&mut self) {
+	fn paste_clipboard_to_remote(&mut self, shift: bool) {
 		if let Some(files) = crate::pasteboard_files::clipboard_files()
 			&& !files.paths.is_empty()
 		{
@@ -2854,14 +2855,15 @@ impl RdpView {
 				);
 				// 记住这轮的序号：紧接着的轮询不该再上报一遍。
 				self.pushed_file_change_count = Some(files.change_count);
-				self.session.paste_files(local_files, !already_announced);
+				self.session
+					.paste_files(local_files, !already_announced, shift);
 				return;
 			}
 		}
 		match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
 			Ok(text) if !text.is_empty() => {
 				self.last_synced = text.clone();
-				self.session.paste(text);
+				self.session.paste(text, shift);
 			},
 			Ok(_) => tracing::info!("[剪贴板] 粘贴：剪贴板里既没有文件也没有文本"),
 			Err(error) => tracing::warn!("[剪贴板] 粘贴：读本地剪贴板失败：{error}"),
@@ -2884,6 +2886,24 @@ impl RdpView {
 		self.session.send_input(key(letter, false));
 		self.session.send_input(key(RdpKey::ControlLeft, false));
 		tracing::debug!("剪贴板：已补发 Ctrl+{} 到远端", if cut { "X" } else { "C" });
+	}
+
+	/// 把某个键作为「一次点按」补发给远端（按下 + 抬起）。
+	///
+	/// 修饰键沿用远端物理按着的状态：用于被 egui-winit 吞成剪贴板事件的
+	/// `Ctrl/⌘+Shift+C/X` 这类组合——物理 Ctrl/Shift 已由普通转发按住，
+	/// 这里只需补主键。
+	fn forward_key_tap(&mut self, key: RdpKey) {
+		self.session.send_input(InputEvent::Key {
+			key,
+			down: true,
+			repeat: false,
+		});
+		self.session.send_input(InputEvent::Key {
+			key,
+			down: false,
+			repeat: false,
+		});
 	}
 
 	/// 记一条要显示给用户的提示（S8-63）。
@@ -3092,7 +3112,7 @@ impl RdpView {
 		}
 		self.smoke_paste_at = None;
 		tracing::info!("[冒烟] 模拟用户在 Daisy 窗口按 Cmd+V");
-		self.paste_clipboard_to_remote();
+		self.paste_clipboard_to_remote(false);
 	}
 
 	/// 无人值守验证：按 [`SMOKE_RESOLUTION_ENV`] 自动改一次分辨率。
@@ -3649,11 +3669,20 @@ impl RdpView {
 				tracing::info!("[输入] 兜底捕获 Cmd/Ctrl+V");
 				// 同样走「文件优先」：这里原来只读文本，
 				// 直接把远端的文件格式列表覆盖成文本了。
-				self.paste_clipboard_to_remote();
+				// 带 Shift 时（Ctrl+Shift+V）保留 Shift，注入 Ctrl+Shift+V。
+				self.paste_clipboard_to_remote(is_shift_clipboard_shortcut(modifiers));
 			}
 		}
 
+		let mut live_modifiers = ui.ctx().input(|input| input.modifiers);
 		for event in ui.ctx().input(|input| input.events.clone()) {
+			// 剪贴板事件（Copy/Cut/Paste）不携带修饰键快照，只能看它**之前**
+			// 最后一个 ModifiersChanged；不能直接读帧末的 `input.modifiers`——
+			// 用户快速松手时，同一批事件里可能先按下后松开，帧末已经归零。
+			if let egui::Event::ModifiersChanged(modifiers) = &event {
+				live_modifiers = *modifiers;
+				continue;
+			}
 			// **任何键盘事件都记一条**——判定「按键有没有到 egui」。
 			// 前面十三轮我一直在查下游，却从没确认过最上游这一步。
 			//
@@ -3663,20 +3692,49 @@ impl RdpView {
 				tracing::debug!("[输入] 收到按键 {key:?} pressed={pressed}");
 			}
 			match event {
+				egui::Event::ModifiersChanged(_) => {},
 				egui::Event::Paste(text) => {
+					// 带 Shift 的粘贴（Ctrl+Shift+V）保留 Shift：交给下方按原组合
+					// 处理（仍会先同步剪贴板内容，只是注入 Ctrl+Shift+V）。
+					if is_shift_clipboard_shortcut(live_modifiers) {
+						tracing::debug!("[输入] 收到 Shift 组合的 Paste：保留 Shift 交给下方");
+						continue;
+					}
 					tracing::info!("[输入] 收到 Event::Paste（{} 字）", text.chars().count());
 					// **不直接用事件里的文本**：剪贴板里是文件时 winit 只给
 					// 文件名那一小段文本，照它上报会把远端的文件格式列表
 					// 覆盖掉。统一走「文件优先」的判定。
-					self.paste_clipboard_to_remote();
+					self.paste_clipboard_to_remote(false);
 				},
 				egui::Event::Copy => {
+					// Ctrl/⌘+Shift+C：egui-winit 只看主修饰键，也把它吞成了
+					// Copy；照常规注入 Ctrl+C 会丢掉 Shift（终端/IDE 里
+					// Ctrl+Shift+C 是复制，Ctrl+C 却是中断）。保留 Shift 按原组合转发。
+					if is_shift_clipboard_shortcut(live_modifiers) {
+						tracing::debug!("[输入] 收到 Shift 组合的 Copy：保留 Shift 交给下方");
+						continue;
+					}
 					tracing::info!("[输入] 收到 Event::Copy");
 					self.user_tried_remote_copy = true;
 					self.copy_attempt_at = Some(std::time::Instant::now());
 					self.send_copy_to_remote(false);
 				},
 				egui::Event::Cut => {
+					// Windows 上 Shift+Delete 会被 egui-winit 也当成「剪切」事件
+					// （`is_cut_command` 认 `shift + Key::Delete`），它要的是
+					// 「永久删除 / 前向删除」，不是剪切。这里放行给下面的焦点
+					// 门控，由第二趟按原始 Delete 键转发（见下面 `Event::Cut if ...`）。
+					if is_shift_delete_cut(live_modifiers, cfg!(target_os = "windows")) {
+						tracing::debug!(
+							"[输入] 收到 Shift+Delete 的 Cut：按原始组合转发，不当剪切"
+						);
+						continue;
+					}
+					// Ctrl/⌘+Shift+X：同 Copy，保留 Shift 按原组合转发，不注入 Ctrl+X。
+					if is_shift_clipboard_shortcut(live_modifiers) {
+						tracing::debug!("[输入] 收到 Shift 组合的 Cut：保留 Shift 交给下方");
+						continue;
+					}
 					tracing::info!("[输入] 收到 Event::Cut");
 					self.user_tried_remote_copy = true;
 					self.copy_attempt_at = Some(std::time::Instant::now());
@@ -3748,7 +3806,12 @@ impl RdpView {
 		// 每帧都会调用，用 debug 免得刷屏；
 		// 真正有情况的是下面 Paste / Copy 分支里的 info。
 		tracing::debug!("[输入] 本帧 {} 个 egui 事件", events.len());
+		let mut live_modifiers = ui.ctx().input(|input| input.modifiers);
 		for event in events {
+			if let egui::Event::ModifiersChanged(modifiers) = &event {
+				live_modifiers = *modifiers;
+				continue;
+			}
 			// **任何键盘事件都记一条**——用来判定「按键有没有到 egui」。
 			// 同上一趟，压在 DEBUG（每键一条，INFO 会刷屏）。
 			if let egui::Event::Key { key, pressed, .. } = &event {
@@ -3764,6 +3827,36 @@ impl RdpView {
 				// 这与 Windows 自带 mstsc 的行为一致：它也在连接前问一次
 				// 要不要映射剪贴板，勾了之后 Cmd/Ctrl+V 才是"直连两端"的。
 				// 剪贴板三者已在上面处理过（不受焦点门控约束）
+				egui::Event::Cut
+					if is_shift_delete_cut(live_modifiers, cfg!(target_os = "windows")) =>
+				{
+					// Shift+Delete：egui-winit 把 Delete 的**按下**事件吞成了
+					// `Event::Cut`（`Delete` 抬起仍会作为 `Key` 事件到达，照常
+					// 转发）。这里补发 Delete 按下，远端看到的就是真正的
+					// Shift+Delete——资源管理器=永久删除、编辑器=前向删除。
+					tracing::info!("[输入] Shift+Delete → 补发 Delete 按下（不注入 Ctrl+X）");
+					self.session.send_input(InputEvent::Key {
+						key: RdpKey::Delete,
+						down: true,
+						repeat: false,
+					});
+				},
+				// 带 Shift 的剪贴板事件（Ctrl/⌘+Shift+C/X/V）：egui-winit 也把它们
+				// 吞成了 Copy/Cut/Paste 事件，这里按原组合处理：
+				// - C/X：物理 Ctrl/Shift 已由普通转发按住，补主键点按即可；
+				// - V：仍先同步剪贴板内容，只把注入的键换成 Ctrl+Shift+V。
+				egui::Event::Copy if is_shift_clipboard_shortcut(live_modifiers) => {
+					tracing::info!("[输入] Ctrl/Cmd+Shift+C → 按原始组合转发");
+					self.forward_key_tap(RdpKey::C);
+				},
+				egui::Event::Cut if is_shift_clipboard_shortcut(live_modifiers) => {
+					tracing::info!("[输入] Ctrl/Cmd+Shift+X → 按原始组合转发");
+					self.forward_key_tap(RdpKey::X);
+				},
+				egui::Event::Paste(_) if is_shift_clipboard_shortcut(live_modifiers) => {
+					tracing::info!("[输入] Ctrl/Cmd+Shift+V → 同步剪贴板并保留 Shift 粘贴");
+					self.paste_clipboard_to_remote(true);
+				},
 				egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => {},
 				egui::Event::Key {
 					key,
@@ -4338,6 +4431,32 @@ fn is_paste_shortcut(
 	key == egui::Key::V || physical_key == Some(egui::Key::V)
 }
 
+/// 这个修饰键状态下的 `Event::Cut` 是不是 Windows 的 `Shift+Delete` 产生的。
+///
+/// egui-winit 在 Windows 上把 `Shift+Delete` 也当作剪切的等价键
+/// （`is_cut_command`: `modifiers.shift && Key::Delete`），产出的
+/// `Event::Cut` 不带键位信息，真正的 `Delete` 按下事件被吞掉。
+/// 判据：Windows 且 Shift 按着、Ctrl/Command 没按——`Ctrl+X` 时 ctrl 与
+/// command 都为 true（Windows 上 command 就是 ctrl），Shift+Ctrl+X 也是。
+fn is_shift_delete_cut(modifiers: egui::Modifiers, on_windows: bool) -> bool {
+	on_windows && modifiers.shift && !modifiers.ctrl && !modifiers.command
+}
+
+/// 剪贴板事件（Copy / Cut / Paste）是否是带 Shift 的组合
+/// （`Ctrl+Shift+C/X/V`、`⌘+Shift+C/X/V`）。
+///
+/// egui-winit 判定复制/剪切/粘贴快捷键只看主修饰键（Ctrl/Command），不看
+/// Shift——于是 **Ctrl+Shift+V（粘贴为纯文本）**、终端/IDE 的
+/// **Ctrl+Shift+C/X** 也被吞成 `Event::Copy/Cut/Paste`。若按常规注入
+/// plain Ctrl+C/X/V，Shift 就丢了（远端收到 Ctrl+V 而不是 Ctrl+Shift+V）。
+/// 这类组合必须保留原始修饰键，走原样转发/注入。
+///
+/// 注意 `Shift+Insert`（Windows 的粘贴等价键）：`shift` 按着但
+/// ctrl/command 未按，不算「带 Shift 的 Ctrl 组合」，仍走普通粘贴流程。
+fn is_shift_clipboard_shortcut(modifiers: egui::Modifiers) -> bool {
+	modifiers.shift && (modifiers.ctrl || modifiers.command)
+}
+
 /// 这一下按键要不要作为普通按键转发给远端。
 ///
 /// 用事件自带的 `modifiers`（不是本帧全局状态）：用户松手很快时，
@@ -4512,6 +4631,12 @@ fn rdp_key(key: egui::Key) -> Option<RdpKey> {
 ///
 /// 非 macOS 不动 Super 的语义：那是 Win 键，远端要用它打开开始菜单。
 fn rdp_key_for_forwarding(key: egui::Key) -> Option<RdpKey> {
+	// 数字键盘的 `+`：egui-winit 把它映射成 `Key::Plus`，而主键盘的 `+` 是
+	// `Shift+Equals`（physical_key 为 Equals）。走到这里的 `Plus` 就是小键盘
+	// 加号，必须发小键盘扫描码，否则会被当成主键盘 `=` 打出 `=`。
+	if key == egui::Key::Plus {
+		return Some(RdpKey::NumpadAdd);
+	}
 	let rdp = rdp_key(key)?;
 	#[cfg(target_os = "macos")]
 	{
@@ -5182,6 +5307,53 @@ mod tests {
 		assert!(
 			!should_forward_key(cmd, egui::Key::X, Some(egui::Key::X)),
 			"Cmd+X 由剪切路径处理"
+		);
+	}
+
+	/// Windows 的 Shift+Delete 不是剪贴板「剪切」，不能走注入 Ctrl+X 那条路。
+	///
+	/// 真机反馈：Windows 客户端上按 Shift+Delete，远端触发的是剪切/复制
+	/// （剪贴板同步）而不是永久删除——根因是 egui-winit 把 Shift+Delete
+	/// 转成了 `Event::Cut`。
+	#[test]
+	fn windows_shift_delete_is_not_a_clipboard_cut() {
+		let shift = egui::Modifiers {
+			shift: true,
+			..Default::default()
+		};
+		assert!(
+			is_shift_delete_cut(shift, true),
+			"Windows 上 Shift+Delete 应识别为原始删除"
+		);
+		assert!(
+			!is_shift_delete_cut(shift, false),
+			"非 Windows 不做 Shift+Delete 识别"
+		);
+		let shift_alt = egui::Modifiers {
+			shift: true,
+			alt: true,
+			..Default::default()
+		};
+		assert!(
+			is_shift_delete_cut(shift_alt, true),
+			"Shift+Alt+Delete 里的 Shift+Delete 同样是原始删除"
+		);
+		// Windows 上 Ctrl 同时置 ctrl 与 command
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			..Default::default()
+		};
+		assert!(!is_shift_delete_cut(ctrl, true), "Ctrl+X 仍是剪切");
+		let ctrl_shift = egui::Modifiers {
+			shift: true,
+			ctrl: true,
+			command: true,
+			..Default::default()
+		};
+		assert!(
+			!is_shift_delete_cut(ctrl_shift, true),
+			"Ctrl+Shift+X 仍是剪切"
 		);
 	}
 

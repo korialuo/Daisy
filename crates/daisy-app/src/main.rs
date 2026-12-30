@@ -638,6 +638,22 @@ fn configure_style(ctx: &egui::Context) {
 		]
 		.into();
 	});
+
+	// egui 默认把 Ctrl/Cmd + `+`/`=`/`-`/`0` 当成整个界面的缩放快捷键，
+	// 但这些组合（尤其 Ctrl+0 重置缩放、Ctrl+- 缩小）在远端编辑器、浏览器
+	// 和终端里是常用快捷键。不关掉的话，按一次会把 Daisy 自己的界面也缩放
+	// 一档——Daisy 的界面缩放已有独立的设置项。关闭后这些按键只转发给远端
+	// （或当前视图），不再被 egui 消费。
+	//
+	// egui 默认还把 Ctrl/Cmd+Q 当退出快捷键。macOS 上 Cmd+Q 是系统级退出
+	// 约定，保留；Windows/Linux 上 Ctrl+Q 不是，却会与终端（XON 流控）和
+	// 远端应用冲突，且会直接关掉 Daisy，因此只在非 macOS 上清掉。
+	ctx.options_mut(|options| {
+		options.zoom_with_keyboard = false;
+		if !cfg!(target_os = "macos") {
+			options.quit_shortcuts.clear();
+		}
+	});
 }
 
 /// 主应用状态。
@@ -3110,6 +3126,35 @@ fn rdp_proxy_from_endpoint(endpoint: &ProxyEndpoint) -> daisy_rdp::RdpProxy {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// egui 默认把 Ctrl/Cmd +/-/0 用来缩放界面、Ctrl/Cmd+Q 用来退出。
+	/// 这些组合在远端桌面和终端里都有含义，必须从 egui 手里拿回来。
+	#[test]
+	fn style_disables_egui_builtin_zoom_and_non_mac_quit_shortcuts() {
+		let ctx = egui::Context::default();
+		configure_style(&ctx);
+		ctx.options(|options| {
+			assert!(
+				!options.zoom_with_keyboard,
+				"Ctrl/Cmd +/-/0 不能同时缩放 Daisy 界面，应转发给远端"
+			);
+			if cfg!(target_os = "macos") {
+				assert!(
+					options
+						.quit_shortcuts
+						.iter()
+						.any(|shortcut| shortcut.logical_key == egui::Key::Q
+							&& shortcut.modifiers.command),
+					"macOS 保留 Cmd+Q 退出"
+				);
+			} else {
+				assert!(
+					options.quit_shortcuts.is_empty(),
+					"非 macOS 的 Ctrl+Q 会与终端/远端冲突，不能当退出键"
+				);
+			}
+		});
+	}
 
 	/// 守住「移个分组把密码清空」这个回归点。
 	///
