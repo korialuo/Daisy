@@ -1143,6 +1143,9 @@ impl DaisyApp {
 		// 已有标签页上，改小就当场把超出的旧行丢掉
 		self.sessions
 			.set_scrollback(self.config.terminal.scrollback_lines());
+		// RDP「组合键」菜单的自定义项来自配置，改完立刻同步给已打开的会话
+		self.sessions
+			.refresh_rdp_shortcuts(&self.config.rdp_shortcuts);
 		if remeasure {
 			self.appearance_pending = true;
 			ctx.request_repaint();
@@ -1693,6 +1696,9 @@ impl DaisyApp {
 				resolution,
 			} => self.save_host_resolution(host_id, resolution),
 			RdpAction::DpiChanged { host_id, dpi } => self.save_host_dpi(host_id, dpi),
+			RdpAction::ShortcutsChanged { shortcuts } => {
+				self.config.rdp_shortcuts = shortcuts;
+			},
 			RdpAction::Notice { text, is_error } => {
 				if is_error {
 					self.toast_error(&text);
@@ -1885,6 +1891,9 @@ impl DaisyApp {
 					expected_cert,
 					self.viewport_ppp,
 				);
+				// 新建视图默认没有自定义组合键，把当前配置下的菜单内容推给它
+				self.sessions
+					.refresh_rdp_shortcuts(&self.config.rdp_shortcuts);
 			},
 			ConnectionPlan::Jump {
 				jump,

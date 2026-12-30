@@ -413,6 +413,15 @@ impl SessionManager {
 		}
 	}
 
+	/// 把最新的自定义组合键列表推给已打开的 RDP 视图（配置加载/变更后调用）。
+	pub fn refresh_rdp_shortcuts(&mut self, shortcuts: &[daisy_core::config::RdpShortcut]) {
+		for tab in &mut self.tabs {
+			if let TabState::Live(TabContent::Rdp(view)) = &mut tab.state {
+				view.set_shortcuts(shortcuts.to_vec());
+			}
+		}
+	}
+
 	/// 开一个 SSH 标签页（先显示「连接中」，结果经 [`SessionManager::poll`] 回收）。
 	///
 	/// `slot` 为 `Some` 时**替换**那一格而不是新开：右键「连接」必须连回原位，

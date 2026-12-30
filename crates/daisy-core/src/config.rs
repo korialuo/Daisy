@@ -267,6 +267,20 @@ impl WindowConfig {
 	}
 }
 
+/// RDP 会话「组合键」菜单里的一条自定义组合键。
+///
+/// 菜单点击后由 Daisy 把组合键按扫描码发给当前连接的远端。
+/// 允许用户保存常用但键盘上不好按的组合（例如 `Ctrl+Alt+End`、
+/// `Ctrl+Shift+Esc`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpShortcut {
+	/// 菜单里显示的名字；留空时直接显示 [`Self::keys`]。
+	#[serde(default)]
+	pub name: String,
+	/// 组合键文本，用 `+` 连接键名，大小写不敏感，例如 `Ctrl+Alt+End`。
+	pub keys: String,
+}
+
 /// 应用配置。**不含任何凭据。**
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -285,6 +299,11 @@ pub struct AppConfig {
 	pub window: WindowConfig,
 	/// 左侧边栏宽度（逻辑点）。拖动侧栏边缘调整后保存，下次启动恢复。
 	pub sidebar_width: f32,
+	/// RDP 会话「组合键」菜单里的自定义组合键列表。
+	///
+	/// 全局保存而不是按主机保存：这是用户自己的操作习惯，换一台机器
+	/// 通常还是同一组组合键。
+	pub rdp_shortcuts: Vec<RdpShortcut>,
 }
 
 impl Default for AppConfig {
@@ -297,6 +316,7 @@ impl Default for AppConfig {
 			ui_scale: 1.0,
 			window: WindowConfig::default(),
 			sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+			rdp_shortcuts: Vec::new(),
 		}
 	}
 }
@@ -425,6 +445,15 @@ impl AppConfig {
 				"侧边栏宽度需为有限数，收到 {}",
 				self.sidebar_width
 			)));
+		}
+
+		for (index, shortcut) in self.rdp_shortcuts.iter().enumerate() {
+			if shortcut.keys.trim().is_empty() {
+				return Err(CoreError::InvalidConfig(format!(
+					"第 {} 条自定义组合键没有填写组合键",
+					index + 1
+				)));
+			}
 		}
 
 		Ok(())
@@ -607,6 +636,41 @@ mod tests {
 		assert_eq!(config.window, WindowConfig::default());
 		// 老配置文件里没有 sidebar_width：必须落到默认宽度，而不是 0
 		assert_eq!(config.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
+		// 老配置文件里没有自定义组合键：默认空列表
+		assert!(config.rdp_shortcuts.is_empty());
+	}
+
+	#[test]
+	fn rdp_shortcuts_round_trip_through_toml() {
+		let config = AppConfig {
+			rdp_shortcuts: vec![
+				RdpShortcut {
+					name: "终端全屏".to_string(),
+					keys: "Ctrl+Alt+End".to_string(),
+				},
+				RdpShortcut {
+					name: String::new(),
+					keys: "Ctrl+Shift+Esc".to_string(),
+				},
+			],
+			..AppConfig::default()
+		};
+		let raw = config.to_toml_string().expect("序列化失败");
+		assert!(raw.contains("[[rdp_shortcuts]]"), "应写出组合键段：{raw}");
+		let back = AppConfig::from_toml_str(&raw).expect("反序列化失败");
+		assert_eq!(back.rdp_shortcuts, config.rdp_shortcuts);
+	}
+
+	#[test]
+	fn empty_shortcut_keys_are_rejected() {
+		let config = AppConfig {
+			rdp_shortcuts: vec![RdpShortcut {
+				name: "空".to_string(),
+				keys: "   ".to_string(),
+			}],
+			..AppConfig::default()
+		};
+		assert!(config.validate().is_err(), "空组合键应被拒绝");
 	}
 
 	#[test]

@@ -104,6 +104,17 @@ enum Command {
 		/// 远端 DPI 缩放百分比（与建连 GCC 一致，默认 100）。
 		dpi_scale: u32,
 	},
+	/// 发送一组组合键（`Ctrl+Alt+Delete` 或「组合键」菜单里的自定义项）。
+	///
+	/// 与 [`Command::Paste`] 同理，必须走命令队列、在会话线程里按固定
+	/// 间隔逐条发送并 `pump`：连发会被远端当成同一批，修饰键可能丢，
+	/// 组合键就变成了裸键。
+	SendChord {
+		/// 日志里显示的入口名称，例如 `Ctrl+Alt+Delete`。
+		label: String,
+		/// 完整的按键事件序列（按下/抬起的顺序已经排好）。
+		events: Vec<InputEvent>,
+	},
 }
 
 /// 注入 Ctrl+V 之后，等服务端来取数——**客观判定正向是否落地**。
@@ -186,9 +197,11 @@ fn paste_keys(shift: bool) -> Vec<InputEvent> {
 fn restore_modifiers_after_paste(
 	ctrl: Option<daisy_rdp::Key>,
 	shift: Option<daisy_rdp::Key>,
+	alt: Option<daisy_rdp::Key>,
 ) -> Vec<InputEvent> {
 	ctrl.into_iter()
 		.chain(shift)
+		.chain(alt)
 		.map(|key| InputEvent::Key {
 			key,
 			down: true,
@@ -651,6 +664,19 @@ impl RdpSession {
 		}
 	}
 
+	/// 把一组组合键事件发给远端（`Ctrl+Alt+Delete` 或自定义组合键）。
+	///
+	/// 调用方负责按「修饰键按下 → 主键按下抬起 → 修饰键逆序抬起」排好
+	/// `events`；这里只负责按固定间隔注入，避免连发被远端合并。
+	pub fn send_chord(&self, label: impl Into<String>, events: Vec<InputEvent>) {
+		if !self.dispatch(Command::SendChord {
+			label: label.into(),
+			events,
+		}) {
+			tracing::debug!("RDP 会话线程已退出，组合键被丢弃");
+		}
+	}
+
 	/// 请求断开。线程收尾后 `Drop` 里 join。
 	pub fn disconnect(&self) {
 		let _ = self.dispatch(Command::Disconnect);
@@ -851,6 +877,8 @@ fn run(
 	let mut physical_ctrl: Option<daisy_rdp::Key> = None;
 	// **物理** Shift 是否还按着（注入的 Shift 不计入），同样用于粘贴后恢复。
 	let mut physical_shift: Option<daisy_rdp::Key> = None;
+	// **物理** Alt 是否还按着（注入的 Alt 不计入），组合键注入后恢复。
+	let mut physical_alt: Option<daisy_rdp::Key> = None;
 	loop {
 		// 先批量消费 UI 指令，再泵事件——输入攒在队列里等到下一轮才发，
 		// 拖动鼠标时会明显发涩
@@ -981,7 +1009,9 @@ fn run(
 					// **恢复物理修饰键**：注入序列末尾的 Ctrl↑ 把远端 Ctrl
 					// 抬起了，可用户手里还按着（他是按着 Ctrl 敲的 V）。
 					// 不补这一下，紧接着的 Ctrl+Z 会变成裸 z。
-					for event in restore_modifiers_after_paste(physical_ctrl, physical_shift) {
+					for event in
+						restore_modifiers_after_paste(physical_ctrl, physical_shift, physical_alt)
+					{
 						if let Err(error) = client.send_input(event) {
 							tracing::warn!("[剪贴板] 恢复物理修饰键失败：{error}");
 						} else {
@@ -1026,6 +1056,50 @@ fn run(
 						}
 					}
 				},
+				Ok(Command::SendChord { label, events }) => {
+					if events.is_empty() {
+						continue;
+					}
+					// 与粘贴注入同款节拍：每步之间 pump，既把按键真正刷上线，
+					// 又充当步间间隔，远端的修饰键状态才跟得上。
+					let started = std::time::Instant::now();
+					let last = events.len() - 1;
+					for (index, event) in events.into_iter().enumerate() {
+						let step = match &event {
+							InputEvent::Key { key, down, .. } => {
+								format!("{key:?}{}", if *down { "↓" } else { "↑" })
+							},
+							_ => "?".to_string(),
+						};
+						if let Err(error) = client.send_input(event) {
+							tracing::warn!(
+								"[组合键] 发送 {label} 第 {} 步（{step}）失败：{error}",
+								index + 1
+							);
+							break;
+						}
+						tracing::info!(
+							"[组合键] 发送 {label} 第 {} 步 {step}（+{:?}）",
+							index + 1,
+							started.elapsed()
+						);
+						if index < last
+							&& let Err(error) = client.pump(KEY_GAP_MS)
+						{
+							tracing::warn!("[组合键] {label} 注入中断（{error}）");
+							break;
+						}
+					}
+					// 恢复物理上仍按着的修饰键：注入序列末尾已经把它们抬起，
+					// 用户若还按着，不补会对不上远端状态。
+					for event in
+						restore_modifiers_after_paste(physical_ctrl, physical_shift, physical_alt)
+					{
+						if let Err(error) = client.send_input(event) {
+							tracing::warn!("[组合键] 恢复物理修饰键失败：{error}");
+						}
+					}
+				},
 				Ok(Command::Input(event)) => {
 					// 记住物理修饰键的真实状态：粘贴后要靠它把远端修饰键恢复。
 					if let InputEvent::Key { key, down, .. } = &event {
@@ -1042,6 +1116,13 @@ fn run(
 									physical_shift = Some(*key);
 								} else if physical_shift == Some(*key) {
 									physical_shift = None;
+								}
+							},
+							daisy_rdp::Key::AltLeft | daisy_rdp::Key::AltRight => {
+								if *down {
+									physical_alt = Some(*key);
+								} else if physical_alt == Some(*key) {
+									physical_alt = None;
 								}
 							},
 							_ => {},
@@ -1227,7 +1308,7 @@ mod tests {
 	#[test]
 	fn paste_restores_ctrl_that_is_still_held() {
 		use daisy_rdp::Key;
-		let ctrl = restore_modifiers_after_paste(Some(Key::ControlLeft), None);
+		let ctrl = restore_modifiers_after_paste(Some(Key::ControlLeft), None, None);
 		match ctrl.as_slice() {
 			[InputEvent::Key { key, down, repeat }] => {
 				assert_eq!(*key, Key::ControlLeft);
@@ -1239,26 +1320,39 @@ mod tests {
 
 		// 右键 Ctrl 同样要恢复（外接键盘右手按 Ctrl 的场景）
 		assert_eq!(
-			restore_modifiers_after_paste(Some(Key::ControlRight), None).len(),
+			restore_modifiers_after_paste(Some(Key::ControlRight), None, None).len(),
 			1
 		);
 
 		// 没按着（Cmd+V、或已经松手）就不能补，否则远端会卡住 Ctrl
 		assert!(
-			restore_modifiers_after_paste(None, None).is_empty(),
+			restore_modifiers_after_paste(None, None, None).is_empty(),
 			"没按着 Ctrl 却补发按下，远端 Ctrl 会永远保持按下"
 		);
 
 		// Ctrl+Shift+V 之后两个修饰键都要恢复
-		let both = restore_modifiers_after_paste(Some(Key::ControlLeft), Some(Key::ShiftLeft));
+		let both =
+			restore_modifiers_after_paste(Some(Key::ControlLeft), Some(Key::ShiftLeft), None);
 		assert_eq!(both.len(), 2, "Ctrl 与 Shift 都应恢复");
 		// 只按着 Shift 时也要恢复 Shift
-		let shift_only = restore_modifiers_after_paste(None, Some(Key::ShiftRight));
+		let shift_only = restore_modifiers_after_paste(None, Some(Key::ShiftRight), None);
 		assert_eq!(shift_only.len(), 1);
 		assert!(matches!(
 			shift_only[0],
 			InputEvent::Key {
 				key: Key::ShiftRight,
+				down: true,
+				..
+			}
+		));
+
+		// 组合键注入后 Alt 同样要恢复
+		let alt_only = restore_modifiers_after_paste(None, None, Some(Key::AltLeft));
+		assert_eq!(alt_only.len(), 1);
+		assert!(matches!(
+			alt_only[0],
+			InputEvent::Key {
+				key: Key::AltLeft,
 				down: true,
 				..
 			}

@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use daisy_core::config::RdpShortcut;
 use daisy_core::model::{MAX_SCALE_FACTOR, MIN_SCALE_FACTOR, ScaleMode, ScaleSettings};
 use daisy_rdp::{
 	ConnectionParams, FrameUpdate, InputEvent, Key as RdpKey, PointerButton as RdpPointerButton,
@@ -72,6 +73,13 @@ const NOTCHES_PER_WHEEL_PAGE: f32 = 3.0;
 
 /// 鼠标按键的槽位数（左 / 中 / 右）。
 const BUTTON_SLOTS: usize = 3;
+
+/// 「组合键」菜单的弹出宽度与最大高度。
+const SHORTCUT_MENU_WIDTH: f32 = 240.0;
+/// 「组合键」菜单下拉列表的最大高度。
+const SHORTCUT_MENU_HEIGHT: f32 = 320.0;
+/// 自定义组合键管理对话框里已有组合键列表的最大高度。
+const SHORTCUT_LIST_HEIGHT: f32 = 120.0;
 
 /// 四档缩放的按钮。顺序即工具栏上的排列顺序。
 const SCALE_MODES: [(ScaleMode, &str); 4] = [
@@ -836,6 +844,11 @@ pub enum RdpAction {
 		/// 是否是错误（错误用警告色）。
 		is_error: bool,
 	},
+	/// 用户增删了「组合键」菜单里的自定义组合键，需要写回配置。
+	ShortcutsChanged {
+		/// 新的自定义组合键列表。
+		shortcuts: Vec<RdpShortcut>,
+	},
 	/// 首次见到这台机器的证书，指纹需要记入库（S8-65）。
 	///
 	/// 视图不碰数据库（见 `rdp_session` 的说明），只把事实交给应用层。
@@ -1007,6 +1020,16 @@ pub struct RdpView {
 	expected_cert: Option<String>,
 	/// 待上报给应用层的动作。
 	pending: Option<RdpAction>,
+	/// 「组合键」菜单里的自定义组合键（来自应用配置，改动经应用层落盘）。
+	shortcuts: Vec<RdpShortcut>,
+	/// 自定义组合键管理对话框是否打开。
+	shortcuts_open: bool,
+	/// 新增自定义组合键表单：显示名称。
+	new_shortcut_name: String,
+	/// 新增自定义组合键表单：组合键文本。
+	new_shortcut_keys: String,
+	/// 新增自定义组合键校验失败时的提示。
+	shortcut_error: Option<String>,
 	/// 最近一次**已同步**的剪贴板文本（S8-63）。
 	///
 	/// 双向同步靠它防回环：远端推来的写进本地剪贴板后，本地轮询会又
@@ -1229,26 +1252,51 @@ fn parse_script(spec: &str) -> Result<Vec<Step>, String> {
 
 /// 键名（或单个字符）→ 按键。名字大小写不敏感。
 fn key_by_name(name: &str) -> Option<RdpKey> {
-	let name = name.trim().to_ascii_lowercase();
+	// 允许 `Page Up`、`Print Screen` 这类带空格的写法：比较前把空白去掉。
+	let name = name
+		.trim()
+		.to_ascii_lowercase()
+		.chars()
+		.filter(|c| !c.is_whitespace())
+		.collect::<String>();
+	if let Some(number) = name.strip_prefix('f')
+		&& let Ok(index) = number.parse::<usize>()
+		&& (1..=24).contains(&index)
+	{
+		return Some(FUNCTION_KEYS[index - 1]);
+	}
 	Some(match name.as_str() {
 		"win" | "super" => RdpKey::SuperLeft,
 		"ctrl" | "control" => RdpKey::ControlLeft,
 		"shift" => RdpKey::ShiftLeft,
 		"alt" => RdpKey::AltLeft,
 		"enter" | "return" => RdpKey::Enter,
+		"numpadenter" | "numenter" => RdpKey::NumpadEnter,
 		"tab" => RdpKey::Tab,
 		"esc" | "escape" => RdpKey::Escape,
 		"space" => RdpKey::Space,
 		"backspace" => RdpKey::Backspace,
 		"delete" | "del" => RdpKey::Delete,
-		"up" => RdpKey::ArrowUp,
-		"down" => RdpKey::ArrowDown,
-		"left" => RdpKey::ArrowLeft,
-		"right" => RdpKey::ArrowRight,
+		"insert" | "ins" => RdpKey::Insert,
+		"up" | "arrowup" => RdpKey::ArrowUp,
+		"down" | "arrowdown" => RdpKey::ArrowDown,
+		"left" | "arrowleft" => RdpKey::ArrowLeft,
+		"right" | "arrowright" => RdpKey::ArrowRight,
 		"home" => RdpKey::Home,
 		"end" => RdpKey::End,
-		"pageup" => RdpKey::PageUp,
-		"pagedown" => RdpKey::PageDown,
+		"pageup" | "pgup" => RdpKey::PageUp,
+		"pagedown" | "pgdn" => RdpKey::PageDown,
+		"printscreen" | "prtsc" | "print" => RdpKey::PrintScreen,
+		"pause" => RdpKey::Pause,
+		"capslock" | "caps" => RdpKey::CapsLock,
+		"numlock" => RdpKey::NumLock,
+		"scrolllock" => RdpKey::ScrollLock,
+		"menu" | "apps" => RdpKey::Menu,
+		"numpadadd" | "numadd" => RdpKey::NumpadAdd,
+		"numpadsubtract" | "numsub" => RdpKey::NumpadSubtract,
+		"numpadmultiply" | "nummul" => RdpKey::NumpadMultiply,
+		"numpaddivide" | "numdiv" => RdpKey::NumpadDivide,
+		"numpaddecimal" | "numdecimal" => RdpKey::NumpadDecimal,
 		// 单个字符走字符表（`a`、`7`、`/`）
 		other => {
 			let mut chars = other.chars();
@@ -1259,6 +1307,55 @@ fn key_by_name(name: &str) -> Option<RdpKey> {
 			char_key(first)?.0
 		},
 	})
+}
+
+/// F1–F24 按键表（`f1`…`f24` 按序号取）。
+const FUNCTION_KEYS: [RdpKey; 24] = [
+	RdpKey::F1,
+	RdpKey::F2,
+	RdpKey::F3,
+	RdpKey::F4,
+	RdpKey::F5,
+	RdpKey::F6,
+	RdpKey::F7,
+	RdpKey::F8,
+	RdpKey::F9,
+	RdpKey::F10,
+	RdpKey::F11,
+	RdpKey::F12,
+	RdpKey::F13,
+	RdpKey::F14,
+	RdpKey::F15,
+	RdpKey::F16,
+	RdpKey::F17,
+	RdpKey::F18,
+	RdpKey::F19,
+	RdpKey::F20,
+	RdpKey::F21,
+	RdpKey::F22,
+	RdpKey::F23,
+	RdpKey::F24,
+];
+
+/// 把「组合键」菜单里的组合键文本解析成按键序列。
+///
+/// 例：`Ctrl+Alt+End` → `[ControlLeft, AltLeft, End]`。大小写不敏感，
+/// 允许 `+` 两侧有空格；空文本、多余 `+` 或不认识的键名都报错。
+fn parse_chord(spec: &str) -> Result<Vec<RdpKey>, String> {
+	let spec = spec.trim();
+	if spec.is_empty() {
+		return Err("组合键不能为空".to_string());
+	}
+	let mut keys = Vec::new();
+	for raw in spec.split('+') {
+		let name = raw.trim();
+		if name.is_empty() {
+			return Err("组合键格式有误（多余的 +）".to_string());
+		}
+		let key = key_by_name(name).ok_or_else(|| format!("不认识的键名「{name}」"))?;
+		keys.push(key);
+	}
+	Ok(keys)
 }
 
 /// 字母 → 按键。用表而不是 26 个分支：加变体时编译器会提醒补齐。
@@ -1359,6 +1456,32 @@ fn key_event(key: RdpKey, down: bool) -> InputEvent {
 		down,
 		repeat: false,
 	}
+}
+
+/// 自定义组合键对话框里的一行小标签。
+fn combo_row_label(ui: &mut egui::Ui, text: &str, tokens: &design::Tokens) {
+	ui.add(
+		egui::Label::new(
+			egui::RichText::new(text)
+				.size(design::FONT_BASE)
+				.color(tokens.text_dim),
+		)
+		.selectable(false),
+	);
+}
+
+/// 自定义组合键对话框里的表单输入框。
+fn shortcut_input(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit<'_>) -> egui::Response {
+	ui.add_sized(
+		[width, 28.0],
+		edit.vertical_align(egui::Align::Center)
+			.margin(egui::Margin {
+				left: 10,
+				right: 10,
+				top: 2,
+				bottom: 2,
+			}),
+	)
 }
 
 /// 敲一串文本的事件序列。
@@ -1468,6 +1591,11 @@ impl RdpView {
 			scale,
 			host_id,
 			pending: None,
+			shortcuts: Vec::new(),
+			shortcuts_open: false,
+			new_shortcut_name: String::new(),
+			new_shortcut_keys: String::new(),
+			shortcut_error: None,
 			smoke_steps: None,
 			smoke_cursor: 0,
 			smoke_next_at: None,
@@ -1515,6 +1643,11 @@ impl RdpView {
 			detached_fullscreen_sent: None,
 			smoke_detached: false,
 		}
+	}
+
+	/// 刷新「组合键」菜单里的自定义组合键（配置加载/变更后由应用层推送）。
+	pub fn set_shortcuts(&mut self, shortcuts: Vec<RdpShortcut>) {
+		self.shortcuts = shortcuts;
 	}
 
 	/// 标签标题。
@@ -1677,6 +1810,7 @@ impl RdpView {
 			ui.ctx().request_repaint_after(repaint_interval());
 		} else {
 			self.toolbar(ui);
+			self.shortcuts_dialog(ui.ctx());
 			self.clipboard_banner(ui);
 			self.smoke_detach();
 			// 「跟随窗口」每帧按最新可用区域重算；防抖把拖动期间的
@@ -2019,6 +2153,299 @@ impl RdpView {
 	/// **显示通道没就绪时分辨率相关控件置灰**，并在后面写明原因——否则
 	/// 用户点下去只会得到「没反应」，而真正的原因（服务端不支持 disp）
 	/// 藏在日志里。
+	/// 「组合键」下拉菜单：内置 Ctrl+Alt+Delete，以及用户自定义的组合键。
+	///
+	/// 远端的安全注意序列只能从这里显式发送；物理键盘上的
+	/// Ctrl+Alt+Delete 只作用本机、不透传到远端（见
+	/// [`is_secure_attention_key`]）。
+	fn shortcuts_menu(&mut self, ui: &mut egui::Ui) {
+		let shortcuts = self.shortcuts.clone();
+		let mut send_sas = false;
+		let mut chosen: Option<String> = None;
+		let mut open_dialog = false;
+		design::select_pill(
+			ui,
+			"rdp-shortcuts",
+			"组合键",
+			SHORTCUT_MENU_WIDTH,
+			SHORTCUT_MENU_HEIGHT,
+			|ui| {
+				ui.spacing_mut().item_spacing.y = 2.0;
+				if design::menu_option(ui, "Ctrl+Alt+Delete", Some("本层"), false).clicked() {
+					send_sas = true;
+				}
+				if !shortcuts.is_empty() {
+					ui.separator();
+					for shortcut in &shortcuts {
+						let name = shortcut.name.trim();
+						let keys = shortcut.keys.trim();
+						let label = if name.is_empty() { keys } else { name };
+						let tag = if name.is_empty() { None } else { Some(keys) };
+						if design::menu_option(ui, label, tag, false).clicked() {
+							chosen = Some(shortcut.keys.clone());
+						}
+					}
+				}
+				ui.separator();
+				if design::menu_option(ui, "自定义组合键…", None, false).clicked() {
+					open_dialog = true;
+				}
+			},
+		);
+		if send_sas {
+			self.send_secure_attention();
+		}
+		if let Some(spec) = chosen {
+			self.send_custom_shortcut(&spec);
+		}
+		if open_dialog {
+			self.shortcuts_open = true;
+			self.shortcut_error = None;
+		}
+	}
+
+	/// 向当前直连远端发送安全注意序列（Ctrl+Alt+Delete）。
+	///
+	/// 只发本层的按键扫描码：这是 RDP 客户端的标准做法。嵌套远程时它只会
+	/// 触发当前这一层的安全界面；要作用到下一层需使用自定义组合键
+	/// （例如透传 `Ctrl+Alt+End` 给内层 RDP 客户端）。
+	fn send_secure_attention(&mut self) {
+		let keys = [RdpKey::ControlLeft, RdpKey::AltLeft, RdpKey::Delete];
+		self.send_remote_chord("Ctrl+Alt+Delete", &keys);
+	}
+
+	/// 解析并发送一条自定义组合键文本（如 `Ctrl+Alt+End`）。
+	fn send_custom_shortcut(&mut self, spec: &str) {
+		match parse_chord(spec) {
+			Ok(keys) => {
+				let label = spec.trim().to_string();
+				self.send_remote_chord(&label, &keys);
+			},
+			Err(error) => {
+				self.notify(format!("组合键「{spec}」无法解析：{error}"), true);
+			},
+		}
+	}
+
+	/// 把一串组合键交给会话线程按节拍注入，并给出日志与提示。
+	fn send_remote_chord(&mut self, label: &str, keys: &[RdpKey]) {
+		let events = chord_events(keys);
+		if events.is_empty() {
+			return;
+		}
+		tracing::info!("[组合键] 菜单发送 {label}");
+		self.session.send_chord(label, events);
+		self.notify(format!("已发送 {label}"), false);
+	}
+
+	/// 自定义组合键管理对话框（从「组合键」菜单打开）。
+	fn shortcuts_dialog(&mut self, ctx: &egui::Context) {
+		if !self.shortcuts_open {
+			return;
+		}
+		let mut open = true;
+		super::dialog(ctx, "自定义组合键", [440.0, 470.0], &mut open, |ui| {
+			self.shortcuts_dialog_contents(ui);
+		});
+		self.shortcuts_open = open;
+	}
+
+	/// 自定义组合键对话框内容：新增表单 + 已有列表。
+	fn shortcuts_dialog_contents(&mut self, ui: &mut egui::Ui) {
+		let tokens = design::tokens(ui.ctx());
+		ui.spacing_mut().item_spacing.y = 0.0;
+		ui.add(
+			egui::Label::new(
+				egui::RichText::new(
+					"点击「组合键」菜单里的条目即可把组合发送给当前远端。\n键名可用：Ctrl / Alt / Shift / Win、A-Z、0-9、F1-F24、Tab、Esc、Enter、Del、Insert、Home、End、PageUp、PageDown、方向键，用 + 连接。",
+				)
+				.size(design::FONT_XS)
+				.color(tokens.text_muted),
+			)
+			.wrap()
+			.selectable(false),
+		);
+		ui.add_space(10.0);
+
+		// ---- 新增表单 ----
+		egui::Frame::NONE
+			.fill(tokens.bg_base)
+			.stroke(egui::Stroke::new(0.5, tokens.border_soft))
+			.corner_radius(design::RADIUS_LG as f32)
+			.inner_margin(egui::Margin::symmetric(12, 12))
+			.show(ui, |ui| {
+				ui.spacing_mut().item_spacing.y = 0.0;
+				combo_row_label(ui, "名称", &tokens);
+				ui.add_space(4.0);
+				let width = ui.available_width();
+				shortcut_input(
+					ui,
+					width,
+					egui::TextEdit::singleline(&mut self.new_shortcut_name)
+						.hint_text("可留空，直接显示组合键"),
+				);
+				ui.add_space(8.0);
+				combo_row_label(ui, "组合键", &tokens);
+				ui.add_space(4.0);
+				shortcut_input(
+					ui,
+					width,
+					egui::TextEdit::singleline(&mut self.new_shortcut_keys)
+						.hint_text("例如：Ctrl+Alt+End 或 Ctrl+Shift+Esc"),
+				);
+				if let Some(error) = &self.shortcut_error {
+					ui.add_space(8.0);
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(error)
+								.size(design::FONT_XS)
+								.color(tokens.danger),
+						)
+						.wrap()
+						.selectable(false),
+					);
+				}
+				ui.add_space(10.0);
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if design::filled_button(ui, "添加").clicked() {
+						self.add_shortcut_from_form();
+					}
+				});
+			});
+
+		ui.add_space(14.0);
+		ui.horizontal(|ui| {
+			ui.spacing_mut().item_spacing.x = 6.0;
+			ui.add(
+				egui::Label::new(
+					egui::RichText::new("已有组合键")
+						.size(design::FONT_BASE)
+						.color(tokens.text)
+						.strong(),
+				)
+				.selectable(false),
+			);
+			if !self.shortcuts.is_empty() {
+				design::caption(
+					ui,
+					format!("{} 条", self.shortcuts.len()),
+					tokens.text_muted,
+				);
+			}
+		});
+		ui.add_space(8.0);
+
+		let shortcuts = self.shortcuts.clone();
+		if shortcuts.is_empty() {
+			egui::Frame::NONE
+				.fill(tokens.bg_base)
+				.stroke(egui::Stroke::new(0.5, tokens.border_soft))
+				.corner_radius(design::RADIUS_LG as f32)
+				.inner_margin(egui::Margin::symmetric(12, 10))
+				.show(ui, |ui| {
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new("还没有自定义组合键，填写上方表单即可添加")
+								.size(design::FONT_XS)
+								.color(tokens.text_faint),
+						)
+						.selectable(false),
+					);
+				});
+		} else {
+			let mut remove: Option<usize> = None;
+			egui::ScrollArea::vertical()
+				.max_height(SHORTCUT_LIST_HEIGHT)
+				.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+				.show(ui, |ui| {
+					ui.spacing_mut().item_spacing.y = 6.0;
+					for (index, shortcut) in shortcuts.iter().enumerate() {
+						egui::Frame::NONE
+							.fill(tokens.bg_base)
+							.stroke(egui::Stroke::new(0.5, tokens.border_soft))
+							.corner_radius(design::RADIUS_LG as f32)
+							.inner_margin(egui::Margin::symmetric(12, 7))
+							.show(ui, |ui| {
+								ui.horizontal(|ui| {
+									ui.vertical(|ui| {
+										ui.spacing_mut().item_spacing.y = 2.0;
+										let name = shortcut.name.trim();
+										let title = if name.is_empty() {
+											shortcut.keys.trim()
+										} else {
+											name
+										};
+										ui.add(
+											egui::Label::new(
+												egui::RichText::new(title)
+													.size(design::FONT_BASE)
+													.color(tokens.text),
+											)
+											.selectable(false),
+										);
+										if !name.is_empty() {
+											ui.add(
+												egui::Label::new(
+													egui::RichText::new(shortcut.keys.trim())
+														.size(design::FONT_XS)
+														.color(tokens.text_muted),
+												)
+												.selectable(false),
+											);
+										}
+									});
+									ui.with_layout(
+										egui::Layout::right_to_left(egui::Align::Center),
+										|ui| {
+											if design::danger_button(ui, "删除").clicked() {
+												remove = Some(index);
+											}
+										},
+									);
+								});
+							});
+					}
+				});
+			if let Some(index) = remove {
+				self.shortcuts.remove(index);
+				self.shortcut_error = None;
+				self.shortcuts_commit();
+			}
+		}
+	}
+
+	/// 校验并加入表单里的组合键；成功后清空输入并写回配置。
+	fn add_shortcut_from_form(&mut self) {
+		let keys = self.new_shortcut_keys.trim().to_string();
+		let name = self.new_shortcut_name.trim().to_string();
+		let parsed = match parse_chord(&keys) {
+			Ok(parsed) => parsed,
+			Err(error) => {
+				self.shortcut_error = Some(error);
+				return;
+			},
+		};
+		let duplicate = self
+			.shortcuts
+			.iter()
+			.any(|shortcut| parse_chord(&shortcut.keys).is_ok_and(|existing| existing == parsed));
+		if duplicate {
+			self.shortcut_error = Some("该组合键已经在列表里了".to_string());
+			return;
+		}
+		self.shortcuts.push(RdpShortcut { name, keys });
+		self.new_shortcut_name.clear();
+		self.new_shortcut_keys.clear();
+		self.shortcut_error = None;
+		self.shortcuts_commit();
+	}
+
+	/// 把当前组合键列表交给应用层写回配置。
+	fn shortcuts_commit(&mut self) {
+		let shortcuts = self.shortcuts.clone();
+		self.pending = Some(RdpAction::ShortcutsChanged { shortcuts });
+	}
+
 	fn toolbar(&mut self, ui: &mut egui::Ui) {
 		let ready = self.resolution.ready;
 		let mut scale_changed = false;
@@ -2295,6 +2722,7 @@ impl RdpView {
 						self.detached_fullscreen = !self.detached_fullscreen;
 					}
 				}
+				self.shortcuts_menu(ui);
 			});
 		});
 
@@ -3557,6 +3985,11 @@ impl RdpView {
 		image_rect: egui::Rect,
 		clip: Option<egui::Rect>,
 	) {
+		// 组合键管理对话框打开时不转发远端输入：在表单里输入组合键名
+		// 不能同时被当成按键送给远端（指针可能还停在画面上）。
+		if self.shortcuts_open {
+			return;
+		}
 		// 不需要焦点：鼠标划过就该动
 		if !(response.hovered() || response.is_pointer_button_down_on()) {
 			return;
@@ -3598,6 +4031,10 @@ impl RdpView {
 		image_rect: egui::Rect,
 		clip: Option<egui::Rect>,
 	) {
+		// 组合键管理对话框打开时不转发远端输入（原因同 `track_pointer`）。
+		if self.shortcuts_open {
+			return;
+		}
 		// 指针在滚动条区域时不算在画布上：既不能抢焦点，也不能把事件发给远端
 		let pointer_in_canvas = clip.is_none_or(|clip| {
 			ui.ctx()
@@ -4484,6 +4921,11 @@ fn should_forward_key(
 	if is_paste_shortcut(modifiers, key, physical_key) {
 		return false;
 	}
+	// Ctrl+Alt+Delete 是 Windows 的安全注意序列：按产品约定它只作用本机、
+	// 不透传到远端；远端只能从「组合键」菜单显式发送。
+	if is_secure_attention_key(modifiers, key, physical_key) {
+		return false;
+	}
 	if modifiers.command {
 		let physical = physical_key.unwrap_or(key);
 		if matches!(physical, egui::Key::C | egui::Key::X) {
@@ -4491,6 +4933,20 @@ fn should_forward_key(
 		}
 	}
 	true
+}
+
+/// 这一下按键是否是安全注意序列 `Ctrl+Alt+Delete`（含 macOS 的
+/// `Cmd+Option+Delete`：转发层会把 Cmd 映射成远端 Ctrl）。
+///
+/// 本机物理键盘上的这组键只作用本机，不转发给远端；跨平台拦截是为了
+/// 让 macOS 客户端也遵循同一约定（Windows 上本机系统本来就会先截获）。
+fn is_secure_attention_key(
+	modifiers: egui::Modifiers,
+	key: egui::Key,
+	physical_key: Option<egui::Key>,
+) -> bool {
+	let is_delete = key == egui::Key::Delete || physical_key == Some(egui::Key::Delete);
+	is_delete && modifiers.alt && (modifiers.ctrl || modifiers.command)
 }
 
 /// `egui::Key` → 本层的物理键。
@@ -4816,6 +5272,31 @@ mod tests {
 		);
 	}
 
+	/// 组合键菜单的内置项：Ctrl+Alt+Delete 必须按「修饰键按下 → Delete →
+	/// 修饰键逆序抬起」注入，远端才会当成一次完整的安全注意序列。
+	#[test]
+	fn secure_attention_chord_is_ctrl_alt_delete_in_order() {
+		let events = chord_events(&[RdpKey::ControlLeft, RdpKey::AltLeft, RdpKey::Delete]);
+		let keys: Vec<_> = events
+			.iter()
+			.map(|event| match event {
+				InputEvent::Key { key, down, repeat } => (*key, *down, *repeat),
+				_ => panic!("组合键只该产生按键事件"),
+			})
+			.collect();
+		assert_eq!(
+			keys,
+			vec![
+				(RdpKey::ControlLeft, true, false),
+				(RdpKey::AltLeft, true, false),
+				(RdpKey::Delete, true, false),
+				(RdpKey::Delete, false, false),
+				(RdpKey::AltLeft, false, false),
+				(RdpKey::ControlLeft, false, false),
+			]
+		);
+	}
+
 	/// 敲文本：小写直接按，大写与上档符号自动加 Shift，Shift 用完立刻松开。
 	#[test]
 	fn typing_inserts_shift_only_where_needed() {
@@ -4843,6 +5324,35 @@ mod tests {
 				(RdpKey::ShiftLeft, false),
 			]
 		);
+	}
+
+	/// 自定义组合键文本解析：大小写、空格、F 键、常见别名都要认；
+	/// 空串 / 多余加号 / 未知键名要报错而不是静默发出错误组合。
+	#[test]
+	fn parse_chord_accepts_common_spellings_and_rejects_bad_input() {
+		assert_eq!(
+			parse_chord("Ctrl+Alt+End"),
+			Ok(vec![RdpKey::ControlLeft, RdpKey::AltLeft, RdpKey::End])
+		);
+		assert_eq!(
+			parse_chord(" ctrl + shift + esc "),
+			Ok(vec![RdpKey::ControlLeft, RdpKey::ShiftLeft, RdpKey::Escape])
+		);
+		assert_eq!(parse_chord("win+l"), Ok(vec![RdpKey::SuperLeft, RdpKey::L]));
+		assert_eq!(parse_chord("Alt+F4"), Ok(vec![RdpKey::AltLeft, RdpKey::F4]));
+		assert_eq!(
+			parse_chord("Shift+Page Up"),
+			Ok(vec![RdpKey::ShiftLeft, RdpKey::PageUp])
+		);
+		assert_eq!(parse_chord("F12"), Ok(vec![RdpKey::F12]));
+		assert_eq!(
+			parse_chord("Ctrl+Alt+Delete"),
+			Ok(vec![RdpKey::ControlLeft, RdpKey::AltLeft, RdpKey::Delete]),
+			"自定义项也可以写 Ctrl+Alt+Delete"
+		);
+		assert!(parse_chord("").is_err(), "空组合键应报错");
+		assert!(parse_chord("Ctrl++A").is_err(), "多余加号应报错");
+		assert!(parse_chord("Ctrl+NotAKey").is_err(), "未知键名应报错");
 	}
 
 	/// 认得出验收要用的那些键与字符（`shutdown /l` 全靠这套表）。
@@ -5357,8 +5867,8 @@ mod tests {
 		);
 	}
 
-	/// 非 command 修饰（ctrl / shift / alt）一律不影响转发——
-	/// 远端自己的组合键（Ctrl+Alt+Del、终端 Ctrl+C 等）靠它。
+	/// 非 command 修饰（ctrl / shift / alt）不影响转发——远端自己的
+	/// 组合键（如终端 Ctrl+C）靠它；`Ctrl+Alt+Delete` 是例外，见下一个测试。
 	#[test]
 	fn ctrl_shift_alt_do_not_suppress_forwarding() {
 		let ctrl = egui::Modifiers {
@@ -5381,6 +5891,62 @@ mod tests {
 			egui::Modifiers::default(),
 			egui::Key::S,
 			Some(egui::Key::S)
+		));
+	}
+
+	/// Ctrl+Alt+Delete 只作用本机，不透传到远端（包括 macOS 的
+	/// Cmd+Option+Delete：转发层会把 Cmd 映射成 Control）。
+	/// 远端安全注意序列只能从「组合键」菜单显式发送。
+	#[test]
+	fn secure_attention_shortcut_is_not_forwarded() {
+		let ctrl_alt = egui::Modifiers {
+			ctrl: true,
+			alt: true,
+			..Default::default()
+		};
+		assert!(
+			!should_forward_key(ctrl_alt, egui::Key::Delete, Some(egui::Key::Delete)),
+			"Ctrl+Alt+Delete 不能转发给远端"
+		);
+		// Windows 上 ctrl 同时置 command，两种形态都要挡
+		let ctrl_alt_command = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			alt: true,
+			..Default::default()
+		};
+		assert!(
+			!should_forward_key(ctrl_alt_command, egui::Key::Delete, Some(egui::Key::Delete)),
+			"Windows 形态的 Ctrl+Alt+Delete 也不能转发"
+		);
+		let cmd_alt = egui::Modifiers {
+			command: true,
+			mac_cmd: true,
+			alt: true,
+			..Default::default()
+		};
+		assert!(
+			!should_forward_key(cmd_alt, egui::Key::Delete, Some(egui::Key::Delete)),
+			"macOS 的 Cmd+Option+Delete 同样不能转发"
+		);
+		// 只按 Ctrl+Delete / Alt+Delete 不是 SAS，仍照常转发
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			..Default::default()
+		};
+		assert!(should_forward_key(
+			ctrl,
+			egui::Key::Delete,
+			Some(egui::Key::Delete)
+		));
+		let alt = egui::Modifiers {
+			alt: true,
+			..Default::default()
+		};
+		assert!(should_forward_key(
+			alt,
+			egui::Key::Delete,
+			Some(egui::Key::Delete)
 		));
 	}
 
