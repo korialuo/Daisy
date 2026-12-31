@@ -566,21 +566,20 @@ impl TerminalView {
 	}
 
 	fn handle_keyboard(&mut self, ui: &egui::Ui) {
-		let events = ui.input(|input| input.events.clone());
+		let (events, frame_modifiers) = ui.input(|input| (input.events.clone(), input.modifiers));
 		if events.is_empty() {
 			return;
 		}
 
-		// ⌘C（macOS）/ Ctrl+Shift+C（其它平台）：复制选区。
-		//
-		// `daisy_term::input` 里 `Event::Copy | Event::Cut => {}` 明确把这几个
-		// 事件留给界面层——它认为「复制是应用的事」。这里不接就是彻底没反应。
-		// 没有选区时什么都不做：`Ctrl+C` 该照常发中断（0x03），别抢。
-		if events
-			.iter()
-			.any(|event| matches!(event, egui::Event::Copy))
-			&& let Some(text) = self.selected_text()
-		{
+		// 先还原剪贴板事件：非 macOS 上 egui-winit 会把 Ctrl+C / Ctrl+X
+		// 也吞成 Event::Copy / Event::Cut，终端原本收不到 Ctrl+C（发不出
+		// SIGINT），还会被当成复制。规则见 `normalize_terminal_events`。
+		let (events, copy_requested) =
+			normalize_terminal_events(&events, frame_modifiers, cfg!(target_os = "macos"));
+
+		// 复制选区：macOS 的 ⌘C 与其它平台的 Ctrl+Shift+C 会走到这里。
+		// 没有选区时什么都不做，不往链路里发任何字节。
+		if copy_requested && let Some(text) = self.selected_text() {
 			self.copy_to_clipboard(&text);
 		}
 
@@ -1032,6 +1031,70 @@ fn cell_at(
 	(row.min(rows - 1), col.min(cols - 1))
 }
 
+/// 把 egui 的剪贴板事件还原成终端该收到的按键输入。
+///
+/// egui-winit 判定「复制/剪切」只看命令键：macOS 上是 ⌘，**其它平台就是
+/// Ctrl**，且不看 Shift。于是 Windows / Linux 上终端里的 `Ctrl+C` 会变成
+/// 应用级的 `Event::Copy`、`Ctrl+X` 变成 `Event::Cut`，真正的 `Event::Key`
+/// 根本不会产生——终端收不到 `0x03`，Ctrl+C 终止不了远端进程；界面层若还
+/// 顺手复制了选区，用户看到的就是「Ctrl+C 被当成了复制」。
+///
+/// 还原规则：
+/// - **macOS**：`Event::Copy` 是 ⌘C → 复制选区；物理 Ctrl+C 本来就会以
+///   `Event::Key` 到达，照常编码成 `0x03`。
+/// - **其它平台**：
+///   - 带 Shift 的 `Event::Copy` 是 `Ctrl+Shift+C` → 复制选区；
+///   - 不带 Shift 的 `Event::Copy` 是 `Ctrl+C` → 还原成 `Key{C, Ctrl}`，
+///     由终端层编码成 `0x03`（SIGINT），**不再复制选区**；
+///   - `Event::Cut`（`Ctrl+X`）→ 还原成 `Key{X, Ctrl}`（`0x18`）。
+///
+/// 返回值第二项表示「是否需要把当前选区写入系统剪贴板」。遍历时按事件顺序
+/// 追踪 `ModifiersChanged`，不能用帧末的全局修饰键状态——快速松手时同一批
+/// 事件里可能先按下后松开，帧末已经归零。
+fn normalize_terminal_events(
+	events: &[egui::Event],
+	initial_modifiers: egui::Modifiers,
+	is_macos: bool,
+) -> (Vec<egui::Event>, bool) {
+	let mut outgoing = Vec::with_capacity(events.len());
+	let mut modifiers = initial_modifiers;
+	let mut copy_selection = false;
+	let control_key = |key: egui::Key| egui::Event::Key {
+		key,
+		physical_key: Some(key),
+		pressed: true,
+		repeat: false,
+		modifiers: egui::Modifiers {
+			ctrl: true,
+			..egui::Modifiers::default()
+		},
+	};
+
+	for event in events {
+		match event {
+			egui::Event::ModifiersChanged(next) => {
+				modifiers = *next;
+				outgoing.push(event.clone());
+			},
+			egui::Event::Copy => {
+				if is_macos || modifiers.shift {
+					copy_selection = true;
+				} else {
+					outgoing.push(control_key(egui::Key::C));
+				}
+			},
+			egui::Event::Cut => {
+				if !is_macos {
+					outgoing.push(control_key(egui::Key::X));
+				}
+			},
+			other => outgoing.push(other.clone()),
+		}
+	}
+
+	(outgoing, copy_selection)
+}
+
 /// 决定这次「粘贴」贴什么。
 ///
 /// 规则来自需求本身，也决定了右键菜单上那行文案：
@@ -1148,6 +1211,124 @@ mod tests {
 		// 左上角外面（负偏移不能绕成巨大下标）
 		let pointer = egui::pos2(0.0, 0.0);
 		assert_eq!(cell_at(origin, cell, 80, 24, pointer), (0, 0));
+	}
+
+	/// 非 macOS 上 Ctrl+C 被 egui-winit 吞成 `Event::Copy` 时，终端仍要收到
+	/// Ctrl+C 按键（编码为 0x03 发 SIGINT），不能当成复制选区。
+	#[test]
+	fn ctrl_c_copy_event_becomes_interrupt_on_other_platforms() {
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			..egui::Modifiers::default()
+		};
+		let (outgoing, copy) = normalize_terminal_events(&[egui::Event::Copy], ctrl, false);
+		assert!(!copy, "Ctrl+C 不能走复制选区");
+		assert_eq!(outgoing.len(), 1);
+		match &outgoing[0] {
+			egui::Event::Key {
+				key,
+				pressed,
+				modifiers,
+				..
+			} => {
+				assert_eq!(*key, egui::Key::C);
+				assert!(*pressed);
+				assert!(modifiers.ctrl, "还原出的按键必须带 Ctrl 修饰");
+			},
+			other => panic!("应还原成按键事件，实际是 {other:?}"),
+		}
+	}
+
+	/// Ctrl+Shift+C（egui-winit 同样产出 `Event::Copy`）仍然复制选区，
+	/// 且不能再附带一个 Ctrl+C 中断。修饰键按事件顺序追踪：同一批事件里
+	/// 先按下后松开，也不能丢 Shift。
+	#[test]
+	fn ctrl_shift_c_copy_event_still_copies_on_other_platforms() {
+		let ctrl_shift = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			shift: true,
+			..egui::Modifiers::default()
+		};
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			..egui::Modifiers::default()
+		};
+		let events = vec![
+			egui::Event::ModifiersChanged(ctrl_shift),
+			egui::Event::Copy,
+			egui::Event::ModifiersChanged(ctrl),
+		];
+		let (outgoing, copy) =
+			normalize_terminal_events(&events, egui::Modifiers::default(), false);
+		assert!(copy, "Ctrl+Shift+C 应复制选区");
+		assert!(
+			!outgoing
+				.iter()
+				.any(|e| matches!(e, egui::Event::Key { .. })),
+			"复制时不能再发一个 Ctrl+C 中断"
+		);
+	}
+
+	/// 非 macOS 的 `Event::Cut`（egui-winit 对 Ctrl+X 的产物）还原成 Ctrl+X。
+	#[test]
+	fn cut_event_becomes_ctrl_x_on_other_platforms() {
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			..egui::Modifiers::default()
+		};
+		let (outgoing, copy) = normalize_terminal_events(&[egui::Event::Cut], ctrl, false);
+		assert!(!copy);
+		assert!(matches!(
+			outgoing.as_slice(),
+			[egui::Event::Key {
+				key: egui::Key::X,
+				pressed: true,
+				modifiers,
+				..
+			}] if modifiers.ctrl
+		));
+	}
+
+	/// macOS：⌘C 是复制选区；物理 Ctrl+C 本来就是 Key 事件，原样穿透。
+	#[test]
+	fn macos_cmd_c_copies_and_ctrl_c_stays_a_key() {
+		let cmd = egui::Modifiers {
+			command: true,
+			mac_cmd: true,
+			..egui::Modifiers::default()
+		};
+		let (outgoing, copy) = normalize_terminal_events(&[egui::Event::Copy], cmd, true);
+		assert!(copy, "macOS 上 Copy 是 ⌘C，应复制选区");
+		assert!(outgoing.is_empty(), "复制不应再向终端发按键");
+
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			..egui::Modifiers::default()
+		};
+		let ctrl_c = egui::Event::Key {
+			key: egui::Key::C,
+			physical_key: Some(egui::Key::C),
+			pressed: true,
+			repeat: false,
+			modifiers: ctrl,
+		};
+		let (outgoing, copy) = normalize_terminal_events(&[ctrl_c], ctrl, true);
+		assert!(!copy);
+		assert!(
+			matches!(
+				outgoing.as_slice(),
+				[egui::Event::Key {
+					key: egui::Key::C,
+					modifiers,
+					..
+				}] if modifiers.ctrl
+			),
+			"物理 Ctrl+C 必须原样作为 Key 事件送达终端"
+		);
 	}
 
 	/// 有选区时，右键菜单的「粘贴」贴的是**选区**，不是剪贴板。
