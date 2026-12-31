@@ -604,6 +604,23 @@ pub fn icon_chevron(painter: &Painter, rect: Rect, color: Color32, open: bool) {
 	painter.add(Shape::line(points, stroke));
 }
 
+/// 竖向箭头（下拉字段用）：`up` 为真朝上，否则朝下。
+///
+/// 与 [`icon_chevron`] 分开：那里的 `open` 是「展开/折叠树」的右/下切换，
+/// 这里需要的是下拉菜单展开后箭头翻转，语义不同。
+pub fn icon_chevron_vertical(painter: &Painter, rect: Rect, color: Color32, up: bool) {
+	let center = rect.center();
+	let arm = rect.width() * 0.32;
+	let stroke = Stroke::new(1.5, color);
+	let direction = if up { -1.0 } else { 1.0 };
+	let points = vec![
+		center + vec2(-arm, -arm * 0.40 * direction),
+		center + vec2(0.0, arm * 0.40 * direction),
+		center + vec2(arm, -arm * 0.40 * direction),
+	];
+	painter.add(Shape::line(points, stroke));
+}
+
 /// 关闭（×）。
 ///
 /// `rect` 是**十字本身**的包围盒：笔画撑满它。别把点击区域直接传进来——
@@ -789,16 +806,6 @@ pub fn apply_rdp_scroll_style(ui: &mut Ui) {
 	};
 }
 
-/// 工具栏分组之间的竖向分隔线。
-pub fn toolbar_divider(ui: &mut Ui) {
-	let tokens = tokens(ui.ctx());
-	let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
-	ui.painter().line_segment(
-		[rect.center_top(), rect.center_bottom()],
-		Stroke::new(1.0, tokens.border),
-	);
-}
-
 /// 下拉菜单项：左侧选项名，右侧可选的小标签（如分辨率后面的「16:9」）。
 pub fn menu_option(ui: &mut Ui, label: &str, tag: Option<&str>, selected: bool) -> Response {
 	let tokens = tokens(ui.ctx());
@@ -856,82 +863,160 @@ pub fn menu_option(ui: &mut Ui, label: &str, tag: Option<&str>, selected: bool) 
 	response
 }
 
-/// 紧凑下拉选择器：一行文字的胶囊 + 右侧箭头，点击弹出菜单。
+/// 下拉字段配置：[`select_field`] 的标签、当前值、提示与弹出菜单尺寸。
+pub struct SelectField<'a> {
+	/// 持久化 id 盐值（同一界面里多个字段必须不同）。
+	pub id_salt: &'a str,
+	/// 字段左侧的小标签（如「分辨率」「缩放」）。`None` 表示只有一个值。
+	pub label: Option<&'a str>,
+	/// 当前显示的值。
+	pub value: &'a str,
+	/// 悬停整块字段时显示的提示。
+	pub tooltip: Option<&'a str>,
+	/// 弹出菜单的最小宽度。
+	pub menu_width: f32,
+	/// 弹出菜单内容的最大高度（超出滚动）。
+	pub menu_height: f32,
+}
+
+/// 工具栏下拉字段：一体化「标签 + 当前值 + 箭头」的圆角字段，点击弹出菜单。
 ///
-/// 替代 egui 默认 `ComboBox`：后者固定 100pt 宽、灰色大底和粗三角，
-/// 几个并排时会把工具栏撑得很满。这里按当前值自适应宽度、平时透明只
-/// 在悬停/展开时显底，和 [`chip`] / [`segmented`] 同一套视觉语言。
+/// 替代 egui 默认 `ComboBox`，也替代早先只有文字的透明胶囊——后者在深色
+/// 工具栏上几乎没有控件边界，三个设置看起来像三行裸文字。现在每个字段
+/// 有统一的可见层次：
 ///
-/// `menu_height` 只限制菜单最大高度（超出滚动），不会把菜单撑高。
-pub fn select_pill<R>(
+/// - **默认**：`bg_raised` 底 + `border` 细描边，和面板底区分开；
+/// - **悬停**：底色向正文色轻混一档、描边提亮，明确「可点」；
+/// - **展开**：描边换成强调色、箭头翻转朝上；
+/// - **禁用**：底色退回 `bg_surface`、文字变 `text_faint`。
+///
+/// `label` 是可选的前置小标签（如「分辨率」「缩放」），用弱化小字号；
+/// `value` 是当前值，用正文色；`tooltip` 挂在整块字段上。
+/// 字段宽度按内容自适应。`menu_height` 只限制菜单最大高度（超出滚动），
+/// 不会把菜单撑高。
+pub fn select_field<R>(
 	ui: &mut Ui,
-	id_salt: &str,
-	value: &str,
-	menu_width: f32,
-	menu_height: f32,
+	field: SelectField<'_>,
 	add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+	let SelectField {
+		id_salt,
+		label,
+		value,
+		tooltip,
+		menu_width,
+		menu_height,
+	} = field;
 	let tokens = tokens(ui.ctx());
 	let enabled = ui.is_enabled();
-	let font = FontId::proportional(FONT_BASE);
-	let text_width = ui
-		.painter()
-		.layout_no_wrap(value.to_owned(), font.clone(), tokens.text)
+	let value_font = FontId::proportional(FONT_BASE);
+	let label_font = FontId::proportional(FONT_XS);
+	let painter = ui.painter();
+	let value_width = painter
+		.layout_no_wrap(value.to_owned(), value_font.clone(), tokens.text)
 		.size()
 		.x;
-	// 左内边距 + 文字 + 与箭头的间隙 + 箭头 + 右内边距
-	let padding_left = 8.0;
-	let arrow_gap = 3.0;
-	let arrow_size = 8.0;
-	let padding_right = 8.0;
-	let width = padding_left + text_width + arrow_gap + arrow_size + padding_right;
+	let label_width = label.map_or(0.0, |text| {
+		painter
+			.layout_no_wrap(text.to_owned(), label_font.clone(), tokens.text_muted)
+			.size()
+			.x
+	});
 
-	let (rect, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::hover());
+	// 左内边距 + 标签(可选) + 标签与值间距 + 值 + 值与箭头间距 + 箭头 + 右内边距
+	let padding_left = 10.0;
+	let padding_right = 9.0;
+	let label_gap = if label.is_some() { 7.0 } else { 0.0 };
+	let arrow_gap = 7.0;
+	let arrow_size = 9.0;
+	let field_height = 28.0;
+	let width = padding_left
+		+ label_width
+		+ label_gap
+		+ value_width
+		+ arrow_gap
+		+ arrow_size
+		+ padding_right;
+
+	let (rect, _) = ui.allocate_exact_size(Vec2::new(width, field_height), Sense::hover());
 	let response = ui.interact(rect, ui.make_persistent_id(id_salt), Sense::click());
 	let popup_id = egui::Popup::default_response_id(&response);
 	let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
 	let hovered = enabled && response.hovered();
-
-	let fill = if !enabled {
-		Color32::TRANSPARENT
-	} else if is_open || hovered {
-		tokens.bg_hover
-	} else {
-		Color32::TRANSPARENT
-	};
-	if fill != Color32::TRANSPARENT {
-		ui.painter().rect_filled(rect, RADIUS_MD, fill);
+	if let Some(tooltip) = tooltip {
+		let _ = response.clone().on_hover_text(tooltip);
 	}
 
-	let text_color = if !enabled {
-		tokens.text_faint
+	let fill = if !enabled {
+		tokens.bg_surface
 	} else if is_open || hovered {
-		tokens.text
+		tokens.bg_raised.lerp_to_gamma(tokens.text, 0.06)
 	} else {
-		tokens.text_dim
+		tokens.bg_raised
 	};
+	let stroke_color = if !enabled {
+		tokens.border_soft
+	} else if is_open {
+		tokens.accent
+	} else if hovered {
+		tokens.border.lerp_to_gamma(tokens.text, 0.25)
+	} else {
+		tokens.border
+	};
+	let stroke_width = if is_open { 1.0 } else { 0.5 };
+	let painter = ui.painter();
+	painter.rect_filled(rect, RADIUS_MD, fill);
+	painter.rect_stroke(
+		rect,
+		RADIUS_MD,
+		Stroke::new(stroke_width, stroke_color),
+		StrokeKind::Inside,
+	);
+
+	let mut x = rect.left() + padding_left;
+	if let Some(label) = label {
+		painter.text(
+			egui::pos2(x, rect.center().y),
+			Align2::LEFT_CENTER,
+			label,
+			label_font,
+			if enabled {
+				// 比 `text_muted` 提一档：小字号压在 `bg_raised` 上不能太淡
+				tokens.text_muted.lerp_to_gamma(tokens.text, 0.25)
+			} else {
+				tokens.text_faint
+			},
+		);
+		x += label_width + label_gap;
+	}
+	let value_color = if !enabled {
+		tokens.text_faint
+	} else {
+		tokens.text
+	};
+	painter.text(
+		egui::pos2(x, rect.center().y),
+		Align2::LEFT_CENTER,
+		value,
+		value_font,
+		value_color,
+	);
 	let arrow_color = if !enabled {
 		tokens.text_faint
+	} else if is_open {
+		tokens.accent
 	} else {
 		tokens.text_muted
 	};
-	let painter = ui.painter();
-	painter.text(
-		egui::pos2(rect.left() + padding_left, rect.center().y),
-		Align2::LEFT_CENTER,
-		value,
-		font,
-		text_color,
-	);
 	let arrow_center = egui::pos2(
 		rect.right() - padding_right - arrow_size / 2.0,
 		rect.center().y,
 	);
-	icon_chevron(
+	icon_chevron_vertical(
 		painter,
 		Rect::from_center_size(arrow_center, Vec2::splat(arrow_size)),
 		arrow_color,
-		true,
+		is_open,
 	);
 
 	if !enabled {

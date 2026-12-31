@@ -404,7 +404,7 @@ const RESOLUTION_PRESETS: [((u32, u32), &str, &str); 7] = [
 
 /// 分辨率下拉弹层的高度：「跟随窗口（自动 DPI + 兼容模式）+ 7 个预设 +
 /// 分隔线 + 自定义」共 10 行，一屏放全，末行不该被裁进内部滚动区（半行最难点中）。
-/// 与设置页字体下拉同理，高度只走 [`design::select_pill`] 的 `menu_height`——
+/// 与设置页字体下拉同理，高度只走 [`design::select_field`] 的 `menu_height`——
 /// 在菜单内容里 `set_max_height` 会和它的滚动区打架。留了余量，
 /// 内容不足时只是底部多一小段空白。
 const RESOLUTION_MENU_HEIGHT: f32 = 360.0;
@@ -2163,12 +2163,16 @@ impl RdpView {
 		let mut send_sas = false;
 		let mut chosen: Option<String> = None;
 		let mut open_dialog = false;
-		design::select_pill(
+		design::select_field(
 			ui,
-			"rdp-shortcuts",
-			"组合键",
-			SHORTCUT_MENU_WIDTH,
-			SHORTCUT_MENU_HEIGHT,
+			design::SelectField {
+				id_salt: "rdp-shortcuts",
+				label: None,
+				value: "组合键",
+				tooltip: Some("向当前远端发送 Ctrl+Alt+Delete 或自定义组合键"),
+				menu_width: SHORTCUT_MENU_WIDTH,
+				menu_height: SHORTCUT_MENU_HEIGHT,
+			},
 			|ui| {
 				ui.spacing_mut().item_spacing.y = 2.0;
 				if design::menu_option(ui, "Ctrl+Alt+Delete", Some("本层"), false).clicked() {
@@ -2446,12 +2450,23 @@ impl RdpView {
 		self.pending = Some(RdpAction::ShortcutsChanged { shortcuts });
 	}
 
+	/// 画面工具栏（单行）：画面缩放方式、远端分辨率、内容放大倍数与独立窗口。
+	///
+	/// 缩放方式改动先落到本视图（立刻有视觉反馈），再上报给应用层落库；
+	/// 分辨率 / DPI 在末尾统一比较「上次上报过的值」落库。
+	///
+	/// **显示通道没就绪时分辨率相关控件置灰**，并在后面写明原因——否则
+	/// 用户点下去只会得到「没反应」，而真正的原因（服务端不支持 disp）
+	/// 藏在日志里。
+	///
+	/// 左侧三个设置统一用 [`design::select_field`] 一体化字段：小字标签
+	/// （缩放 / 分辨率 / 放大）+ 当前值 + 箭头，点击弹出菜单。
 	fn toolbar(&mut self, ui: &mut egui::Ui) {
 		let ready = self.resolution.ready;
 		let mut scale_changed = false;
 
 		ui.horizontal(|ui| {
-			ui.spacing_mut().item_spacing.x = design::GAP_XS;
+			ui.spacing_mut().item_spacing.x = design::GAP_SM;
 
 			// ---- 画面缩放方式 ----
 			// 用下拉替代原来并排的四个胶囊：节省一大截宽度，整条工具栏
@@ -2460,12 +2475,16 @@ impl RdpView {
 				.iter()
 				.find(|(mode, _)| *mode == self.scale.mode)
 				.map_or("适应窗口", |(_, label)| *label);
-			design::select_pill(
+			design::select_field(
 				ui,
-				"rdp-scale-mode",
-				mode_label,
-				design::SELECT_MENU_WIDTH,
-				RESOLUTION_MENU_HEIGHT,
+				design::SelectField {
+					id_salt: "rdp-scale-mode",
+					label: Some("缩放"),
+					value: mode_label,
+					tooltip: Some("画面缩放方式：适应窗口 / 铺满 / 原始大小 / 自定义"),
+					menu_width: design::SELECT_MENU_WIDTH,
+					menu_height: RESOLUTION_MENU_HEIGHT,
+				},
 				|ui| {
 					ui.spacing_mut().item_spacing.y = 2.0;
 					for (mode, label) in SCALE_MODES {
@@ -2514,25 +2533,18 @@ impl RdpView {
 				}
 			}
 
-			ui.add_space(design::GAP_SM);
-			design::toolbar_divider(ui);
-			ui.add_space(design::GAP_SM);
-
 			// ---- 远端分辨率 ----
 			let custom_resolution = !self.resolution.follow && self.resolution.preset.is_none();
-			// 自定义档会在后面露出宽高输入框，这时省掉标签给输入框腾位置
-			if !custom_resolution {
-				let tip = if self.resolution.follow && self.resolution.compat {
-					"自动（兼容模式）：按窗口逻辑尺寸请求远端分辨率，再放大铺满窗口。\
-					 兼容不兑现 DPI 缩放的旧版 Windows / Server（略软但字不会变小）"
-				} else {
-					"自动（适应本机 DPI）：按窗口物理像素请求远端分辨率，并让远端按本机 \
-					 DPI 缩放渲染（Retina 上 200%），画面逐像素清晰。需要 Windows 10/11；\
-					 旧版服务器若显示过小请改用兼容模式"
-				};
-				design::toolbar_label(ui, "分辨率").on_hover_text(tip);
-				ui.add_space(design::GAP_XS);
-			}
+			let resolution_tip = if custom_resolution {
+				"远端桌面分辨率：当前为自定义像素尺寸，可在字段右侧直接输入宽 × 高"
+			} else if self.resolution.follow && self.resolution.compat {
+				"自动（兼容模式）：按窗口逻辑尺寸请求远端分辨率，再放大铺满窗口。\
+				 兼容不兑现 DPI 缩放的旧版 Windows / Server（略软但字不会变小）"
+			} else {
+				"自动（适应本机 DPI）：按窗口物理像素请求远端分辨率，并让远端按本机 \
+				 DPI 缩放渲染（Retina 上 200%），画面逐像素清晰。需要 Windows 10/11；\
+				 旧版服务器若显示过小请改用兼容模式"
+			};
 			ui.add_enabled_ui(ready, |ui| {
 				// 自动 DPI 优先：选中它时按窗口尺寸自动算远端分辨率，
 				// 预设保持不动，用户切回来还是原来那档
@@ -2550,12 +2562,16 @@ impl RdpView {
 						},
 					}
 				};
-				design::select_pill(
+				design::select_field(
 					ui,
-					"rdp-resolution",
-					&label,
-					design::SELECT_MENU_WIDE_WIDTH,
-					RESOLUTION_MENU_HEIGHT,
+					design::SelectField {
+						id_salt: "rdp-resolution",
+						label: Some("分辨率"),
+						value: &label,
+						tooltip: Some(resolution_tip),
+						menu_width: design::SELECT_MENU_WIDE_WIDTH,
+						menu_height: RESOLUTION_MENU_HEIGHT,
+					},
 					|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
 						let auto_dpi_selected = self.resolution.follow && !self.resolution.compat;
@@ -2630,20 +2646,21 @@ impl RdpView {
 			});
 
 			// ---- 内容放大倍数 ----
-			ui.add_space(design::GAP_SM);
-			design::toolbar_label(ui, "放大").on_hover_text(
-				"内容放大倍数：适应窗口/铺满时远端按 1/倍数 渲染后铺满窗口；\
-				 原始大小/自定义时保持远端分辨率，本机按倍数放大画面",
-			);
-			ui.add_space(design::GAP_XS);
 			ui.add_enabled_ui(ready, |ui| {
 				let dpi_label = format!("{}%", self.dpi);
-				design::select_pill(
+				design::select_field(
 					ui,
-					"rdp-dpi",
-					&dpi_label,
-					design::SELECT_MENU_WIDTH,
-					RESOLUTION_MENU_HEIGHT,
+					design::SelectField {
+						id_salt: "rdp-dpi",
+						label: Some("放大"),
+						value: &dpi_label,
+						tooltip: Some(
+							"内容放大倍数：适应窗口/铺满时远端按 1/倍数 渲染后铺满窗口；\
+							 原始大小/自定义时保持远端分辨率，本机按倍数放大画面",
+						),
+						menu_width: design::SELECT_MENU_WIDTH,
+						menu_height: RESOLUTION_MENU_HEIGHT,
+					},
 					|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
 						for value in DPI_OPTIONS {
