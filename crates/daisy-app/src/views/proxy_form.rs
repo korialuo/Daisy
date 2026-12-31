@@ -92,19 +92,36 @@ pub fn ui(ctx: &egui::Context, state: &mut ProxyFormState) -> ProxyFormOutcome {
 				});
 
 				super::field_ui(ui, "类型", |ui| {
-					egui::ComboBox::from_id_salt("proxy_kind")
-						.selected_text(match state.proxy.kind {
-							ProxyKind::Socks5 => "SOCKS5",
-							ProxyKind::Http => "HTTP CONNECT",
-						})
-						.show_ui(ui, |ui| {
-							ui.selectable_value(&mut state.proxy.kind, ProxyKind::Socks5, "SOCKS5");
-							ui.selectable_value(
-								&mut state.proxy.kind,
-								ProxyKind::Http,
-								"HTTP CONNECT",
-							);
-						});
+					let kind_label = match state.proxy.kind {
+						ProxyKind::Socks5 => "SOCKS5",
+						ProxyKind::Http => "HTTP CONNECT",
+					};
+					design::select_field(
+						ui,
+						design::SelectField {
+							id_salt: "proxy_kind",
+							label: None,
+							value: kind_label,
+							tooltip: None,
+							menu_width: super::FIELD_WIDTH,
+							menu_height: 120.0,
+							width: Some(super::FIELD_WIDTH),
+						},
+						|ui| {
+							ui.spacing_mut().item_spacing.y = 2.0;
+							for (kind, name) in [
+								(ProxyKind::Socks5, "SOCKS5"),
+								(ProxyKind::Http, "HTTP CONNECT"),
+							] {
+								let selected = state.proxy.kind == kind;
+								if design::menu_option(ui, name, None, selected).clicked()
+									&& !selected
+								{
+									state.proxy.kind = kind;
+								}
+							}
+						},
+					);
 				});
 
 				super::field(ui, "地址", |ui| {
@@ -118,7 +135,7 @@ pub fn ui(ctx: &egui::Context, state: &mut ProxyFormState) -> ProxyFormOutcome {
 				super::field(ui, "端口", |ui| {
 					super::number_row(
 						ui,
-						100.0,
+						super::FIELD_WIDTH,
 						egui::DragValue::new(&mut state.proxy.port).range(1..=65535),
 					)
 				});
@@ -148,7 +165,7 @@ pub fn ui(ctx: &egui::Context, state: &mut ProxyFormState) -> ProxyFormOutcome {
 
 			super::divider(ui);
 			ui.horizontal(|ui| {
-				ui.spacing_mut().item_spacing.x = 2.0;
+				ui.spacing_mut().item_spacing.x = design::GAP_SM;
 				if design::filled_button(ui, "保存").clicked() {
 					match build_input(state) {
 						Ok(input) => outcome = ProxyFormOutcome::Save(Box::new(input)),

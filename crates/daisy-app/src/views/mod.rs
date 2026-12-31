@@ -258,16 +258,44 @@ pub(crate) fn menu(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 /// 4pt 在 28 高的框里几乎看不出来——占位文字和光标都像贴着左边框（实测
 /// 文字墨迹离边框只有 2.5pt）。取 10，与胶囊按钮、搜索框的内边距同档。
 pub(crate) fn text_row(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
-	ui.add_sized(
-		[FIELD_WIDTH, ROW_HEIGHT],
-		edit.vertical_align(egui::Align::Center)
-			.margin(egui::Margin {
-				left: TEXT_PAD_X,
-				right: TEXT_PAD_X,
-				top: TEXT_PAD_Y,
-				bottom: TEXT_PAD_Y,
-			}),
-	)
+	text_row_width(ui, FIELD_WIDTH, edit)
+}
+
+/// 指定宽度的文本输入框（与 [`text_row`] 同一套外观）。
+///
+/// 用于隧道对话框这类需要按列指定宽度的表单；视觉与其它二级界面的
+/// 输入框完全一致：`bg_input` 底、细描边、悬停提亮、聚焦强调色描边。
+pub(crate) fn text_row_width(
+	ui: &mut egui::Ui,
+	width: f32,
+	edit: egui::TextEdit<'_>,
+) -> egui::Response {
+	let tokens = design::tokens(ui.ctx());
+	// 样式改动只在子作用域里生效：默认主题的 TextEdit 无描边、底色近黑，
+	// 和其他控件放到一起像一块块黑洞。这里给输入框一套自己的五态配色。
+	ui.scope(|ui| {
+		let visuals = ui.visuals_mut();
+		visuals.text_edit_bg_color = Some(tokens.bg_input);
+		visuals.widgets.inactive.bg_stroke = egui::Stroke::new(0.5, tokens.border);
+		visuals.widgets.hovered.bg_stroke =
+			egui::Stroke::new(0.5, tokens.border.lerp_to_gamma(tokens.text, 0.25));
+		visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, tokens.accent);
+		visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, tokens.accent);
+		// TextEdit 聚焦时用的是 selection.stroke，不是 widgets.active。
+		visuals.selection.stroke = egui::Stroke::new(1.0, tokens.accent);
+
+		ui.add_sized(
+			[width, ROW_HEIGHT],
+			edit.vertical_align(egui::Align::Center)
+				.margin(egui::Margin {
+					left: TEXT_PAD_X,
+					right: TEXT_PAD_X,
+					top: TEXT_PAD_Y,
+					bottom: TEXT_PAD_Y,
+				}),
+		)
+	})
+	.inner
 }
 
 /// 密码输入框：几何与 [`text_row`] 一致，只是换一份**掩码点更窄**的字体。
@@ -324,20 +352,54 @@ pub(crate) fn number_row(
 	width: f32,
 	value: egui::DragValue<'_>,
 ) -> egui::Response {
-	ui.allocate_ui_with_layout(
-		egui::vec2(width, ROW_HEIGHT),
-		egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
-		|ui| {
-			// 宽度靠 `interact_size` 给：`DragValue` 里的 Button 用
-			// `min_size(ui.spacing().interact_size)`，设好它就撑到 `width` 宽，
-			// 又不会像 `add_sized` 那样把对齐方式换成「居中且铺满」。
-			ui.spacing_mut().interact_size = egui::vec2(width, ROW_HEIGHT);
-			// 数字的左内缩跟文本框对齐：按钮默认 `button_padding.x = 4`，
-			// 同一列里「地址」的 10pt 与「端口」的 4pt 并排就会看出错位。
-			ui.spacing_mut().button_padding.x = TEXT_PAD_X as f32;
-			ui.add(value)
-		},
-	)
+	let tokens = design::tokens(ui.ctx());
+	let hover_fill = tokens.bg_input.lerp_to_gamma(tokens.text, 0.05);
+	let hover_border = tokens.border.lerp_to_gamma(tokens.text, 0.25);
+	ui.scope(|ui| {
+		// DragValue 非编辑态是一个 Button：默认画成灰底胶囊、无描边，和
+		// 旁边的输入框/下拉字段对不上。这里把它套进与输入框一致的配色。
+		let visuals = ui.visuals_mut();
+		visuals.text_edit_bg_color = Some(tokens.bg_input);
+		for (widget, fill, stroke) in [
+			(
+				&mut visuals.widgets.inactive,
+				tokens.bg_input,
+				egui::Stroke::new(0.5, tokens.border),
+			),
+			(
+				&mut visuals.widgets.hovered,
+				hover_fill,
+				egui::Stroke::new(0.5, hover_border),
+			),
+			(
+				&mut visuals.widgets.active,
+				tokens.bg_input,
+				egui::Stroke::new(1.0, tokens.accent),
+			),
+		] {
+			widget.weak_bg_fill = fill;
+			widget.bg_fill = fill;
+			widget.bg_stroke = stroke;
+			widget.fg_stroke = egui::Stroke::new(1.0, tokens.text);
+		}
+		visuals.selection.stroke = egui::Stroke::new(1.0, tokens.accent);
+
+		ui.allocate_ui_with_layout(
+			egui::vec2(width, ROW_HEIGHT),
+			egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+			|ui| {
+				// 宽度靠 `interact_size` 给：`DragValue` 里的 Button 用
+				// `min_size(ui.spacing().interact_size)`，设好它就撑到 `width` 宽，
+				// 又不会像 `add_sized` 那样把对齐方式换成「居中且铺满」。
+				ui.spacing_mut().interact_size = egui::vec2(width, ROW_HEIGHT);
+				// 数字的左内缩跟文本框对齐：按钮默认 `button_padding.x = 4`，
+				// 同一列里「地址」的 10pt 与「端口」的 4pt 并排就会看出错位。
+				ui.spacing_mut().button_padding.x = TEXT_PAD_X as f32;
+				ui.add(value)
+			},
+		)
+		.inner
+	})
 	.inner
 }
 

@@ -1470,20 +1470,6 @@ fn combo_row_label(ui: &mut egui::Ui, text: &str, tokens: &design::Tokens) {
 	);
 }
 
-/// 自定义组合键对话框里的表单输入框。
-fn shortcut_input(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit<'_>) -> egui::Response {
-	ui.add_sized(
-		[width, 28.0],
-		edit.vertical_align(egui::Align::Center)
-			.margin(egui::Margin {
-				left: 10,
-				right: 10,
-				top: 2,
-				bottom: 2,
-			}),
-	)
-}
-
 /// 敲一串文本的事件序列。
 fn type_events(text: &str) -> Vec<InputEvent> {
 	let mut events = Vec::new();
@@ -2176,6 +2162,7 @@ impl RdpView {
 				tooltip: Some("向当前远端发送 Ctrl+Alt+Delete 或自定义组合键"),
 				menu_width: SHORTCUT_MENU_WIDTH,
 				menu_height: SHORTCUT_MENU_HEIGHT,
+				width: None,
 			},
 			|ui| {
 				ui.spacing_mut().item_spacing.y = 2.0;
@@ -2286,7 +2273,7 @@ impl RdpView {
 				combo_row_label(ui, "名称", &tokens);
 				ui.add_space(4.0);
 				let width = ui.available_width();
-				shortcut_input(
+				super::text_row_width(
 					ui,
 					width,
 					egui::TextEdit::singleline(&mut self.new_shortcut_name)
@@ -2295,7 +2282,7 @@ impl RdpView {
 				ui.add_space(8.0);
 				combo_row_label(ui, "组合键", &tokens);
 				ui.add_space(4.0);
-				shortcut_input(
+				super::text_row_width(
 					ui,
 					width,
 					egui::TextEdit::singleline(&mut self.new_shortcut_keys)
@@ -2488,6 +2475,7 @@ impl RdpView {
 					tooltip: Some("画面缩放方式：适应窗口 / 铺满 / 原始大小 / 自定义"),
 					menu_width: design::SELECT_MENU_WIDTH,
 					menu_height: RESOLUTION_MENU_HEIGHT,
+					width: None,
 				},
 				|ui| {
 					ui.spacing_mut().item_spacing.y = 2.0;
@@ -2575,6 +2563,7 @@ impl RdpView {
 						tooltip: Some(resolution_tip),
 						menu_width: design::SELECT_MENU_WIDE_WIDTH,
 						menu_height: RESOLUTION_MENU_HEIGHT,
+						width: None,
 					},
 					|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
@@ -2664,6 +2653,7 @@ impl RdpView {
 						),
 						menu_width: design::SELECT_MENU_WIDTH,
 						menu_height: RESOLUTION_MENU_HEIGHT,
+						width: None,
 					},
 					|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;

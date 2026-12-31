@@ -220,12 +220,30 @@ pub fn ui(
 				// 协议。RDP 的连接界面尚在 S8 收尾，先允许保存。
 				let protocol_before = state.host.protocol;
 				super::field_ui(ui, "协议", |ui| {
-					egui::ComboBox::from_id_salt("protocol")
-						.selected_text(state.host.protocol.as_str().to_uppercase())
-						.show_ui(ui, |ui| {
-							ui.selectable_value(&mut state.host.protocol, Protocol::Ssh, "SSH");
-							ui.selectable_value(&mut state.host.protocol, Protocol::Rdp, "RDP");
-						});
+					design::select_field(
+						ui,
+						design::SelectField {
+							id_salt: "protocol",
+							label: None,
+							value: state.host.protocol.as_str().to_uppercase().as_str(),
+							tooltip: None,
+							menu_width: super::FIELD_WIDTH,
+							menu_height: 120.0,
+							width: Some(super::FIELD_WIDTH),
+						},
+						|ui| {
+							ui.spacing_mut().item_spacing.y = 2.0;
+							for (protocol, name) in [(Protocol::Ssh, "SSH"), (Protocol::Rdp, "RDP")]
+							{
+								let selected = state.host.protocol == protocol;
+								if design::menu_option(ui, name, None, selected).clicked()
+									&& !selected
+								{
+									state.host.protocol = protocol;
+								}
+							}
+						},
+					);
 				});
 				// 换协议就换默认端口（SSH 22 / RDP 3389）。只在端口还是
 				// **原协议的默认值**时才动——用户手填的 2222 不该被吞掉。
@@ -252,7 +270,7 @@ pub fn ui(
 				// 只对 RDP 有意义：SSH 那边的复制粘贴是纯本地的，与远程无关。
 				if state.host.protocol == Protocol::Rdp {
 					super::field_ui(ui, "剪贴板", |ui| {
-						ui.checkbox(&mut state.host.clipboard, "映射剪贴板");
+						design::checkbox(ui, &mut state.host.clipboard, "映射剪贴板");
 					});
 					super::hint(ui, "关闭后不安装 cliprdr 通道，Cmd/Ctrl+C/V 不再跨机同步。");
 				}
@@ -260,7 +278,7 @@ pub fn ui(
 				super::field(ui, "端口", |ui| {
 					super::number_row(
 						ui,
-						100.0,
+						super::FIELD_WIDTH,
 						egui::DragValue::new(&mut state.host.port).range(1..=65535),
 					)
 				});
@@ -272,10 +290,9 @@ pub fn ui(
 				super::field_ui(ui, "", |ui| {
 					let (host, port) = state.probe_target();
 					ui.add_enabled_ui(!host.is_empty(), |ui| {
-						if ui.button("测试连接").clicked() {
+						if design::outline_small_button(ui, "测试连接").clicked() {
 							state.probe_requested = true;
 						}
-						false
 					});
 					let tokens = design::tokens(ui.ctx());
 					match &state.probe_status {
@@ -345,11 +362,17 @@ pub fn ui(
 					state.host.auth = AuthMethod::Password;
 				}
 				super::field_ui(ui, "认证", |ui| {
+					ui.spacing_mut().item_spacing.x = 14.0;
 					let mut use_key = state.host.auth.is_public_key();
 					let before = use_key;
-					let mut switched = ui.radio_value(&mut use_key, false, "密码").clicked();
-					if key_allowed {
-						switched |= ui.radio_value(&mut use_key, true, "公钥").clicked();
+					let mut switched = false;
+					if design::radio(ui, !use_key, "密码").clicked() {
+						use_key = false;
+						switched = true;
+					}
+					if key_allowed && design::radio(ui, use_key, "公钥").clicked() {
+						use_key = true;
+						switched = true;
 					}
 					if switched && use_key != before {
 						state.host.auth = if use_key {
@@ -391,7 +414,7 @@ pub fn ui(
 						});
 
 						super::field_ui(ui, "口令", |ui| {
-							ui.checkbox(&mut pk.has_passphrase, "私钥有口令");
+							design::checkbox(ui, &mut pk.has_passphrase, "私钥有口令");
 						});
 
 						if pk.has_passphrase {
@@ -465,7 +488,7 @@ pub fn ui(
 
 			ui.separator();
 			ui.horizontal(|ui| {
-				ui.spacing_mut().item_spacing.x = 2.0;
+				ui.spacing_mut().item_spacing.x = design::GAP_SM;
 				if design::filled_button(ui, "保存").clicked() {
 					match build_input(state) {
 						Ok(input) => outcome = HostFormOutcome::Save(Box::new(input)),
@@ -497,22 +520,31 @@ fn group_picker(
 ) {
 	super::field_ui(ui, label, |ui| {
 		let summary = group_summary(selected, groups);
-		egui::ComboBox::from_id_salt(id_salt)
-			.selected_text(summary)
-			.show_ui(ui, |ui| {
-				if ui.selectable_label(selected.is_none(), "未分组").clicked() {
+		design::select_field(
+			ui,
+			design::SelectField {
+				id_salt,
+				label: None,
+				value: &summary,
+				tooltip: None,
+				menu_width: super::FIELD_WIDTH,
+				menu_height: 220.0,
+				width: Some(super::FIELD_WIDTH),
+			},
+			|ui| {
+				ui.spacing_mut().item_spacing.y = 2.0;
+				if design::menu_option(ui, "未分组", None, selected.is_none()).clicked() {
 					on_pick(None);
 				}
 				for group in groups {
 					let is_selected = selected == group.id;
-					if ui
-						.selectable_label(is_selected, super::group_display_name(group, groups))
-						.clicked()
-					{
+					let text = super::group_display_name(group, groups);
+					if design::menu_option(ui, &text, None, is_selected).clicked() {
 						on_pick(group.id);
 					}
 				}
-			});
+			},
+		);
 	});
 }
 
@@ -556,12 +588,20 @@ fn proxy_picker(
 				.unwrap_or_else(|| "（代理已删除）".to_string()),
 		};
 
-		egui::ComboBox::from_id_salt(id_salt)
-			.selected_text(summary)
-			.show_ui(ui, |ui| {
-				if ui
-					.selectable_label(selected.is_none(), "无代理（直连）")
-					.clicked()
+		design::select_field(
+			ui,
+			design::SelectField {
+				id_salt,
+				label: None,
+				value: &summary,
+				tooltip: None,
+				menu_width: super::FIELD_WIDTH,
+				menu_height: 220.0,
+				width: Some(super::FIELD_WIDTH),
+			},
+			|ui| {
+				ui.spacing_mut().item_spacing.y = 2.0;
+				if design::menu_option(ui, "无代理（直连）", None, selected.is_none()).clicked()
 				{
 					on_pick(None);
 				}
@@ -573,11 +613,12 @@ fn proxy_picker(
 						proxy.kind,
 						daisy_core::endpoint(&proxy.host, proxy.port)
 					);
-					if ui.selectable_label(is_selected, text).clicked() {
+					if design::menu_option(ui, &text, None, is_selected).clicked() {
 						on_pick(proxy.id);
 					}
 				}
-			});
+			},
+		);
 	});
 }
 
@@ -606,13 +647,20 @@ fn jump_picker(
 				.unwrap_or_else(|| "（跳板机已删除）".to_string()),
 		};
 
-		egui::ComboBox::from_id_salt(id_salt)
-			.selected_text(summary)
-			.show_ui(ui, |ui| {
-				if ui
-					.selectable_label(selected.is_none(), "无跳板机")
-					.clicked()
-				{
+		design::select_field(
+			ui,
+			design::SelectField {
+				id_salt,
+				label: None,
+				value: &summary,
+				tooltip: None,
+				menu_width: super::FIELD_WIDTH,
+				menu_height: 220.0,
+				width: Some(super::FIELD_WIDTH),
+			},
+			|ui| {
+				ui.spacing_mut().item_spacing.y = 2.0;
+				if design::menu_option(ui, "无跳板机", None, selected.is_none()).clicked() {
 					on_pick(None);
 				}
 				for host in candidates {
@@ -622,11 +670,12 @@ fn jump_picker(
 						host.name,
 						daisy_core::endpoint(&host.host, host.port)
 					);
-					if ui.selectable_label(is_selected, text).clicked() {
+					if design::menu_option(ui, &text, None, is_selected).clicked() {
 						on_pick(host.id);
 					}
 				}
-			});
+			},
+		);
 	});
 }
 
@@ -708,20 +757,29 @@ fn cert_section(ui: &mut egui::Ui, state: &mut HostFormState) {
 			);
 		},
 		(Some(shown), true) => {
-			// 可选中：核对指纹时多半要复制出去比
+			let tokens = design::tokens(ui.ctx());
+			// 可选中：核对指纹时多半要复制出去比。放进一张卡片里，
+			// 让它在长表单中是「待核对的数据块」，而不是一段普通正文。
 			super::field_ui(ui, "", |ui| {
-				ui.add(
-					egui::Label::new(
-						egui::RichText::new(fingerprint_lines(shown))
-							.monospace()
-							.size(design::FONT_XS),
-					)
-					.selectable(true),
-				);
+				egui::Frame::NONE
+					.fill(tokens.bg_input)
+					.stroke(egui::Stroke::new(0.5, tokens.border_soft))
+					.corner_radius(design::RADIUS_LG as f32)
+					.inner_margin(egui::Margin::symmetric(10, 8))
+					.show(ui, |ui| {
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(fingerprint_lines(shown))
+									.monospace()
+									.size(design::FONT_XS)
+									.color(tokens.text_dim),
+							)
+							.selectable(true),
+						);
+					});
 			});
 			super::field_ui(ui, "", |ui| {
-				if ui
-					.button("重新信任")
+				if design::outline_small_button(ui, "重新信任")
 					.on_hover_text("删除这条记录。下次连接会重新当作首次连接并记录新指纹。")
 					.clicked()
 				{

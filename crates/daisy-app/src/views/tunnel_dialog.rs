@@ -144,18 +144,9 @@ fn dialog_height(tunnel_count: usize, has_error: bool) -> f32 {
 		+ 8.0 // 安全余量
 }
 
-/// 画一个统一高度的输入框。
+/// 画一个统一高度的输入框（与其它二级界面共用同一套输入框样式）。
 fn field_input(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit<'_>) -> egui::Response {
-	ui.add_sized(
-		[width, INPUT_HEIGHT],
-		edit.vertical_align(egui::Align::Center)
-			.margin(egui::Margin {
-				left: 10,
-				right: 10,
-				top: 2,
-				bottom: 2,
-			}),
-	)
+	super::text_row_width(ui, width, edit)
 }
 
 /// 表单左侧的固定宽度标签。

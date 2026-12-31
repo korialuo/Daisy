@@ -8,6 +8,8 @@ use std::path::Path;
 
 use daisy_core::config::{AppConfig, Theme};
 
+use crate::design;
+
 /// 设置页控件列的宽度。
 ///
 /// 下拉框按内容自适应，会出现 60 / 90 / 80 三种宽度，一列看过去参差不齐；
@@ -139,14 +141,18 @@ fn font_combo(
 		UNKNOWN_FONT_LABEL.to_owned()
 	};
 
-	egui::ComboBox::from_id_salt(id_salt)
-		.width(CONTROL_WIDTH)
-		// 高度交给 ComboBox 自己：在 `show_ui` 里 `set_max_height`
-		// 会跟它的滚动区打架，行被压扁、文字叠在一起
-		.height(FONT_MENU_HEIGHT)
-		.selected_text(shown)
-		.show_ui(ui, |ui| {
-			ui.set_min_width(CONTROL_WIDTH);
+	design::select_field(
+		ui,
+		design::SelectField {
+			id_salt,
+			label: None,
+			value: &shown,
+			tooltip: None,
+			menu_width: CONTROL_WIDTH,
+			menu_height: FONT_MENU_HEIGHT,
+			width: Some(CONTROL_WIDTH),
+		},
+		|ui| {
 			ui.spacing_mut().item_spacing.y = 2.0;
 
 			if font_row(ui, fallback_label, true, current.is_none()) {
@@ -160,7 +166,8 @@ fn font_combo(
 					ui.close();
 				}
 			}
-		});
+		},
+	);
 }
 
 /// 设置窗口本帧的结局。
@@ -238,26 +245,29 @@ pub fn ui(
 			super::section(ui, "外观");
 
 			super::field_ui(ui, "主题", |ui| {
-				egui::ComboBox::from_id_salt("theme")
-					.width(CONTROL_WIDTH)
-					.selected_text(theme_label(config.theme))
-					.show_ui(ui, |ui| {
-						ui.selectable_value(
-							&mut config.theme,
-							Theme::System,
-							theme_label(Theme::System),
-						);
-						ui.selectable_value(
-							&mut config.theme,
-							Theme::Light,
-							theme_label(Theme::Light),
-						);
-						ui.selectable_value(
-							&mut config.theme,
-							Theme::Dark,
-							theme_label(Theme::Dark),
-						);
-					});
+				design::select_field(
+					ui,
+					design::SelectField {
+						id_salt: "theme",
+						label: None,
+						value: theme_label(config.theme),
+						tooltip: None,
+						menu_width: CONTROL_WIDTH,
+						menu_height: 120.0,
+						width: Some(CONTROL_WIDTH),
+					},
+					|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
+						for theme in [Theme::System, Theme::Light, Theme::Dark] {
+							let selected = config.theme == theme;
+							if design::menu_option(ui, theme_label(theme), None, selected).clicked()
+								&& !selected
+							{
+								config.theme = theme;
+							}
+						}
+					},
+				);
 			});
 			super::hint(ui, "「跟随系统」在每次应用设置时重新探测。");
 
@@ -342,36 +352,70 @@ pub fn ui(
 			);
 
 			super::field_ui(ui, "光标", |ui| {
-				egui::ComboBox::from_id_salt("cursor_style")
-					.width(CONTROL_WIDTH)
-					.selected_text(config.terminal.cursor_style.clone())
-					.show_ui(ui, |ui| {
-						for style in ["block", "bar", "underline"] {
-							ui.selectable_value(
-								&mut config.terminal.cursor_style,
-								style.to_string(),
-								style,
-							);
+				let cursor_label = match config.terminal.cursor_style.as_str() {
+					"bar" => "竖线",
+					"underline" => "下划线",
+					_ => "方块",
+				};
+				design::select_field(
+					ui,
+					design::SelectField {
+						id_salt: "cursor_style",
+						label: None,
+						value: cursor_label,
+						tooltip: None,
+						menu_width: CONTROL_WIDTH,
+						menu_height: 160.0,
+						width: Some(CONTROL_WIDTH),
+					},
+					|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
+						for (value, label) in
+							[("block", "方块"), ("bar", "竖线"), ("underline", "下划线")]
+						{
+							let selected = config.terminal.cursor_style == value;
+							if design::menu_option(ui, label, None, selected).clicked()
+								&& !selected
+							{
+								config.terminal.cursor_style = value.to_string();
+							}
 						}
-					});
+					},
+				);
 			});
 
 			super::section(ui, "日志");
 
 			super::field_ui(ui, "级别", |ui| {
-				egui::ComboBox::from_id_salt("log_level")
-					.width(CONTROL_WIDTH)
-					.selected_text(config.log_level.clone())
-					.show_ui(ui, |ui| {
+				let current_level = config.log_level.clone();
+				design::select_field(
+					ui,
+					design::SelectField {
+						id_salt: "log_level",
+						label: None,
+						value: &current_level,
+						tooltip: None,
+						menu_width: CONTROL_WIDTH,
+						menu_height: 180.0,
+						width: Some(CONTROL_WIDTH),
+					},
+					|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
 						for level in ["trace", "debug", "info", "warn", "error"] {
-							ui.selectable_value(&mut config.log_level, level.to_string(), level);
+							let selected = config.log_level == level;
+							if design::menu_option(ui, level, None, selected).clicked()
+								&& !selected
+							{
+								config.log_level = level.to_string();
+							}
 						}
-					});
+					},
+				);
 			});
 			super::hint(ui, "改动立即生效，并写入 config.toml。");
 
 			super::field_ui(ui, "目录", |ui| {
-				if ui.button("打开").clicked() {
+				if design::outline_small_button(ui, "打开").clicked() {
 					open_log_dir = true;
 				}
 			});
@@ -389,7 +433,7 @@ pub fn ui(
 			match update {
 				UpdateView::Idle => {
 					super::field_ui(ui, "更新", |ui| {
-						check_update = ui.button("检查更新").clicked();
+						check_update = design::outline_small_button(ui, "检查更新").clicked();
 					});
 					super::hint(
 						ui,
@@ -404,13 +448,13 @@ pub fn ui(
 				},
 				UpdateView::UpToDate => {
 					super::field_ui(ui, "更新", |ui| {
-						check_update = ui.button("重新检查").clicked();
+						check_update = design::outline_small_button(ui, "重新检查").clicked();
 						ui.label("已是最新版本");
 					});
 				},
 				UpdateView::Available { version, notes } => {
 					super::field_ui(ui, "更新", |ui| {
-						download_update = ui.button("下载更新").clicked();
+						download_update = design::outline_small_button(ui, "下载更新").clicked();
 						ui.label(format!("发现新版本 v{version}"));
 					});
 					if !notes.is_empty() {
@@ -436,7 +480,7 @@ pub fn ui(
 				},
 				UpdateView::Ready { version } => {
 					super::field_ui(ui, "更新", |ui| {
-						install_update = ui.button("重启并更新").clicked();
+						install_update = design::filled_button(ui, "重启并更新").clicked();
 						ui.label(format!("v{version} 已下载并校验"));
 					});
 					super::hint(
@@ -452,7 +496,7 @@ pub fn ui(
 				},
 				UpdateView::Failed { message } => {
 					super::field_ui(ui, "更新", |ui| {
-						check_update = ui.button("重新检查").clicked();
+						check_update = design::outline_small_button(ui, "重新检查").clicked();
 						ui.label("更新失败");
 					});
 					super::hint(ui, message);

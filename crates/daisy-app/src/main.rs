@@ -2691,8 +2691,9 @@ impl eframe::App for DaisyApp {
 				ui.weak("删除后无法恢复，已保存的密码会一并删除。");
 				ui.add_space(8.0);
 				ui.horizontal(|ui| {
-					confirmed = ui.button("删除").clicked();
-					cancelled = ui.button("取消").clicked();
+					ui.spacing_mut().item_spacing.x = design::GAP_SM;
+					confirmed = design::danger_button(ui, "删除").clicked();
+					cancelled = design::ghost_button(ui, "取消").clicked();
 				});
 			});
 			if !open {
@@ -2722,8 +2723,9 @@ impl eframe::App for DaisyApp {
 				ui.weak("删除后无法恢复。引用该代理的主机将回退为直连。");
 				ui.add_space(8.0);
 				ui.horizontal(|ui| {
-					confirmed = ui.button("删除").clicked();
-					cancelled = ui.button("取消").clicked();
+					ui.spacing_mut().item_spacing.x = design::GAP_SM;
+					confirmed = design::danger_button(ui, "删除").clicked();
+					cancelled = design::ghost_button(ui, "取消").clicked();
 				});
 			});
 			if !open {
@@ -2764,8 +2766,9 @@ impl eframe::App for DaisyApp {
 				);
 				ui.add_space(8.0);
 				ui.horizontal(|ui| {
-					submit = ui.button("确定").clicked();
-					cancelled = ui.button("取消").clicked();
+					ui.spacing_mut().item_spacing.x = design::GAP_SM;
+					submit = design::filled_button(ui, "确定").clicked();
+					cancelled = design::ghost_button(ui, "取消").clicked();
 				});
 			});
 			if !show_open {
@@ -2792,8 +2795,9 @@ impl eframe::App for DaisyApp {
 				ui.weak("子分组会一并删除；组内主机不会被删除，会退回「未分组」。");
 				ui.add_space(8.0);
 				ui.horizontal(|ui| {
-					confirmed = ui.button("删除").clicked();
-					cancelled = ui.button("取消").clicked();
+					ui.spacing_mut().item_spacing.x = design::GAP_SM;
+					confirmed = design::danger_button(ui, "删除").clicked();
+					cancelled = design::ghost_button(ui, "取消").clicked();
 				});
 			});
 			if !open {

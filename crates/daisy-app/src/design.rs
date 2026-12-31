@@ -89,6 +89,11 @@ pub struct Tokens {
 	pub mode: Mode,
 	/// 最深的一层：终端画布、输入框内底。
 	pub bg_deep: Color32,
+	/// 表单输入框 / 下拉框底色。
+	///
+	/// 深色比窗口底 `bg_surface` 更深一档（但不像 `bg_deep` 那样纯黑），
+	/// 配合 `border` 细描边形成清晰的输入区域；浅色用纯白，与灰底窗口区分。
+	pub bg_input: Color32,
 	/// 窗口底色。
 	pub bg_base: Color32,
 	/// 面板（侧边栏、标签栏）。
@@ -141,6 +146,7 @@ impl Tokens {
 		Self {
 			mode: Mode::Dark,
 			bg_deep: Color32::from_rgb(0x14, 0x14, 0x16),
+			bg_input: Color32::from_rgb(0x18, 0x18, 0x1B),
 			bg_base: Color32::from_rgb(0x1C, 0x1C, 0x1E),
 			bg_surface: Color32::from_rgb(0x21, 0x21, 0x24),
 			bg_raised: Color32::from_rgb(0x2E, 0x2E, 0x34),
@@ -180,6 +186,7 @@ impl Tokens {
 		Self {
 			mode: Mode::Light,
 			bg_deep: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+			bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
 			bg_base: Color32::from_rgb(0xE8, 0xE8, 0xE8),
 			bg_surface: Color32::from_rgb(0xF3, 0xF3, 0xF3),
 			bg_raised: Color32::from_rgb(0xFF, 0xFF, 0xFF),
@@ -262,7 +269,7 @@ fn style_from(tokens: &Tokens, style: &mut egui::Style) {
 	visuals.extreme_bg_color = tokens.bg_deep;
 	visuals.faint_bg_color = tokens.bg_surface;
 	visuals.code_bg_color = tokens.bg_deep;
-	visuals.text_edit_bg_color = Some(tokens.bg_deep);
+	visuals.text_edit_bg_color = Some(tokens.bg_input);
 	visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
 	visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
 	visuals.window_stroke = Stroke::new(0.5, tokens.border);
@@ -379,6 +386,8 @@ enum ButtonKind {
 	Filled,
 	/// 次级操作：平时透明，悬停才显底色。
 	Ghost,
+	/// 描边按钮：透明底 + 细描边，表单里的次级动作（测试连接、重新信任）。
+	Outline,
 	/// 危险操作：悬停时底色泛红。
 	Danger,
 }
@@ -386,10 +395,14 @@ enum ButtonKind {
 impl ButtonKind {
 	fn fill(self, tokens: &Tokens, hovered: bool) -> Color32 {
 		match (self, hovered) {
-			(ButtonKind::Filled, false) => tokens.bg_raised,
-			(ButtonKind::Filled, true) => tokens.bg_hover,
+			// 主操作是对话框里唯一的强调色块：保存 / 确定 / 新建隧道。
+			// 悬停时向文字色轻混一档，有明确的按压反馈。
+			(ButtonKind::Filled, false) => tokens.accent,
+			(ButtonKind::Filled, true) => tokens.accent.lerp_to_gamma(tokens.text, 0.15),
 			(ButtonKind::Ghost, false) => Color32::TRANSPARENT,
 			(ButtonKind::Ghost, true) => tokens.bg_hover,
+			(ButtonKind::Outline, false) => Color32::TRANSPARENT,
+			(ButtonKind::Outline, true) => tokens.bg_hover,
 			(ButtonKind::Danger, false) => Color32::TRANSPARENT,
 			(ButtonKind::Danger, true) => tokens.danger.gamma_multiply(0.18),
 		}
@@ -397,14 +410,29 @@ impl ButtonKind {
 
 	fn text_color(self, tokens: &Tokens) -> Color32 {
 		match self {
-			ButtonKind::Filled => tokens.text,
+			// 深色主题的强调色是亮蓝，配深色字才够对比；浅色蓝底用白字。
+			ButtonKind::Filled => {
+				if tokens.mode.is_dark() {
+					tokens.bg_deep
+				} else {
+					Color32::WHITE
+				}
+			},
 			ButtonKind::Ghost => tokens.text_muted,
+			ButtonKind::Outline => tokens.text_dim,
 			ButtonKind::Danger => tokens.text_muted,
 		}
 	}
 
 	fn hover_text_color(self, tokens: &Tokens) -> Color32 {
 		match self {
+			ButtonKind::Filled => {
+				if tokens.mode.is_dark() {
+					tokens.bg_deep
+				} else {
+					Color32::WHITE
+				}
+			},
 			ButtonKind::Danger => tokens.danger,
 			_ => tokens.text,
 		}
@@ -444,6 +472,21 @@ fn button(ui: &mut Ui, text: &str, kind: ButtonKind, height: f32) -> Response {
 	if fill != Color32::TRANSPARENT {
 		painter.rect_filled(rect, RADIUS_MD, fill);
 	}
+	if matches!(kind, ButtonKind::Outline) {
+		let border = if !enabled {
+			tokens.border_soft
+		} else if hovered {
+			tokens.border.lerp_to_gamma(tokens.text, 0.25)
+		} else {
+			tokens.border
+		};
+		painter.rect_stroke(
+			rect,
+			RADIUS_MD,
+			Stroke::new(0.5, border),
+			StrokeKind::Inside,
+		);
+	}
 	painter.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
 	response
 }
@@ -462,6 +505,14 @@ pub fn ghost_button(ui: &mut Ui, text: &str) -> Response {
 /// 常驻红色会让整个界面显得警报长鸣。
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
 	button(ui, text, ButtonKind::Danger, 26.0)
+}
+
+/// 表单里的描边次按钮（测试连接、重新信任、检查更新）。
+///
+/// 与字段同高（28）：放进表单行不会把行距顶开；透明底 + 细描边，
+/// 不和主操作按钮（保存/确定）抢视觉重点。
+pub fn outline_small_button(ui: &mut Ui, text: &str) -> Response {
+	button(ui, text, ButtonKind::Outline, 28.0)
 }
 
 /// 占满可用宽度的主按钮（侧边栏顶部的「新建主机」）。
@@ -778,6 +829,159 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 	response
 }
 
+/// 自绘复选框：16px 圆角方框 + 强调色勾选态，整行（方框 + 文字）可点。
+///
+/// 不用 egui 原生 `checkbox`：原生控件跟着全局 `widgets` 配色走，在深色
+/// 表单里只有一颗小灰勾，和输入框的视觉分量对不上。这里用与下拉字段
+/// 同一套 `bg_input` + `border`，选中用强调蓝填充 + 勾号。
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
+	let tokens = tokens(ui.ctx());
+	let font = FontId::proportional(FONT_BASE);
+	let label_width = ui
+		.painter()
+		.layout_no_wrap(label.to_owned(), font.clone(), tokens.text)
+		.size()
+		.x;
+	let (rect, response) =
+		ui.allocate_exact_size(Vec2::new(16.0 + 8.0 + label_width, 28.0), Sense::click());
+	let enabled = ui.is_enabled();
+	let hovered = enabled && response.hovered();
+	let box_rect = Rect::from_center_size(
+		egui::pos2(rect.left() + 8.0, rect.center().y),
+		Vec2::splat(16.0),
+	);
+	let painter = ui.painter();
+	let fill = if *checked {
+		if enabled {
+			tokens.accent
+		} else {
+			tokens.text_faint
+		}
+	} else if hovered {
+		tokens.bg_hover
+	} else {
+		tokens.bg_input
+	};
+	let border = if *checked {
+		tokens.accent
+	} else if hovered {
+		tokens.border.lerp_to_gamma(tokens.text, 0.25)
+	} else {
+		tokens.border
+	};
+	painter.rect_filled(box_rect, RADIUS_SM, fill);
+	painter.rect_stroke(
+		box_rect,
+		RADIUS_SM,
+		Stroke::new(if *checked { 1.0 } else { 0.5 }, border),
+		StrokeKind::Inside,
+	);
+	if *checked {
+		let check_color = if tokens.mode.is_dark() {
+			tokens.bg_deep
+		} else {
+			Color32::WHITE
+		};
+		let center = box_rect.center();
+		let arm = box_rect.width() * 0.26;
+		painter.add(Shape::line(
+			vec![
+				center + vec2(-arm, 0.0),
+				center + vec2(-arm * 0.2, arm * 0.75),
+				center + vec2(arm, -arm * 0.7),
+			],
+			Stroke::new(1.8, check_color),
+		));
+	}
+	let text_color = if !enabled {
+		tokens.text_faint
+	} else {
+		tokens.text
+	};
+	painter.text(
+		egui::pos2(box_rect.right() + 8.0, rect.center().y),
+		Align2::LEFT_CENTER,
+		label,
+		font,
+		text_color,
+	);
+	if enabled && response.clicked() {
+		*checked = !*checked;
+	}
+	response
+}
+
+/// 自绘单选框：16px 圆环 + 选中时强调色圆点，整行可点。
+///
+/// 返回值只用 `clicked()`：由调用方决定把值切到哪个选项（一组单选
+/// 需要互斥更新），这里不自己改状态。
+pub fn radio(ui: &mut Ui, selected: bool, label: &str) -> Response {
+	let tokens = tokens(ui.ctx());
+	let font = FontId::proportional(FONT_BASE);
+	let label_width = ui
+		.painter()
+		.layout_no_wrap(label.to_owned(), font.clone(), tokens.text)
+		.size()
+		.x;
+	let (rect, response) =
+		ui.allocate_exact_size(Vec2::new(16.0 + 8.0 + label_width, 28.0), Sense::click());
+	let enabled = ui.is_enabled();
+	let hovered = enabled && response.hovered();
+	let center = egui::pos2(rect.left() + 8.0, rect.center().y);
+	let painter = ui.painter();
+	painter.circle_filled(
+		center,
+		8.0,
+		if selected || hovered {
+			tokens.bg_input.lerp_to_gamma(tokens.text, 0.04)
+		} else {
+			tokens.bg_input
+		},
+	);
+	painter.circle_stroke(
+		center,
+		8.0,
+		Stroke::new(
+			if selected { 1.5 } else { 1.0 },
+			if !enabled {
+				tokens.border_soft
+			} else if selected {
+				tokens.accent
+			} else if hovered {
+				tokens.border.lerp_to_gamma(tokens.text, 0.25)
+			} else {
+				tokens.border
+			},
+		),
+	);
+	if selected {
+		painter.circle_filled(
+			center,
+			3.6,
+			if enabled {
+				tokens.accent
+			} else {
+				tokens.text_faint
+			},
+		);
+	}
+	let text_color = if !enabled {
+		tokens.text_faint
+	} else if selected || hovered {
+		tokens.text
+	} else {
+		tokens.text_dim
+	};
+	painter.text(
+		egui::pos2(center.x + 8.0 + 8.0, rect.center().y),
+		Align2::LEFT_CENTER,
+		label,
+		font,
+		text_color,
+	);
+	response
+}
+
 /// 工具栏控件前的弱化说明文字（如「分辨率」「放大」）。
 pub fn toolbar_label(ui: &mut Ui, text: &str) -> Response {
 	let color = tokens(ui.ctx()).text_muted;
@@ -877,6 +1081,10 @@ pub struct SelectField<'a> {
 	pub menu_width: f32,
 	/// 弹出菜单内容的最大高度（超出滚动）。
 	pub menu_height: f32,
+	/// 字段的固定宽度（表单里用来让右边缘对齐）。`None` 按内容自适应。
+	///
+	/// 值比这个宽度还长时仍会撑开，不会把文字裁掉。
+	pub width: Option<f32>,
 }
 
 /// 工具栏下拉字段：一体化「标签 + 当前值 + 箭头」的圆角字段，点击弹出菜单。
@@ -906,6 +1114,7 @@ pub fn select_field<R>(
 		tooltip,
 		menu_width,
 		menu_height,
+		width: fixed_width,
 	} = field;
 	let tokens = tokens(ui.ctx());
 	let enabled = ui.is_enabled();
@@ -937,6 +1146,7 @@ pub fn select_field<R>(
 		+ arrow_gap
 		+ arrow_size
 		+ padding_right;
+	let width = fixed_width.map_or(width, |fixed| fixed.max(width));
 
 	let (rect, _) = ui.allocate_exact_size(Vec2::new(width, field_height), Sense::hover());
 	let response = ui.interact(rect, ui.make_persistent_id(id_salt), Sense::click());
