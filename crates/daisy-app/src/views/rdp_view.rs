@@ -1809,6 +1809,10 @@ impl RdpView {
 			// （Spinner 自己也会要帧，但不该指望控件内部实现）
 			ui.ctx().request_repaint_after(repaint_interval());
 		} else {
+			// 中央面板没有内边距：工具栏上方必须自己留出与下方一致的间距。
+			// 下方与画面之间是竖向布局的 item_spacing（GAP_SM=8），这里补同样
+			// 的 8，不让字段贴着标签栏分隔线、底边却悬着 8——上下缝隙不对称。
+			ui.add_space(design::GAP_SM);
 			self.toolbar(ui);
 			self.shortcuts_dialog(ui.ctx());
 			self.clipboard_banner(ui);
