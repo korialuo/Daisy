@@ -2899,6 +2899,9 @@ impl eframe::App for DaisyApp {
 				self.sftp = None;
 			}
 		}
+
+		// 结算本帧的二级对话框登记：下一帧 RDP/终端视图据此让出键盘与粘贴。
+		views::finish_dialog_frame(ui.ctx());
 	}
 }
 

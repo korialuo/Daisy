@@ -4013,6 +4013,10 @@ impl RdpView {
 		if self.shortcuts_open {
 			return;
 		}
+		// 二级对话框打开时，指针滑过画布不该带着远端光标一起动
+		if crate::views::any_dialog_open(ui.ctx()) {
+			return;
+		}
 		// 不需要焦点：鼠标划过就该动
 		if !(response.hovered() || response.is_pointer_button_down_on()) {
 			return;
@@ -4069,6 +4073,22 @@ impl RdpView {
 			response.request_focus();
 		}
 
+		// 键盘焦点在别的控件上（例如二级对话框里的输入框、侧边栏搜索框）：
+		// 这一帧的输入——尤其是 Event::Paste / Copy / Cut——都属于那个控件，
+		// 不能因为画布没在键盘焦点上就顺手把剪贴板发去远端。
+		// 注意上面刚把「点画布」的焦点拿回来，所以点画布时不算被拦。
+		let foreign_focus = focus_is_elsewhere(ui.ctx(), response.id);
+		if foreign_focus {
+			tracing::debug!("[输入] 键盘焦点在本地控件上：跳过远端输入转发");
+			return;
+		}
+		// 二级对话框打开但焦点暂时不在具体控件上：指针/滚轮仍可操作远端，
+		// 键盘与剪贴板快捷键必须留给对话框（新建主机里 Ctrl/Cmd+V 是填表单）。
+		let dialog_open = crate::views::any_dialog_open(ui.ctx());
+		if dialog_open {
+			tracing::debug!("[输入] 二级对话框打开：跳过远端键盘/剪贴板转发");
+		}
+
 		// **剪贴板快捷键不受焦点门控约束。**
 		//
 		// `Event::Paste` / `Copy` / `Cut` 是 **egui-winit 在窗口层面**
@@ -4093,7 +4113,7 @@ impl RdpView {
 		// 这里直接读原始按键：`V` 按下且带 command/ctrl 修饰键，
 		// 就自己从系统剪贴板取文本、主动触发粘贴。
 		// 这样即便 `Event::Paste` 这条路整个失效，Cmd+V 依然能用。
-		{
+		if !dialog_open {
 			let events = ui.ctx().input(|input| input.events.clone());
 			// **同帧去重**：Cmd+V 由 egui-winit 直接产出 `Event::Paste`，
 			// 而 Ctrl+V 不产出 Paste、只产出 `Event::Key{V}`（mac 上
@@ -4153,7 +4173,7 @@ impl RdpView {
 			}
 			match event {
 				egui::Event::ModifiersChanged(_) => {},
-				egui::Event::Paste(text) => {
+				egui::Event::Paste(text) if !dialog_open => {
 					// 带 Shift 的粘贴（Ctrl+Shift+V）保留 Shift：交给下方按原组合
 					// 处理（仍会先同步剪贴板内容，只是注入 Ctrl+Shift+V）。
 					if is_shift_clipboard_shortcut(live_modifiers) {
@@ -4166,7 +4186,7 @@ impl RdpView {
 					// 覆盖掉。统一走「文件优先」的判定。
 					self.paste_clipboard_to_remote(false);
 				},
-				egui::Event::Copy => {
+				egui::Event::Copy if !dialog_open => {
 					// Ctrl/⌘+Shift+C：egui-winit 只看主修饰键，也把它吞成了
 					// Copy；照常规注入 Ctrl+C 会丢掉 Shift（终端/IDE 里
 					// Ctrl+Shift+C 是复制，Ctrl+C 却是中断）。保留 Shift 按原组合转发。
@@ -4191,7 +4211,7 @@ impl RdpView {
 						self.send_copy_to_remote(false);
 					}
 				},
-				egui::Event::Cut => {
+				egui::Event::Cut if !dialog_open => {
 					// Windows 上 Shift+Delete 会被 egui-winit 也当成「剪切」事件
 					// （`is_cut_command` 认 `shift + Key::Delete`），它要的是
 					// 「永久删除 / 前向删除」，不是剪切。这里放行给下面的焦点
@@ -4242,7 +4262,7 @@ impl RdpView {
 		// 放在焦点门控之后、且要求本窗口是活动窗口：焦点在本地输入框
 		// 或别的窗口时按 CapsLock 不该切到远端。
 		let toggles = caps_lock::take_toggles();
-		if toggles > 0 && ui.ctx().input(|input| input.focused) {
+		if toggles > 0 && !dialog_open && ui.ctx().input(|input| input.focused) {
 			tracing::info!("[输入] CapsLock 切换 {toggles} 次 → 转发到远端");
 			for _ in 0..toggles {
 				self.session.send_input(key_event(RdpKey::CapsLock, true));
@@ -4290,6 +4310,8 @@ impl RdpView {
 				tracing::debug!("[输入] 有焦点时收到按键 {key:?} pressed={pressed}");
 			}
 			match event {
+				// 对话框打开时，剪贴板事件与按键都归本地表单，不碰远端
+				egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut if dialog_open => {},
 				// Cmd+V：**egui-winit 在这里直接 return 了**——它只产出
 				// `Event::Paste`，不会再发对应的 `Event::Key`。
 				// 也就是说「V」这个按键**根本到不了远端**，光同步剪贴板内容
@@ -4330,6 +4352,7 @@ impl RdpView {
 					self.paste_clipboard_to_remote(true);
 				},
 				egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => {},
+				egui::Event::Key { .. } if dialog_open => {},
 				egui::Event::Key {
 					key,
 					physical_key,
@@ -4925,6 +4948,14 @@ fn is_shift_delete_cut(modifiers: egui::Modifiers, on_windows: bool) -> bool {
 ///
 /// 注意 `Shift+Insert`（Windows 的粘贴等价键）：`shift` 按着但
 /// ctrl/command 未按，不算「带 Shift 的 Ctrl 组合」，仍走普通粘贴流程。
+/// 键盘焦点是否在画布之外的控件上（输入框、下拉框、侧边栏等）。
+///
+/// 此时本帧的 `Event::Paste` / `Copy` / `Cut` 与按键都属于那个控件；
+/// RDP 视图必须让出键盘，否则在新建主机等二级页面里粘贴会把剪贴板发到远端。
+fn focus_is_elsewhere(ctx: &egui::Context, canvas_id: egui::Id) -> bool {
+	ctx.memory(|memory| memory.focused().is_some_and(|focused| focused != canvas_id))
+}
+
 fn is_shift_clipboard_shortcut(modifiers: egui::Modifiers) -> bool {
 	modifiers.shift && (modifiers.ctrl || modifiers.command)
 }
@@ -7046,6 +7077,35 @@ mod tests {
 		assert_eq!(RdpView::reason_body("网络中断"), "网络中断");
 		assert_eq!(RdpView::reason_body(""), "");
 	}
+}
+
+/// 本地输入框拿到焦点后，RDP 视图必须让出键盘（含 Event::Paste）。
+#[test]
+fn focus_is_elsewhere_detects_text_edit_focus() {
+	let ctx = egui::Context::default();
+	let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+	let canvas = egui::Id::new("rdp-canvas");
+
+	let mut field = String::new();
+	let mut output = ctx.run_ui(
+		egui::RawInput {
+			screen_rect: Some(screen),
+			..Default::default()
+		},
+		|ui| {
+			let response = ui.add(egui::TextEdit::singleline(&mut field));
+			response.request_focus();
+		},
+	);
+	output.textures_delta.clear();
+	assert!(
+		focus_is_elsewhere(&ctx, canvas),
+		"输入框聚焦时 RDP 画布不能认为键盘归自己"
+	);
+
+	// 焦点回到画布自己时不算「在别处」
+	ctx.memory_mut(|memory| memory.request_focus(canvas));
+	assert!(!focus_is_elsewhere(&ctx, canvas));
 }
 
 #[cfg(test)]

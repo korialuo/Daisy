@@ -566,7 +566,9 @@ impl TerminalView {
 			// 必须每帧设：`set_focus_lock_filter` 只认「上一帧和这一帧都持有焦点」
 			// 的控件，设一次会被后续帧丢掉。
 			lock_keys(ui.ctx(), response.id);
-			if !self.menu_open {
+			// 二级对话框打开时键盘归对话框（新建主机等表单里 Ctrl/Cmd+V 要
+			// 填输入框，不能漏进终端——尤其是打开对话框前终端还拿着焦点）。
+			if !self.menu_open && !crate::views::any_dialog_open(ui.ctx()) {
 				self.handle_keyboard(ui);
 			}
 		}
@@ -2126,6 +2128,63 @@ mod tests {
 			"echo",
 			"应当把选中的文本写进链路，而不是剪贴板里的东西"
 		);
+	}
+
+	/// 二级对话框打开时，键盘和粘贴快捷键归对话框；即便终端仍拿着焦点，
+	/// 也不能把内容漏进远端/本地 shell。关掉对话框后要恢复正常。
+	#[cfg(unix)]
+	#[test]
+	fn dialog_open_blocks_terminal_keys_and_paste() {
+		let ctx = egui::Context::default();
+		let mut warmup = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+		warmup.textures_delta.clear();
+
+		let (mut view, written) = attached_view(&ctx);
+
+		// 模拟主界面顺序：终端画完后叠一个二级对话框（当前帧还没聚焦输入框）
+		let mut open = true;
+		let mut field = String::new();
+		let mut output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: test_screen(),
+				..Default::default()
+			},
+			|ui| {
+				view.ui(ui);
+				crate::views::dialog(ui.ctx(), "新建主机", [320.0, 200.0], &mut open, |ui| {
+					ui.add(egui::TextEdit::singleline(&mut field));
+				});
+			},
+		);
+		output.textures_delta.clear();
+		crate::views::finish_dialog_frame(&ctx);
+
+		pass_with_events(
+			&ctx,
+			&mut view,
+			vec![egui::Event::Paste("secret".to_owned())],
+		);
+		assert!(
+			written_bytes(&written).is_empty(),
+			"二级对话框打开时粘贴不能漏进终端"
+		);
+
+		// 对话框关掉后再粘贴要恢复正常
+		let mut output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: test_screen(),
+				..Default::default()
+			},
+			|ui| view.ui(ui),
+		);
+		output.textures_delta.clear();
+		crate::views::finish_dialog_frame(&ctx);
+		pass_with_events(
+			&ctx,
+			&mut view,
+			vec![egui::Event::Paste("hello".to_owned())],
+		);
+		assert_eq!(written_bytes(&written), b"hello");
 	}
 
 	// ---------- 键盘：Tab 自动补全 / 长按退格 ----------

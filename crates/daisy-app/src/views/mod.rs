@@ -415,6 +415,34 @@ const PAD_BOTTOM: f32 = 10.0;
 /// 标题栏高度。
 const TITLE_HEIGHT: f32 = 32.0;
 
+/// egui 临时数据键：本帧绘制过二级对话框。
+const DIALOG_FRAME_KEY: &str = "daisy_dialog_frame_open";
+/// egui 临时数据键：上一帧有二级对话框打开。
+const DIALOG_LAST_KEY: &str = "daisy_dialog_last_open";
+
+/// 在 `DaisyApp::ui` 末尾调用：把本帧的对话框登记结算给下一帧查询。
+pub(crate) fn finish_dialog_frame(ctx: &egui::Context) {
+	let frame_open = ctx.data(|data| {
+		data.get_temp::<bool>(egui::Id::new(DIALOG_FRAME_KEY))
+			.unwrap_or(false)
+	});
+	ctx.data_mut(|data| {
+		data.insert_temp(egui::Id::new(DIALOG_LAST_KEY), frame_open);
+		data.insert_temp(egui::Id::new(DIALOG_FRAME_KEY), false);
+	});
+}
+
+/// 当前是否有二级对话框打开（取自上一帧的登记）。
+///
+/// 对话框是画在 `CentralPanel` 之后的，RDP / 终端视图在画自己时只能看到
+/// 上一帧的登记；对话框一打开就会持续显示，这一帧的延迟足够挡住输入。
+pub(crate) fn any_dialog_open(ctx: &egui::Context) -> bool {
+	ctx.data(|data| {
+		data.get_temp::<bool>(egui::Id::new(DIALOG_LAST_KEY))
+			.unwrap_or(false)
+	})
+}
+
 /// 打开一个对话框：自绘标题栏 + 内容区。
 ///
 /// 不用 egui 自带的标题栏，两个原因都在肉眼可见处：
@@ -434,6 +462,9 @@ pub(crate) fn dialog(
 	open: &mut bool,
 	add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+	// 登记本帧有二级对话框：RDP/终端视图据此让出键盘与粘贴快捷键，
+	// 避免在新建主机等表单里按 Cmd/Ctrl+V 时把剪贴板发到远端。
+	ctx.data_mut(|data| data.insert_temp(egui::Id::new(DIALOG_FRAME_KEY), true));
 	let frame = egui::Frame::window(&ctx.style_of(ctx.theme())).inner_margin(egui::Margin::ZERO);
 
 	egui::Window::new(title)
@@ -560,4 +591,44 @@ pub(crate) fn reset_row_metrics() {
 #[cfg(all(test, unix))]
 pub(crate) fn row_metrics() -> Vec<(f32, f32)> {
 	ROW_METRICS.with(|rows| rows.borrow().clone())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 对话框登记：本帧画过对话框，下一帧查询才为真；不再画就恢复为假。
+	#[test]
+	fn dialog_open_flag_is_set_for_the_next_frame() {
+		let ctx = egui::Context::default();
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+
+		let pass = |with_dialog: bool| {
+			let mut open = true;
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					..Default::default()
+				},
+				|ui| {
+					if with_dialog {
+						dialog(ui.ctx(), "新建主机", [300.0, 200.0], &mut open, |ui| {
+							ui.label("x");
+						});
+					}
+				},
+			);
+			output.textures_delta.clear();
+			finish_dialog_frame(&ctx);
+		};
+
+		pass(false);
+		assert!(!any_dialog_open(&ctx), "没画对话框时不能误报");
+
+		pass(true);
+		assert!(any_dialog_open(&ctx), "画过二级对话框后下一帧必须能查到");
+
+		pass(false);
+		assert!(!any_dialog_open(&ctx), "对话框关闭后必须恢复为假");
+	}
 }
