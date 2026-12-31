@@ -3311,20 +3311,32 @@ impl RdpView {
 
 	/// 补发 Ctrl+C / Ctrl+X 到远端（S8-63）。
 	fn send_copy_to_remote(&mut self, cut: bool) {
-		let letter = if cut { RdpKey::X } else { RdpKey::C };
+		let (key, label) = if cut {
+			(RdpKey::X, "Ctrl+X")
+		} else {
+			(RdpKey::C, "Ctrl+C")
+		};
+		self.inject_clipboard_combo(key, label);
+	}
+
+	/// 补发一个「Ctrl + 主键」的剪贴板组合到远端。
+	///
+	/// 主键不限于 C/X：Windows 的 `Ctrl+Insert` 同样是复制，egui-winit 也把
+	/// 它吞成 `Event::Copy`。若一律按 Ctrl+C 补发，远端终端里就变成中断了。
+	fn inject_clipboard_combo(&mut self, key: RdpKey, label: &str) {
 		// Ctrl 必须**按住到底**，且按键之间不能连发——
 		// `send_input` 是同步写通道的，四条连着发会被远端当成同一批，
 		// Ctrl 被丢掉、远端只看到字母本身（粘贴路径已修，这里同理）。
-		let key = |key: RdpKey, down: bool| InputEvent::Key {
+		let event = |key: RdpKey, down: bool| InputEvent::Key {
 			key,
 			down,
 			repeat: false,
 		};
-		self.session.send_input(key(RdpKey::ControlLeft, true));
-		self.session.send_input(key(letter, true));
-		self.session.send_input(key(letter, false));
-		self.session.send_input(key(RdpKey::ControlLeft, false));
-		tracing::debug!("剪贴板：已补发 Ctrl+{} 到远端", if cut { "X" } else { "C" });
+		self.session.send_input(event(RdpKey::ControlLeft, true));
+		self.session.send_input(event(key, true));
+		self.session.send_input(event(key, false));
+		self.session.send_input(event(RdpKey::ControlLeft, false));
+		tracing::debug!("剪贴板：已补发 {label} 到远端");
 	}
 
 	/// 把某个键作为「一次点按」补发给远端（按下 + 抬起）。
@@ -4162,10 +4174,22 @@ impl RdpView {
 						tracing::debug!("[输入] 收到 Shift 组合的 Copy：保留 Shift 交给下方");
 						continue;
 					}
-					tracing::info!("[输入] 收到 Event::Copy");
+					// Windows 上 Ctrl+Insert 也产出 Event::Copy；与 Ctrl+C 同为
+					// 复制，但补发 Ctrl+C 到远端终端会变成中断，按系统按键状态
+					// 区分后原样补发 Ctrl+Insert。
+					let insert_copy =
+						cfg!(target_os = "windows") && crate::terminal::insert_key_down();
+					tracing::info!(
+						"[输入] 收到 Event::Copy{}",
+						if insert_copy { "（Ctrl+Insert）" } else { "" }
+					);
 					self.user_tried_remote_copy = true;
 					self.copy_attempt_at = Some(std::time::Instant::now());
-					self.send_copy_to_remote(false);
+					if insert_copy {
+						self.inject_clipboard_combo(RdpKey::Insert, "Ctrl+Insert");
+					} else {
+						self.send_copy_to_remote(false);
+					}
 				},
 				egui::Event::Cut => {
 					// Windows 上 Shift+Delete 会被 egui-winit 也当成「剪切」事件

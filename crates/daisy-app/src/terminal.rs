@@ -571,13 +571,21 @@ impl TerminalView {
 			return;
 		}
 
-		// 先还原剪贴板事件：非 macOS 上 egui-winit 会把 Ctrl+C / Ctrl+X
-		// 也吞成 Event::Copy / Event::Cut，终端原本收不到 Ctrl+C（发不出
-		// SIGINT），还会被当成复制。规则见 `normalize_terminal_events`。
+		// 先还原剪贴板事件：非 macOS 上 egui-winit 会把 Ctrl+C / Ctrl+X /
+		// Ctrl+Insert / Shift+Delete 等吞成 Event::Copy / Event::Cut，终端
+		// 原本收不到这些按键。规则见 `normalize_terminal_events`。
+		let platform = InputPlatform::current();
+		// Ctrl+Insert（复制）与 Ctrl+C 在 egui 里都是 Event::Copy，只能借
+		// 系统按键状态区分；只在真的出现 Copy 事件时才查询。
+		let insert_down = platform == InputPlatform::Windows
+			&& events
+				.iter()
+				.any(|event| matches!(event, egui::Event::Copy))
+			&& insert_key_down();
 		let (events, copy_requested) =
-			normalize_terminal_events(&events, frame_modifiers, cfg!(target_os = "macos"));
+			normalize_terminal_events(&events, frame_modifiers, platform, insert_down);
 
-		// 复制选区：macOS 的 ⌘C 与其它平台的 Ctrl+Shift+C 会走到这里。
+		// 复制选区：macOS 的 ⌘C、其它平台的 Ctrl+Shift+C / Ctrl+Insert。
 		// 没有选区时什么都不做，不往链路里发任何字节。
 		if copy_requested && let Some(text) = self.selected_text() {
 			self.copy_to_clipboard(&text);
@@ -1031,22 +1039,72 @@ fn cell_at(
 	(row.min(rows - 1), col.min(cols - 1))
 }
 
+/// 终端键盘事件规则所依赖的平台差异。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputPlatform {
+	/// macOS：命令键是 ⌘，Ctrl+C 本来就是普通按键事件。
+	MacOs,
+	/// Windows：命令键是 Ctrl；Ctrl+Insert 复制、Ctrl+V 粘贴、Shift+Delete 是剪切事件。
+	Windows,
+	/// Linux：命令键是 Ctrl；终端习惯 Ctrl+Shift+C/V 复制/粘贴，Ctrl+V 是 0x16。
+	Linux,
+}
+
+impl InputPlatform {
+	fn current() -> Self {
+		if cfg!(target_os = "macos") {
+			Self::MacOs
+		} else if cfg!(target_os = "windows") {
+			Self::Windows
+		} else {
+			Self::Linux
+		}
+	}
+}
+
+/// Windows 上检测 Insert 键当前是否按下。
+///
+/// egui-winit 把 `Ctrl+Insert`（复制）与 `Ctrl+C` 都吞成 `Event::Copy`，
+/// 事件本身不带键位信息；只能借系统按键状态把两者区分开。非 Windows
+/// 平台没有这个歧义，恒为 `false`。
+#[cfg(target_os = "windows")]
+pub(crate) fn insert_key_down() -> bool {
+	use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_INSERT};
+	// SAFETY: GetAsyncKeyState 只读取按键状态，无副作用。
+	let state = unsafe { GetAsyncKeyState(VK_INSERT as i32) };
+	(state as u16) & 0x8000 != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn insert_key_down() -> bool {
+	false
+}
+
 /// 把 egui 的剪贴板事件还原成终端该收到的按键输入。
 ///
-/// egui-winit 判定「复制/剪切」只看命令键：macOS 上是 ⌘，**其它平台就是
-/// Ctrl**，且不看 Shift。于是 Windows / Linux 上终端里的 `Ctrl+C` 会变成
-/// 应用级的 `Event::Copy`、`Ctrl+X` 变成 `Event::Cut`，真正的 `Event::Key`
-/// 根本不会产生——终端收不到 `0x03`，Ctrl+C 终止不了远端进程；界面层若还
-/// 顺手复制了选区，用户看到的就是「Ctrl+C 被当成了复制」。
+/// egui-winit 判定「复制/剪切/粘贴」只看命令键：macOS 上是 ⌘，**其它平台
+/// 就是 Ctrl**，且基本不看 Shift。于是 Windows / Linux 上终端里的
+/// `Ctrl+C`、`Ctrl+X`、`Ctrl+Insert`、`Shift+Delete`、`Ctrl+V` 等会变成
+/// 应用级的 `Copy` / `Cut` / `Paste` 事件，真正的 `Event::Key` 根本不会
+/// 产生——终端收不到 `0x03`，Ctrl+C 终止不了远端进程；界面层若还顺手
+/// 复制了选区，用户看到的就是「Ctrl+C 被当成了复制」。
 ///
 /// 还原规则：
-/// - **macOS**：`Event::Copy` 是 ⌘C → 复制选区；物理 Ctrl+C 本来就会以
-///   `Event::Key` 到达，照常编码成 `0x03`。
-/// - **其它平台**：
-///   - 带 Shift 的 `Event::Copy` 是 `Ctrl+Shift+C` → 复制选区；
-///   - 不带 Shift 的 `Event::Copy` 是 `Ctrl+C` → 还原成 `Key{C, Ctrl}`，
-///     由终端层编码成 `0x03`（SIGINT），**不再复制选区**；
-///   - `Event::Cut`（`Ctrl+X`）→ 还原成 `Key{X, Ctrl}`（`0x18`）。
+/// - **macOS**：`Event::Copy` 是 ⌘C → 复制选区，`Event::Paste` 是 ⌘V →
+///   粘贴；物理 Ctrl+C/V 本来就会以 `Event::Key` 到达，照常编码。
+/// - **Windows**：
+///   - `Copy` 带 Shift（`Ctrl+Shift+C`）或 Insert 键当前按下
+///     （`Ctrl+Insert`）→ 复制选区；
+///   - 其余 `Copy`（`Ctrl+C`）→ 还原成 `Key{C, Ctrl}` → `0x03`（SIGINT），
+///     不再复制选区；
+///   - `Cut` 带 Shift 且无 Ctrl（`Shift+Delete`）→ 还原成 `Key{Delete}` →
+///     `ESC[3~`；其余（`Ctrl+X`）→ `Key{X, Ctrl}` → `0x18`；
+///   - `Paste`（`Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert`）→ 粘贴。
+/// - **Linux**：
+///   - `Copy` 带 Shift（`Ctrl+Shift+C`）→ 复制选区，否则 `Ctrl+C` → `0x03`；
+///   - `Cut`（`Ctrl+X`）→ `0x18`；
+///   - `Paste` 带 Shift（`Ctrl+Shift+V`）→ 粘贴；不带 Shift 的 `Ctrl+V`
+///     还原成 `Key{V, Ctrl}` → `0x16`（终端里是 quoted-insert / vim 块选择）。
 ///
 /// 返回值第二项表示「是否需要把当前选区写入系统剪贴板」。遍历时按事件顺序
 /// 追踪 `ModifiersChanged`，不能用帧末的全局修饰键状态——快速松手时同一批
@@ -1054,20 +1112,27 @@ fn cell_at(
 fn normalize_terminal_events(
 	events: &[egui::Event],
 	initial_modifiers: egui::Modifiers,
-	is_macos: bool,
+	platform: InputPlatform,
+	insert_down: bool,
 ) -> (Vec<egui::Event>, bool) {
 	let mut outgoing = Vec::with_capacity(events.len());
 	let mut modifiers = initial_modifiers;
 	let mut copy_selection = false;
-	let control_key = |key: egui::Key| egui::Event::Key {
+	let make_key = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
 		key,
 		physical_key: Some(key),
 		pressed: true,
 		repeat: false,
-		modifiers: egui::Modifiers {
-			ctrl: true,
-			..egui::Modifiers::default()
-		},
+		modifiers,
+	};
+	let control_key = |key: egui::Key| {
+		make_key(
+			key,
+			egui::Modifiers {
+				ctrl: true,
+				..egui::Modifiers::default()
+			},
+		)
 	};
 
 	for event in events {
@@ -1076,17 +1141,28 @@ fn normalize_terminal_events(
 				modifiers = *next;
 				outgoing.push(event.clone());
 			},
-			egui::Event::Copy => {
-				if is_macos || modifiers.shift {
+			egui::Event::Copy => match platform {
+				InputPlatform::MacOs => copy_selection = true,
+				InputPlatform::Windows if modifiers.shift || insert_down => {
 					copy_selection = true;
-				} else {
-					outgoing.push(control_key(egui::Key::C));
-				}
+				},
+				InputPlatform::Linux if modifiers.shift => copy_selection = true,
+				_ => outgoing.push(control_key(egui::Key::C)),
 			},
-			egui::Event::Cut => {
-				if !is_macos {
-					outgoing.push(control_key(egui::Key::X));
-				}
+			egui::Event::Cut => match platform {
+				InputPlatform::MacOs => {},
+				InputPlatform::Windows
+					if modifiers.shift && !modifiers.ctrl && !modifiers.command =>
+				{
+					outgoing.push(make_key(egui::Key::Delete, egui::Modifiers::default()));
+				},
+				_ => outgoing.push(control_key(egui::Key::X)),
+			},
+			egui::Event::Paste(_) => match platform {
+				InputPlatform::Linux if !modifiers.shift => {
+					outgoing.push(control_key(egui::Key::V));
+				},
+				_ => outgoing.push(event.clone()),
 			},
 			other => outgoing.push(other.clone()),
 		}
@@ -1222,7 +1298,8 @@ mod tests {
 			command: true,
 			..egui::Modifiers::default()
 		};
-		let (outgoing, copy) = normalize_terminal_events(&[egui::Event::Copy], ctrl, false);
+		let (outgoing, copy) =
+			normalize_terminal_events(&[egui::Event::Copy], ctrl, InputPlatform::Windows, false);
 		assert!(!copy, "Ctrl+C 不能走复制选区");
 		assert_eq!(outgoing.len(), 1);
 		match &outgoing[0] {
@@ -1261,8 +1338,12 @@ mod tests {
 			egui::Event::Copy,
 			egui::Event::ModifiersChanged(ctrl),
 		];
-		let (outgoing, copy) =
-			normalize_terminal_events(&events, egui::Modifiers::default(), false);
+		let (outgoing, copy) = normalize_terminal_events(
+			&events,
+			egui::Modifiers::default(),
+			InputPlatform::Windows,
+			false,
+		);
 		assert!(copy, "Ctrl+Shift+C 应复制选区");
 		assert!(
 			!outgoing
@@ -1280,7 +1361,8 @@ mod tests {
 			command: true,
 			..egui::Modifiers::default()
 		};
-		let (outgoing, copy) = normalize_terminal_events(&[egui::Event::Cut], ctrl, false);
+		let (outgoing, copy) =
+			normalize_terminal_events(&[egui::Event::Cut], ctrl, InputPlatform::Windows, false);
 		assert!(!copy);
 		assert!(matches!(
 			outgoing.as_slice(),
@@ -1301,7 +1383,8 @@ mod tests {
 			mac_cmd: true,
 			..egui::Modifiers::default()
 		};
-		let (outgoing, copy) = normalize_terminal_events(&[egui::Event::Copy], cmd, true);
+		let (outgoing, copy) =
+			normalize_terminal_events(&[egui::Event::Copy], cmd, InputPlatform::MacOs, false);
 		assert!(copy, "macOS 上 Copy 是 ⌘C，应复制选区");
 		assert!(outgoing.is_empty(), "复制不应再向终端发按键");
 
@@ -1316,7 +1399,8 @@ mod tests {
 			repeat: false,
 			modifiers: ctrl,
 		};
-		let (outgoing, copy) = normalize_terminal_events(&[ctrl_c], ctrl, true);
+		let (outgoing, copy) =
+			normalize_terminal_events(&[ctrl_c], ctrl, InputPlatform::MacOs, false);
 		assert!(!copy);
 		assert!(
 			matches!(
@@ -1329,6 +1413,126 @@ mod tests {
 			),
 			"物理 Ctrl+C 必须原样作为 Key 事件送达终端"
 		);
+	}
+
+	/// Windows 上 Ctrl+Insert 与 Ctrl+C 都是 `Event::Copy`：Insert 按着时
+	/// 是复制选区，不能被还原成 Ctrl+C 中断。
+	#[test]
+	fn windows_ctrl_insert_copies_instead_of_interrupting() {
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			..egui::Modifiers::default()
+		};
+		let (outgoing, copy) =
+			normalize_terminal_events(&[egui::Event::Copy], ctrl, InputPlatform::Windows, true);
+		assert!(copy, "Ctrl+Insert 应复制选区");
+		assert!(
+			!outgoing
+				.iter()
+				.any(|e| matches!(e, egui::Event::Key { .. })),
+			"复制时不能再发一个 Ctrl+C 中断"
+		);
+	}
+
+	/// Windows 的 Shift+Delete 也被 egui-winit 吞成 `Event::Cut`，终端里
+	/// 它是前向删除（`ESC[3~`），不是 Ctrl+X。
+	#[test]
+	fn windows_shift_delete_becomes_forward_delete() {
+		let shift = egui::Modifiers {
+			shift: true,
+			..egui::Modifiers::default()
+		};
+		let (outgoing, copy) =
+			normalize_terminal_events(&[egui::Event::Cut], shift, InputPlatform::Windows, false);
+		assert!(!copy);
+		assert!(
+			matches!(
+				outgoing.as_slice(),
+				[egui::Event::Key {
+					key: egui::Key::Delete,
+					pressed: true,
+					modifiers,
+					..
+				}] if !modifiers.ctrl
+			),
+			"Shift+Delete 应还原成 Delete 键，实际是 {outgoing:?}"
+		);
+	}
+
+	/// Linux 终端习惯 Ctrl+Shift+V 粘贴；不带 Shift 的 Ctrl+V 是终端的
+	/// quoted-insert（0x16），不能当成粘贴把内容直接灌进去。
+	#[test]
+	fn linux_ctrl_v_is_quoted_insert_not_paste() {
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			..egui::Modifiers::default()
+		};
+		let (outgoing, copy) = normalize_terminal_events(
+			&[egui::Event::Paste("hello".to_string())],
+			ctrl,
+			InputPlatform::Linux,
+			false,
+		);
+		assert!(!copy);
+		assert!(
+			matches!(
+				outgoing.as_slice(),
+				[egui::Event::Key {
+					key: egui::Key::V,
+					pressed: true,
+					modifiers,
+					..
+				}] if modifiers.ctrl
+			),
+			"Linux Ctrl+V 应还原成 Ctrl+V 按键"
+		);
+
+		let ctrl_shift = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			shift: true,
+			..egui::Modifiers::default()
+		};
+		let events = vec![
+			egui::Event::ModifiersChanged(ctrl_shift),
+			egui::Event::Paste("hello".to_string()),
+		];
+		let (outgoing, _) = normalize_terminal_events(
+			&events,
+			egui::Modifiers::default(),
+			InputPlatform::Linux,
+			false,
+		);
+		assert!(
+			outgoing
+				.iter()
+				.any(|e| matches!(e, egui::Event::Paste(text) if text == "hello")),
+			"Ctrl+Shift+V 仍是粘贴"
+		);
+	}
+
+	/// Windows 的 Ctrl+V / Ctrl+Shift+V / Shift+Insert 保持粘贴语义
+	/// （Windows Terminal 习惯）。
+	#[test]
+	fn windows_paste_stays_paste() {
+		let ctrl = egui::Modifiers {
+			ctrl: true,
+			command: true,
+			..egui::Modifiers::default()
+		};
+		let (outgoing, copy) = normalize_terminal_events(
+			&[egui::Event::Paste("hello".to_string())],
+			ctrl,
+			InputPlatform::Windows,
+			false,
+		);
+		assert!(!copy);
+		assert!(matches!(
+			outgoing.as_slice(),
+			[egui::Event::Paste(text)] if text == "hello"
+		));
 	}
 
 	/// 有选区时，右键菜单的「粘贴」贴的是**选区**，不是剪贴板。
