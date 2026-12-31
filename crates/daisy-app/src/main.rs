@@ -226,6 +226,29 @@ fn configure_freerdp_logging(log_dir: &std::path::Path) -> std::path::PathBuf {
 	path
 }
 
+/// 默认走低延迟呈现；需要恢复垂直同步时设 `DAISY_VSYNC=1`。
+fn low_latency_present() -> bool {
+	!std::env::var("DAISY_VSYNC").is_ok_and(|value| value == "1")
+}
+
+/// 配置画面呈现方式：关垂直同步，并把 GPU 排队帧数压到 1。
+///
+/// Daisy 是按需重绘（有变化才画一帧），不需要靠 vsync 拉开帧；而 vsync 会把
+/// 每次 present 拖到下一个垂直回扫周期，Windows 的 RDP 虚拟显示器刷新率还
+/// 可能只有 20–32Hz。wgpu 默认还允许两帧排队（`HIGH_THROUGHPUT`），叠加起来
+/// 一次按键的回声帧要等 40–50ms（Windows 端日志实测「回声到达→本帧抽取」
+/// 44–54ms，而 SSH/PTY 回声本身只有 0–1ms）。关掉 vsync、只留一帧在途后，
+/// 回声帧在下一次重绘时立即呈现。
+fn apply_present_options(options: &mut eframe::NativeOptions, vsync: bool) {
+	options.glow_options.vsync = vsync;
+	options.wgpu_options.surface.present_mode = if vsync {
+		eframe::wgpu::PresentMode::AutoVsync
+	} else {
+		eframe::wgpu::PresentMode::AutoNoVsync
+	};
+	options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
+}
+
 fn main() -> eframe::Result {
 	// **必须在任何 FreeRDP 调用之前**把 FreeRDP 自己的协议日志导到文件。
 	//
@@ -294,7 +317,7 @@ fn main() -> eframe::Result {
 	let viewport =
 		startup_viewport(&startup_config, smoke_after.is_some()).with_icon(window_icon());
 
-	let options = eframe::NativeOptions {
+	let mut options = eframe::NativeOptions {
 		viewport,
 		renderer: match render_select::choose_renderer() {
 			render_select::Choice::Glow => eframe::Renderer::Glow,
@@ -302,6 +325,16 @@ fn main() -> eframe::Result {
 		},
 		..Default::default()
 	};
+	let vsync = !low_latency_present();
+	apply_present_options(&mut options, vsync);
+	tracing::info!(
+		"[渲染] 画面呈现：{}，排队帧数上限 1",
+		if vsync {
+			"垂直同步"
+		} else {
+			"低延迟（关闭垂直同步）"
+		}
+	);
 
 	let result = eframe::run_native(
 		daisy_core::APP_NAME,
@@ -3167,6 +3200,32 @@ mod tests {
 				);
 			}
 		});
+	}
+
+	#[test]
+	fn present_options_disable_vsync_and_cap_frame_latency() {
+		let mut options = eframe::NativeOptions::default();
+		apply_present_options(&mut options, false);
+		assert!(
+			!options.glow_options.vsync,
+			"低延迟模式下 glow 也要关 vsync"
+		);
+		assert_eq!(
+			options.wgpu_options.surface.present_mode,
+			eframe::wgpu::PresentMode::AutoNoVsync
+		);
+		assert_eq!(
+			options.wgpu_options.surface.desired_maximum_frame_latency,
+			Some(1),
+			"排队帧数必须压到 1，否则回声帧会多等几帧"
+		);
+
+		apply_present_options(&mut options, true);
+		assert!(options.glow_options.vsync);
+		assert_eq!(
+			options.wgpu_options.surface.present_mode,
+			eframe::wgpu::PresentMode::AutoVsync
+		);
 	}
 
 	/// 守住「移个分组把密码清空」这个回归点。

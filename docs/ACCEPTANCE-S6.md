@@ -221,6 +221,17 @@ russh: channel_close
   `按键→回声到达`（SSH 往返 + 远端 shell）与 `回声到达→本帧抽取`（界面刷新等待），
   用来区分延迟落在 SSH 链路还是显示链路。
 
+真机日志（本地终端、Windows 端）：`按键→回声到达` 恒为 0–1ms，
+`回声到达→本帧抽取` 稳定 44–54ms——SSH/PTY 链路没问题，卡在「下一次重绘要等
+上帧呈现完」：vsync 把每次 present 拖到垂直回扫，wgpu 默认还允许两帧排队，
+RDP 虚拟显示器刷新率又可能偏低，一次按键回声就要多等 2–3 个回扫周期。
+
+- `main.rs::apply_present_options`：glow 关 vsync，wgpu 用
+  `PresentMode::AutoNoVsync` 并把 `desired_maximum_frame_latency` 压到 1；
+  默认开启，`DAISY_VSYNC=1` 可恢复垂直同步。启动日志会打一行
+  `[渲染] 画面呈现：低延迟（关闭垂直同步），排队帧数上限 1`。
+- 回归测试 `present_options_disable_vsync_and_cap_frame_latency`。
+
 ## 会话结束提示（2026-11-05）
 
 用户反馈：**SSH 断开后 shell 上什么都没有**，只看到一片静止的屏幕——
