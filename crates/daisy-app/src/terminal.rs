@@ -25,9 +25,9 @@
 //! 永远是剪贴板。所以「有选区时也想贴剪贴板」是有路的：点一下画面清掉选区，
 //! 或者直接用键盘。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use daisy_term::{
 	CellMetrics, LinkControlEvent, LinkControlReply, Palette, SessionLink, TerminalRenderer,
@@ -83,19 +83,84 @@ impl WakeGate {
 	}
 }
 
+/// 链路有新数据时申请重绘的延迟。
+///
+/// **不能直接用 `ctx.request_repaint()`**：零延迟请求会把 egui 的
+/// `outstanding` 置 1，下一趟 pass 开始时会再补发一次重绘回调，一次输出
+/// 唤醒就要多跑一整趟全窗口重绘。RDP 会话侧早就因此改成非零延迟（见
+/// `rdp_session::UiWake::wake`）；终端这边每次按键回声都是一次唤醒，
+/// 在 Windows 虚拟机 / 软件光栅化下多出来的整窗重绘会直接叠成打字延迟。
+/// 1ms 会再减去一帧的预测时长，实际就是立即重绘，且只跑一趟。
+const WAKE_REPAINT_DELAY: Duration = Duration::from_millis(1);
+
+/// 申请一次「只跑一趟」的立即重绘。
+fn request_wake(ctx: &egui::Context) {
+	ctx.request_repaint_after(WAKE_REPAINT_DELAY);
+}
+
+/// 诊断开关：`DAISY_LATENCY_LOG=1` 时记录按键 → 回声到达 → 界面抽取的耗时。
+///
+/// 用来区分「延迟在 SSH 往返 / 远端 shell」还是「延迟在界面刷新 / 显示链路」：
+/// 前者「按键 → 回声到达」就很大；后者这一段很小，但「回声到达 → 上屏」或
+/// 屏幕实际显示明显更晚。默认关闭，不影响正常运行。
+fn latency_log_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var_os("DAISY_LATENCY_LOG").is_some_and(|value| value != "0"))
+}
+
+/// 最近一次「链路有新输出」的到达时刻（仅诊断开启时记录）。
+#[derive(Clone, Default)]
+struct OutputProbe {
+	enabled: bool,
+	last_output_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl OutputProbe {
+	fn new(enabled: bool) -> Self {
+		Self {
+			enabled,
+			last_output_at: Arc::new(Mutex::new(None)),
+		}
+	}
+
+	/// 后台线程每送来一块输出记录一次到达时刻。
+	fn mark(&self) {
+		if !self.enabled {
+			return;
+		}
+		if let Ok(mut slot) = self.last_output_at.lock() {
+			*slot = Some(Instant::now());
+		}
+	}
+
+	/// 取走最近一次到达时刻。
+	fn take(&self) -> Option<Instant> {
+		if !self.enabled {
+			return None;
+		}
+		self.last_output_at
+			.lock()
+			.ok()
+			.and_then(|mut slot| slot.take())
+	}
+}
+
 /// 把「链路有新数据」接到 egui 的重绘上。
-fn install_waker(session: &mut TerminalSession, ctx: &egui::Context) -> WakeGate {
+fn install_waker(session: &mut TerminalSession, ctx: &egui::Context) -> (WakeGate, OutputProbe) {
 	let gate = WakeGate::default();
 	let hook = gate.clone();
 	let ctx = ctx.clone();
+	let probe = OutputProbe::new(latency_log_enabled());
+	let output_probe = probe.clone();
 
 	session.set_waker(Arc::new(move || {
 		if hook.try_pass() {
-			ctx.request_repaint();
+			probe.mark();
+			request_wake(&ctx);
 		}
 	}));
 
-	gate
+	(gate, output_probe)
 }
 
 /// 会话来源。决定「结束时那句话」怎么写。
@@ -159,6 +224,10 @@ pub struct TerminalView {
 	title: String,
 	/// 唤醒去重闸门，见 [`WakeGate`]。
 	wake_gate: WakeGate,
+	/// 输出到达时刻探针（仅 `DAISY_LATENCY_LOG=1` 时工作）。
+	output_probe: OutputProbe,
+	/// 最近一次真正写进链路的按键时刻（仅诊断开启时记录）。
+	last_key_at: Option<Instant>,
 	/// 会话来源，决定断开提示的措辞。
 	origin: Origin,
 	/// 结束提示是否已经写过——`is_exited()` 会一直为真，不记就每帧写一遍。
@@ -211,13 +280,15 @@ impl TerminalView {
 
 		let mut session = TerminalSession::local_shell_with_scrollback(cols, rows, scrollback)?;
 		// PTY 读取线程在会话建好之前就起来了，所以是「后装」回调
-		let wake_gate = install_waker(&mut session, ctx);
+		let (wake_gate, output_probe) = install_waker(&mut session, ctx);
 
 		Ok(Self {
 			session,
 			renderer: TerminalRenderer::new(metrics, Palette::daisy_dark()),
 			title: "本地终端".to_owned(),
 			wake_gate,
+			output_probe,
+			last_key_at: None,
 			origin: Origin::Local,
 			notice_written: false,
 			id: next_view_id(),
@@ -270,13 +341,15 @@ impl TerminalView {
 
 		let mut session = TerminalSession::attach(link, cols, rows, scrollback)?;
 		// SSH 搬运任务同样先于视图跑起来，回调在这里补装
-		let wake_gate = install_waker(&mut session, ctx);
+		let (wake_gate, output_probe) = install_waker(&mut session, ctx);
 
 		Ok(Self {
 			session,
 			renderer: TerminalRenderer::new(metrics, Palette::daisy_dark()),
 			title: title.to_owned(),
 			wake_gate,
+			output_probe,
+			last_key_at: None,
 			// 走这条路的只有 SSH 远端 shell
 			origin: Origin::Remote,
 			notice_written: false,
@@ -448,6 +521,12 @@ impl TerminalView {
 		// 注意：这里**不读** `update.title`。远端 shell 会周期性上报 `OSC 0/2`
 		// 标题（一 `cd` 就变），标签页要的是数据库里配的服务器名，不是远端路径。
 		let update = self.session.pump();
+		// 诊断：按键 → 回声到达 → 本帧抽取上屏的耗时
+		if update.changed
+			&& let Some(key_at) = self.last_key_at.take()
+		{
+			self.log_input_latency(key_at);
+		}
 		if update.exited.is_some() || self.session.is_exited() {
 			self.tunnels.stop_all();
 			self.ssh_session = None;
@@ -591,8 +670,32 @@ impl TerminalView {
 			self.copy_to_clipboard(&text);
 		}
 
-		if let Err(error) = self.session.handle_key_events(&events) {
-			tracing::debug!("终端输入写入失败：{error}");
+		match self.session.handle_key_events(&events) {
+			Ok(written) if written > 0 && self.output_probe.enabled => {
+				self.last_key_at = Some(Instant::now());
+			},
+			Ok(_) => {},
+			Err(error) => tracing::debug!("终端输入写入失败：{error}"),
+		}
+	}
+
+	/// 诊断输出：把「按键 → 远端回声到达」与「回声到达 → 本帧抽取」拆开记录。
+	fn log_input_latency(&self, key_at: Instant) {
+		if !self.output_probe.enabled {
+			return;
+		}
+		match self.output_probe.take() {
+			Some(arrived) => {
+				let ssh_ms = arrived.saturating_duration_since(key_at).as_secs_f64() * 1000.0;
+				let frame_ms = arrived.elapsed().as_secs_f64() * 1000.0;
+				tracing::info!(
+					"[延迟] 按键→回声到达 {ssh_ms:.0}ms，回声到达→本帧抽取 {frame_ms:.0}ms"
+				);
+			},
+			None => {
+				let total_ms = key_at.elapsed().as_secs_f64() * 1000.0;
+				tracing::info!("[延迟] 按键→本帧抽取 {total_ms:.0}ms（未观测到链路唤醒）");
+			},
 		}
 	}
 
@@ -2274,6 +2377,54 @@ mod tests {
 
 		gate.reset();
 		assert!(gate.try_pass(), "新的一帧应重新开闸");
+	}
+
+	/// 一次链路唤醒只申请一趟重绘。
+	///
+	/// 若改回零延迟的 `request_repaint()`，egui 会把 `outstanding` 置 1，
+	/// 下一趟 pass 开头再补发一次回调，等于每次按键回声都白跑一整趟整窗重绘；
+	/// 在 Windows 虚拟机 / RDP 软件渲染下，多出来的帧会直接叠成打字延迟。
+	#[test]
+	fn wake_requests_a_single_repaint_pass() {
+		use std::sync::atomic::AtomicUsize;
+
+		let ctx = egui::Context::default();
+		let hits = Arc::new(AtomicUsize::new(0));
+		let counter = Arc::clone(&hits);
+		ctx.set_request_repaint_callback(move |_| {
+			counter.fetch_add(1, Ordering::SeqCst);
+		});
+
+		let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+		output.textures_delta.clear();
+
+		// 首帧会自带初始的 outstanding 请求：空跑到计数不再变化，
+		// 此后的计数才只反映我们这次唤醒。
+		let mut before = hits.load(Ordering::SeqCst);
+		for _ in 0..5 {
+			let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+			output.textures_delta.clear();
+			let now = hits.load(Ordering::SeqCst);
+			if now == before {
+				break;
+			}
+			before = now;
+		}
+
+		request_wake(&ctx);
+		assert_eq!(
+			hits.load(Ordering::SeqCst),
+			before + 1,
+			"一次唤醒应立刻申请一次重绘"
+		);
+
+		let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+		output.textures_delta.clear();
+		assert_eq!(
+			hits.load(Ordering::SeqCst),
+			before + 1,
+			"一次唤醒不该在下一趟 pass 开头再补发一次重绘"
+		);
 	}
 
 	/// 端到端回归：本地 PTY 有输出时，即使界面一次都不来拉数据，
